@@ -748,11 +748,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     # _approval_session_key) AND thread-local approval/sudo
                     # callbacks into the worker thread; clears callbacks on exit.
                     try:
-                        with bind_tool_batch_deadline(deadline):
-                            worker = propagate_context_to_thread(_run_tool)
                         executor = write_executor if i in ordered_writes else parallel_executor
                         assert executor is not None
-                        f = executor.submit(worker, i, tc, name, args, parsed_calls[i][3])
+                        with bind_tool_batch_deadline(deadline):
+                            f = executor.submit(
+                                propagate_context_to_thread(_run_tool),
+                                i, tc, name, args, parsed_calls[i][3],
+                            )
                     except RuntimeError as submit_error:
                         if not _is_interpreter_shutdown_submit_error(submit_error):
                             raise
