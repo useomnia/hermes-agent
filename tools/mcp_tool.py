@@ -5333,10 +5333,10 @@ def _drive_server_approval(call, function_name, args, call_id, timeout):
     try:
         for _ in range(_MAX_APPROVAL_ROUNDS):
             choice, wait_reason = card.wait()
-            if wait_reason not in {None, "expired"}:
+            if wait_reason is not None and wait_reason in {"stopped", "no_surface", "script_timeout"}:
                 reason = wait_reason
                 return server_tool_approval_denial(wait_reason)
-            # An expired wait reconciles once without claiming any user answer.
+            # A local wake-up without an answer leaves the decision to Omnia.
             responses = None
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
@@ -5347,9 +5347,9 @@ def _drive_server_approval(call, function_name, args, call_id, timeout):
                 return result
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
-            if wait_reason == "expired":
-                reason = wait_reason
-                return server_tool_approval_denial(wait_reason)
+            if choice is None:
+                reason = "expired"
+                return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
         reason = "superseded"

@@ -8033,7 +8033,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent.interrupt(message)
             except Exception:
                 pass
-        supersede_server_tool_approvals(run_id)
+        supersede_server_tool_approvals(run_id, stopped=True)
         return True
 
     def _handle_run_log_cap_exceeded(self, run_id: str) -> None:

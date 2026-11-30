@@ -121,6 +121,8 @@ def connectors(monkeypatch):
                     decision = server_state.decisions.get(call_id)
                     if decision is None or "requestState" not in params:
                         result = _challenge(call_id, server_state.scopes)
+                    elif decision == "superseded":
+                        result = _tool_result("The user moved on.", error=True)
                     else:
                         if server_state.reply_gate is not None:
                             server_state.reply_gate.wait(timeout=8)
@@ -368,27 +370,60 @@ def test_expired_approval_keeps_the_call_open(connectors, monkeypatch):
     assert not _reply("once")
 
 
-@pytest.mark.parametrize("trigger", ["steer", "stop", "skip"])
-def test_supersession_has_no_answer_or_retry(connectors, trigger):
+@pytest.mark.parametrize(
+    ("trigger", "recorded", "expected", "timed_out"),
+    [
+        ("steer", "once", {"result": "ran"}, False),
+        ("steer", "superseded", {"error": "The user moved on."}, False),
+        ("steer", None, None, True),
+        ("skip", "superseded", {"error": "The user moved on."}, False),
+        ("surface_closed", "once", {"result": "ran"}, False),
+    ],
+)
+def test_local_supersession_reconciles_once_with_omnia(
+    connectors, batch_agent, trigger, recorded, expected, timed_out,
+):
     state, start, events = connectors
     start()
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    agent = SimpleNamespace(_has_pending_steer=lambda: True, interrupt=lambda _message: None)
-    adapter._active_run_agents[SURFACE] = agent
+    adapter._active_run_agents[SURFACE] = batch_agent
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
         events.get(timeout=3)
-        try:
-            if trigger == "steer":
-                assert adapter._supersede_steered_question(SURFACE, agent)
-            elif trigger == "stop":
-                assert adapter._interrupt_run(SURFACE, "Stop requested via API")
-            else:
-                assert _reply("skip")
-            assert not _reply("once")
-            assert call.result(timeout=3)["status"] == "approval_skipped"
-        finally:
-            _reply("skip")
+        # Omnia's decision and the sandbox's steer can arrive independently.
+        if recorded is not None:
+            state.decisions["write-call"] = recorded
+        if trigger == "steer":
+            assert batch_agent.steer("Keep the completed result")
+            assert adapter._supersede_steered_question(SURFACE, batch_agent)
+        elif trigger == "skip":
+            assert _reply("skip")
+        else:
+            tool_approval.clear_session(SESSION)
+        result = call.result(timeout=3)
+    if timed_out:
+        assert result["status"] == "approval_no_response"
+    else:
+        assert result == expected
+
+    (_, first), (_, reconcile) = state.calls
+    assert reconcile == {**first, "requestState": APPROVAL_ID}
+    assert events.get(timeout=1)["interaction"] == {"timed_out": timed_out}
+    assert events.empty()
+
+
+def test_stop_does_not_reconcile_even_with_a_recorded_allow(connectors):
+    state, start, events = connectors
+    start()
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._active_run_agents[SURFACE] = SimpleNamespace(interrupt=lambda _message: None)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        events.get(timeout=3)
+        state.decisions["write-call"] = "once"
+        assert adapter._interrupt_run(SURFACE, "Stop requested via API")
+        assert not _reply("once")
+        assert call.result(timeout=3)["status"] == "approval_skipped"
     assert len(state.calls) == 1
     assert events.get(timeout=1)["interaction"] == {
         "timed_out": False, "disposition": "supersede",

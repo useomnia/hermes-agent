@@ -587,10 +587,11 @@ def await_tool_approval(
     return result
 
 
-def supersede_server_tool_approvals(surface_key: str) -> bool:
-    """End parked server-owned approvals when the run stops or steers."""
-    return _wait_registry.supersede_matching(
+def supersede_server_tool_approvals(surface_key: str, *, stopped: bool = False) -> bool:
+    """Release parked server-owned approvals for Stop or steer."""
+    return _wait_registry.release_matching(
         surface_key, lambda waiter: waiter is not None and waiter.server_scopes is not None,
+        completion_reason="stopped" if stopped else "superseded",
     )
 
 
@@ -972,20 +973,22 @@ class ServerToolApproval:
         consume_tool_approval_completion_reason(self.surface, self.call_id)
         if reason == "cancelled" and execution.termination_reason() == "timeout":
             return None, "script_timeout"
+        if reason == "no_surface" and self._notify is not None:
+            return None, "cancelled"
         return choice, reason
 
     def finish(self, choice: str | None, reason: str | None) -> None:
         _emit_tool_approval_completion(
             self.tool, self.call_id, self._notify, choice,
             timed_out=reason in {"expired", "script_timeout"},
-            superseded=reason in {"superseded", "cancelled"},
+            superseded=reason in {"stopped", "superseded"},
         )
 
 
 def server_tool_approval_denial(reason: str) -> ToolApprovalDenial:
     if reason == "no_surface":
         return _denial_result(None, status="approval_error")
-    if reason in {"superseded", "cancelled"}:
+    if reason == "stopped":
         return ToolApprovalDenial(json.dumps({
             "status": "approval_skipped",
             "error": "This approval was superseded before the action ran.",
