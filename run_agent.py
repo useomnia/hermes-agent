@@ -2114,9 +2114,14 @@ class AIAgent:
                     ]
                 elif isinstance(msg.get("tool_calls"), list):
                     tool_calls_data = msg["tool_calls"]
+                display_metadata = msg.get("display_metadata")
+                approval_id = display_metadata.get("_omnio_approval_id") if isinstance(display_metadata, dict) else None
                 self._session_db.append_message(
                     session_id=self.session_id,
                     role=role,
+                    display_metadata=(
+                        {"_omnio_approval_id": approval_id} if isinstance(approval_id, str) else None
+                    ),
                     content=content,
                     tool_name=msg.get("tool_name"),
                     effect_disposition=msg.get("effect_disposition"),

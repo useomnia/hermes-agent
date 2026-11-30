@@ -76,7 +76,7 @@ def connectors(monkeypatch):
         calls=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
         response=None, reply_gate=None, legacy=False, rolled_back=False,
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
-        awaiting_pending_reply=threading.Event(), omit_outcome=False,
+        awaiting_pending_reply=threading.Event(), omit_outcome=False, write_available=True,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
     )
     admission_lock = threading.Lock()
@@ -114,7 +114,7 @@ def connectors(monkeypatch):
                             "inputSchema": {"type": "object"},
                             "annotations": {"readOnlyHint": name == "read"},
                         }
-                        for name in ("write", "read")
+                        for name in (("write", "read") if server_state.write_available else ("read",))
                     ],
                 }
             elif method == "tools/call":
@@ -151,6 +151,11 @@ def connectors(monkeypatch):
                         result = _tool_result(
                             "The user denied this action.", error=True,
                             outcome="denied", approval_id=approval_id,
+                        )
+                    elif not server_state.write_available:
+                        result = _tool_result(
+                            "The connector is unavailable.", error=True, outcome="allowed",
+                            scope=decision, approval_id=approval_id,
                         )
                     else:
                         with admission_lock:
@@ -194,8 +199,9 @@ def connectors(monkeypatch):
         thread = threading.Thread(target=lambda: http_server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
 
-        def start(*, timeout=2, legacy=False):
+        def start(*, timeout=2, legacy=False, write_available=True):
             server_state.legacy = legacy
+            server_state.write_available = write_available
             path = "/api/agents/omnio/connectors-mcp/brand" if legacy else V2_PATH
             config = {
                 "url": f"http://127.0.0.1:{http_server.server_port}{path}",
@@ -209,7 +215,8 @@ def connectors(monkeypatch):
             }
             if not legacy:
                 config.update(approvals="server", protocol="stateless")
-            assert set(mcp_tool.register_mcp_servers({"connectors": config})) == {WRITE_TOOL, READ_TOOL}
+            expected = {WRITE_TOOL, READ_TOOL} if write_available else {READ_TOOL}
+            assert set(mcp_tool.register_mcp_servers({"connectors": config})) == expected
 
         try:
             yield server_state, start, decisions
@@ -585,27 +592,247 @@ def _invoke_batch(agent, calls, messages=None):
     return results
 
 
+@pytest.fixture
+def approval_output_proxy(monkeypatch):
+    from aiohttp import web
+
+    state = SimpleNamespace(attempts=[], committed={}, after_commit=None, failures=0)
+
+    async def persist(request):
+        assert request.headers["X-Omnio-Service-Token"] == "test-checkpoint-token"
+        payload = await request.json()
+        state.attempts.append(payload)
+        key = payload["approval_id"]
+        item = payload["item"]
+        assert item["id"] == f"fco_{key}"
+        assert item["type"] == "function_call_output"
+        assert item["status"] == "completed"
+        assert len(item["output"]) == 1
+        assert item["output"][0]["type"] == "input_text"
+        if state.committed.setdefault(key, item) != item:
+            return web.json_response({"persisted": False}, status=409)
+        if state.after_commit is not None:
+            await state.after_commit(payload)
+        if state.failures:
+            state.failures -= 1
+            return web.json_response({"persisted": False}, status=503)
+        return web.json_response({"persisted": True})
+
+    def register(app):
+        app.router.add_post("/internal/connector-approval-output", persist)
+
+    def bind(client):
+        monkeypatch.setenv("OMNIO_INTERNAL_TOKEN", "test-checkpoint-token")
+        monkeypatch.setenv(
+            "OMNIO_CONNECTOR_APPROVAL_OUTPUT_HOOK",
+            str(client.make_url("/internal/connector-approval-output")),
+        )
+
+    state.register = register
+    state.bind = bind
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "executor", "expected"),
+    [
+        ("denied", "sequential", "The user denied this action."),
+        ("superseded", "concurrent", "The user moved on."),
+        ("stopped", "sequential", "The user moved on."),
+        ("ack-failure", "sequential", "The user denied this action."),
+        ("already-decided", "sequential", "The user denied this action."),
+        ("wrong-approval", "sequential", "The user denied this action."),
+    ],
+)
+async def test_live_approval_projects_the_exact_terminal_result_after_commit(
+    connectors, batch_agent, approval_output_proxy, monkeypatch, tmp_path, outcome, executor, expected,
+):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from gateway.run_idempotency import RunIdempotencyStore
+    from hermes_state import SessionDB
+
+    from tools.tool_search import ToolSearchConfig
+
+    monkeypatch.setattr("tools.tool_search.load_config", lambda: ToolSearchConfig.from_raw(False))
+    state, start, _ = connectors
+    start()
+    call_id = "live-write"
+    authoritative = outcome != "wrong-approval"
+    ack_failure = outcome == "ack-failure"
+    if outcome == "already-decided":
+        state.response = _tool_result(expected, error=True, outcome="denied")
+    if ack_failure:
+        approval_output_proxy.failures = 2
+    db = SessionDB(tmp_path / "live-session.db")
+    batch_agent.session_id = SESSION
+    batch_agent._session_db = db
+    batch_agent._session_db_created = True
+    batch_agent.save_trajectories = False
+    batch_agent.tools = [{
+        "type": "function",
+        "function": {"name": WRITE_TOOL, "parameters": {"type": "object"}},
+    }]
+    batch_agent.valid_tool_names = {WRITE_TOOL}
+    if executor == "concurrent":
+        batch_agent._execute_tool_calls = batch_agent._execute_tool_calls_concurrent
+    db.create_session(SESSION, "api_server")
+
+    before_ack = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def hold_ack(payload):
+        saved = [message for message in db.get_messages(SESSION) if message["role"] == "tool"]
+        assert [message["tool_call_id"] for message in saved] == [call_id]
+        assert saved[0]["content"] == payload["item"]["output"][0]["text"]
+        before_ack.set()
+        await release_ack.wait()
+
+    approval_output_proxy.after_commit = hold_ack
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
+    adapter._session_db = db
+    adapter._run_idempotency.close()
+    adapter._run_idempotency = RunIdempotencyStore(tmp_path / "live-runs.db")
+
+    def build_agent(**kwargs):
+        for callback in ("tool_progress_callback", "tool_start_callback", "tool_complete_callback"):
+            setattr(batch_agent, callback, kwargs[callback])
+        return batch_agent
+
+    monkeypatch.setattr(adapter, "_create_agent", build_agent)
+    provider = batch_agent.client.chat.completions.create
+    tool_call = SimpleNamespace(
+        id=call_id,
+        type="function",
+        function=SimpleNamespace(name=WRITE_TOOL, arguments=json.dumps(ARGS)),
+    )
+    provider.side_effect = [
+        SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=None, tool_calls=[tool_call]), finish_reason="tool_calls",
+        )], model=batch_agent.model, usage=None),
+        SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="Done", tool_calls=None), finish_reason="stop",
+        )], model=batch_agent.model, usage=None),
+    ]
+    app = web.Application()
+    app.router.add_post("/v1/runs", adapter._handle_runs)
+    app.router.add_post("/v1/omnio/tool-approval", adapter._handle_omnio_tool_approval)
+    app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+    approval_output_proxy.register(app)
+    auth = {"Authorization": "Bearer test-key", "X-Hermes-Session-Id": SESSION}
+    expected_json = {"error": expected}
+    run_task = None
+    try:
+        async with TestClient(TestServer(app)) as client:
+            approval_output_proxy.bind(client)
+            response = await client.post("/v1/runs", headers=auth, json={
+                "input": "Write it", "session_id": SESSION, "conversation_id": SESSION, "turn_id": "live-turn",
+            })
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            run_task = adapter._active_run_tasks[run_id]
+            log = adapter._turn_event_logs.get_log(run_id)
+
+            async def wait_for_card():
+                while not log.terminal:
+                    after = log.sequence_number_high_water
+                    if any(b'"response.omnio.interaction"' in event.frame for event in log.events):
+                        return
+                    await log.wait_for_change(after, timeout=6)
+                pytest.fail("the live run finished without an approval card")
+
+            if outcome != "already-decided":
+                await asyncio.wait_for(wait_for_card(), timeout=6)
+                if authoritative:
+                    state.decisions[call_id] = "deny" if outcome in {"denied", "ack-failure"} else outcome
+                else:
+                    state.response = _tool_result(expected, error=True, outcome="denied", approval_id="other")
+                reply = await client.post("/v1/omnio/tool-approval", headers=auth, json={
+                    "tool": WRITE_TOOL, "scope": "once", "toolCallId": call_id, "surfaceId": run_id,
+                })
+                assert (await reply.json())["recorded"]
+            if authoritative:
+                await asyncio.wait_for(before_ack.wait(), timeout=4)
+                assert all(b'"function_call_output"' not in event.frame for event in log.events)
+                assert provider.call_count == 1
+                release_ack.set()
+            stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
+            events = await asyncio.wait_for(stream.text(), timeout=5)
+
+        if ack_failure:
+            assert ": run.failed" in events
+            assert provider.call_count == 1
+            first, second = approval_output_proxy.attempts
+            assert first == second
+            assert '"function_call_output"' not in events
+            return
+        assert ": run.completed" in events
+        frames = [
+            json.loads(line.removeprefix("data: "))
+            for line in events.splitlines()
+            if line.startswith("data: {")
+        ]
+        outputs = [
+            frame for frame in frames
+            if frame.get("item", {}).get("type") == "function_call_output"
+        ]
+        saved = [message for message in db.get_messages(SESSION) if message["role"] == "tool"]
+        model_results = [
+            message for message in provider.call_args.kwargs["messages"] if message["role"] == "tool"
+        ]
+        assert [message["tool_call_id"] for message in saved] == [call_id]
+        assert [message["tool_call_id"] for message in model_results] == [call_id]
+        assert expected in model_results[0]["content"]
+        assert provider.call_count == 2
+        assert state.executions == []
+        if authoritative:
+            assert json.loads(saved[0]["content"]) == expected_json
+            assert json.loads(model_results[0]["content"]) == expected_json
+            assert [frame["type"] for frame in outputs] == [
+                "response.output_item.added", "response.output_item.done",
+            ]
+            for frame in outputs:
+                item = frame["item"]
+                assert item["call_id"] == call_id
+                assert item["status"] == "completed"
+                assert item["output"] == [{"type": "input_text", "text": saved[0]["content"]}]
+        else:
+            assert outputs == []
+            assert approval_output_proxy.attempts == []
+    finally:
+        release_ack.set()
+        if run_task is not None and not run_task.done():
+            batch_agent.interrupt("test cleanup")
+            await asyncio.wait_for(run_task, timeout=8)
+        adapter._run_idempotency.close()
+        db.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scope", "recorded", "mount", "checkpoint", "expected"),
     [
         ("once", "once", "direct", None, "ran"),
         ("once", "once", "direct", "allow-result", "ran"),
+        ("once", "once", "direct", "local-commit", "ran"),
         ("always", "always", "bridge", "staged", "ran"),
         ("deny", "deny", "direct", "staged", "The user denied this action."),
         ("deny", "deny", "missing", None, "The user denied this action."),
         ("deny", "deny", "missing", "result", "The user denied this action."),
         ("moved_on", "superseded", "missing", "staged", "The user moved on."),
-        ("once", "once", "missing", None, "The saved approval does not match an available server-approved connector tool."),
+        ("once", "once", "missing", None, "The connector is unavailable."),
+        ("once", "superseded", "missing", None, "The user moved on."),
         ("once", "superseded", "direct", None, "The user moved on."),
         ("once", "stopped", "direct", None, "The user moved on."),
         ("once", None, "direct", None, "MCP server has no final result for the saved approval."),
         ("once", None, "old-server", None, "MCP server did not confirm the saved approval."),
-        ("once", None, "legacy", None, "The saved approval does not match an available server-approved connector tool."),
+        ("once", None, "legacy", None, "Could not reach Omnia's connector approval route."),
     ],
 )
 async def test_late_approval_continuation_uses_the_saved_round(
-    connectors, batch_agent, monkeypatch, tmp_path, scope, recorded, mount, checkpoint, expected,
+    connectors, batch_agent, approval_output_proxy, monkeypatch, tmp_path, scope, recorded, mount, checkpoint, expected,
 ):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -616,9 +843,8 @@ async def test_late_approval_continuation_uses_the_saved_round(
     from hermes_state import SessionDB
 
     state, start, _ = connectors
-    if mount != "missing":
-        start(legacy=mount == "legacy")
-    else:
+    start(legacy=mount == "legacy", write_available=mount != "missing")
+    if mount == "missing":
         assert not mcp_tool.mcp_tool_uses_server_approvals(WRITE_TOOL)
     if mount == "old-server":
         state.response = _tool_result("unconfirmed")
@@ -626,8 +852,12 @@ async def test_late_approval_continuation_uses_the_saved_round(
     state.approval_ids[call_id] = APPROVAL_ID
     state.decisions[call_id] = recorded
     terminal = scope in {"deny", "moved_on"}
-    dispatches_mcp = mount not in {"legacy", "missing"} and not terminal and checkpoint != "allow-result"
-    allowed = dispatches_mcp and recorded in {"once", "always"}
+    saved_allow = checkpoint in {"allow-result", "local-commit"}
+    dispatches_mcp = mount != "legacy" and not terminal and not saved_allow
+    allowed = dispatches_mcp and mount != "missing" and recorded in {"once", "always"}
+    expects_checkpoint = terminal or saved_allow or (
+        dispatches_mcp and recorded in {"once", "always", "superseded", "stopped"}
+    )
     if allowed:
         state.reply_gate = threading.Event()
     assistant_tool = "tool_call" if mount == "bridge" else WRITE_TOOL
@@ -673,9 +903,10 @@ async def test_late_approval_continuation_uses_the_saved_round(
         exact_saved_result()
         return model_response
 
-    def build_agent(**_kwargs):
+    def build_agent(**kwargs):
         if terminal:
             assert json.loads(exact_saved_result()) == {"error": expected}
+        batch_agent.tool_progress_callback = kwargs["tool_progress_callback"]
         return batch_agent
 
     provider = batch_agent.client.chat.completions.create
@@ -685,6 +916,7 @@ async def test_late_approval_continuation_uses_the_saved_round(
     app = web.Application()
     app.router.add_post("/v1/runs", adapter._handle_runs)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+    approval_output_proxy.register(app)
     auth = {"Authorization": "Bearer test-key"}
     body = {
         "input": None, "session_id": SESSION, "conversation_id": SESSION, "turn_id": "continuation-turn",
@@ -693,7 +925,7 @@ async def test_late_approval_continuation_uses_the_saved_round(
             "tool": WRITE_TOOL, "arguments": ARGS, "requestState": APPROVAL_ID,
         }},
     }
-    if checkpoint in {"staged", "allow-result"}:
+    if checkpoint == "staged" or saved_allow:
         # When only the staged round survives the halt, a terminal decision can
         # settle it on the replacement without making an MCP request.
         staged = _parse_continuation(body["continuation"])
@@ -708,11 +940,30 @@ async def test_late_approval_continuation_uses_the_saved_round(
             continuation_id="halted-turn",
         )
         assert status == "ok"
-    if checkpoint == "allow-result":
+    if saved_allow:
         db.append_message(
             SESSION, "tool", json.dumps({"result": expected}),
             tool_call_id=call_id, tool_name=assistant_tool,
+            display_metadata={"_omnio_approval_id": APPROVAL_ID},
         )
+    if checkpoint == "allow-result":
+        approval_output_proxy.committed[APPROVAL_ID] = {
+            "id": f"fco_{APPROVAL_ID}",
+            "type": "function_call_output",
+            "status": "completed",
+            "call_id": call_id,
+            "output": [{"type": "input_text", "text": json.dumps({"result": expected})}],
+        }
+        monkeypatch.setattr("gateway.omnio_approval_output._APPROVAL_OUTPUT_TIMEOUT_SECONDS", 1.0)
+        second_attempt = asyncio.Event()
+
+        async def lose_first_ack(_payload):
+            if len(approval_output_proxy.attempts) == 1:
+                await second_attempt.wait()
+            else:
+                second_attempt.set()
+
+        approval_output_proxy.after_commit = lose_first_ack
     elif checkpoint == "result":
         db.append_message(
             SESSION, "tool", json.dumps({"error": expected}),
@@ -720,6 +971,7 @@ async def test_late_approval_continuation_uses_the_saved_round(
         )
     try:
         async with TestClient(TestServer(app)) as client:
+            approval_output_proxy.bind(client)
             response = await client.post("/v1/runs", headers=auth, json=body)
             assert response.status == 202, await response.text()
             run_id = (await response.json())["run_id"]
@@ -747,7 +999,7 @@ async def test_late_approval_continuation_uses_the_saved_round(
                 frame for frame in frames
                 if frame.get("item", {}).get("type") == "function_call_output"
             ]
-            if terminal:
+            if expects_checkpoint:
                 assert [frame["type"] for frame in outputs] == [
                     "response.output_item.added", "response.output_item.done",
                 ]
@@ -768,9 +1020,13 @@ async def test_late_approval_continuation_uses_the_saved_round(
         model_history = provider.call_args.kwargs["messages"]
         model_results = [message for message in model_history if message["role"] == "tool"]
         assert len(model_results) == 1
+        assert "display_metadata" not in model_results[0]
         assert model_results[0]["tool_call_id"] == call_id
         assert expected in model_results[0]["content"]
         exact_saved_result()
+        if checkpoint == "allow-result":
+            first, second = approval_output_proxy.attempts
+            assert first == second
         assert state.executions == ([call_id] if allowed else [])
         if not dispatches_mcp:
             assert state.calls == []

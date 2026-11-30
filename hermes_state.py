@@ -6882,12 +6882,16 @@ class SessionDB:
             name = function.get("name") if isinstance(function, dict) else None
             return name if isinstance(name, str) and name else None
 
-        def _append_tool(conn, call_id: str, name: Optional[str], content: Any) -> None:
+        def _append_tool(conn, call_id: str, name: Optional[str], content: Any, *, approval_id=None) -> None:
+            metadata = {"_omnio_approval_id": approval_id} if approval_id else None
             conn.execute(
                 "INSERT INTO messages "
                 "(session_id, role, content, tool_call_id, tool_name, "
-                "timestamp, observed, active) VALUES (?, 'tool', ?, ?, ?, ?, 0, 1)",
-                (session_id, content, call_id, _scrub_surrogates(name), time.time()),
+                "timestamp, observed, active, display_metadata) VALUES (?, 'tool', ?, ?, ?, ?, 0, 1, ?)",
+                (
+                    session_id, content, call_id, _scrub_surrogates(name), time.time(),
+                    self._encode_display_metadata(metadata),
+                ),
             )
             conn.execute(
                 "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
@@ -6985,9 +6989,18 @@ class SessionDB:
                             return "conflict", {"replayed": True}
                     elif defers_call and previous_grant.get("scope") != step.get("scope"):
                         return "conflict", {"replayed": True}
-                    if defers_call:
-                        return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
+                    if defers_call and existing is None:
+                        return _with_notes(conn, anchor, {"replayed": True}, deferred=True)
                 if existing is not None:
+                    result_metadata = self._decode_display_metadata(existing["display_metadata"]) or {}
+                    if request_state is not None and defers_call and result_metadata.get("_omnio_approval_id") == request_state:
+                        return _with_notes(conn, anchor, {
+                            "replayed": True,
+                            "closed": [target_id],
+                            "approval_output": self._decode_content(existing["content"]),
+                        })
+                    if defers_call and previous_grant is not None:
+                        return _with_notes(conn, anchor, {"replayed": True})
                     same = not defers_call and (
                         existing["content"] == self._encode_content(step.get("content"))
                         or (
@@ -7027,6 +7040,7 @@ class SessionDB:
                             call_id,
                             _call_name(call),
                             self._encode_content(step.get("content")),
+                            approval_id=request_state,
                         )
                     closed.append(call_id)
                     continue
@@ -7043,6 +7057,26 @@ class SessionDB:
             )
 
         return self._execute_write(_do)
+
+    def confirm_approval_output_checkpoint(self, session_id: str, call_id: str, approval_id: str) -> None:
+        """Clear the local pending marker after Omnia acknowledges the exact output."""
+        def _confirm(conn):
+            row = conn.execute(
+                "SELECT id, display_metadata FROM messages WHERE session_id = ? "
+                "AND role = 'tool' AND tool_call_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (session_id, call_id),
+            ).fetchone()
+            if row is None:
+                return
+            metadata = self._decode_display_metadata(row["display_metadata"]) or {}
+            if metadata.get("_omnio_approval_id") == approval_id:
+                metadata.pop("_omnio_approval_id")
+                conn.execute(
+                    "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                    (self._encode_display_metadata(metadata), row["id"]),
+                )
+
+        self._execute_write(_confirm)
 
     def set_latest_matching_message_display_kind(
         self, session_id: str, *, role: str, content: str, display_kind: str,

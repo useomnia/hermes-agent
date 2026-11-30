@@ -183,10 +183,6 @@ def _complete_brand_setup_succeeded(function_result: Any) -> bool:
 # 4: approval closes can resume an Omnia server-enforced MCP round.
 TURN_CONTINUATION_API_VERSION = 4
 _CONTINUATION_APPROVAL_SCOPES = frozenset({"once", "session", "always", "deny"})
-_SERVER_APPROVAL_CLOSE_RESULTS = {
-    "deny": json.dumps({"error": "The user denied this action."}),
-    "moved_on": json.dumps({"error": "The user moved on."}),
-}
 _CONTINUATION_INTERRUPTED_RESULT = json.dumps(
     {
         "status": "interrupted",
@@ -276,13 +272,15 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
                 raise ValueError("continuation.close.requestState must be a non-empty string")
             if gated is None or not gated["tool"].startswith("mcp__connectors__"):
                 raise ValueError("a server approval close requires the connector tool and arguments")
+            from tools.tool_approval import server_approval_terminal_result
+
             return {
                 "kind": kind,
                 "tool_call_id": tool_call_id,
                 "scope": scope,
                 "gated": gated,
                 "request_state": request_state,
-                "content": _SERVER_APPROVAL_CLOSE_RESULTS.get(scope),
+                "content": server_approval_terminal_result(scope, request_state),
             }
 
         from tools.tool_approval import _denial_result
@@ -4222,8 +4220,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     elif close.get("kind") == "approval":
                         entry["kind"] = "approval"
                         if server_approval:
-                            if close.get("content") is not None:
-                                entry["output"] = close["content"]
+                            output = info.get("approval_output", close.get("content"))
+                            if isinstance(output, str):
+                                entry.update(output=output, approval_id=close["request_state"])
                         else:
                             entry["choice"] = close["scope"]
                 closed.append(entry)
@@ -8986,8 +8985,6 @@ class APIServerAdapter(BasePlatformAdapter):
                 ],
             )
             for item in continuation_closed:
-                if "output" in item:
-                    emitter.function_call_output(item["tool_call_id"], item["output"])
                 if "choice" not in item:
                     continue
                 choice = item["choice"]
@@ -9458,6 +9455,26 @@ class APIServerAdapter(BasePlatformAdapter):
             "lock": asyncio.Lock(),
         }
 
+        from gateway.omnio_approval_output import APPROVAL_OUTPUT_WAIT_SECONDS, persist_approval_output
+        from tools.tool_approval import ApprovalOutputNotPersisted
+
+        async def _persist_connector_approval(call_id: str, approval_id: str, output: str) -> None:
+            item = await persist_approval_output(conversation_id, turn_id, approval_id, call_id, output)
+            db = await self._ensure_session_db_async()
+            if db is not None:
+                await asyncio.to_thread(db.confirm_approval_output_checkpoint, session_id, call_id, approval_id)
+            emitter.function_call_output(item)
+
+        def _checkpoint_connector_approval(call_id: str, approval_id: str, output: str) -> None:
+            future = asyncio.run_coroutine_threadsafe(
+                _persist_connector_approval(call_id, approval_id, output), loop,
+            )
+            try:
+                future.result(timeout=APPROVAL_OUTPUT_WAIT_SECONDS)
+            except TimeoutError:
+                future.cancel()
+                raise ApprovalOutputNotPersisted("Omnia did not acknowledge the connector approval result.") from None
+
         # Background task outlives the HTTP response (and thus the middleware
         # profile scope). Capture now and re-enter inside the task/executor.
         async def _run_and_close():
@@ -9485,6 +9502,23 @@ class APIServerAdapter(BasePlatformAdapter):
                     emitter.response_incomplete()
                     _legacy_terminal("run.cancelled")
                     return
+                checkpointed_call_ids = set()
+                for item in continuation_closed:
+                    if "output" in item:
+                        await _persist_connector_approval(
+                            item["tool_call_id"], item["approval_id"], item["output"],
+                        )
+                        checkpointed_call_ids.add(item["tool_call_id"])
+
+                for message in conversation_history:
+                    metadata = message.get("display_metadata")
+                    if (
+                        isinstance(metadata, dict)
+                        and metadata.get("_omnio_approval_id")
+                        and message.get("tool_call_id") not in checkpointed_call_ids
+                    ):
+                        raise ApprovalOutputNotPersisted("Omnia has not acknowledged a saved connector approval result.")
+
                 # Off the loop, unlike the rest of this coroutine. ``_create_agent``
                 # joins background MCP discovery, which can block for as long as a
                 # slow MCP server takes to enumerate; this body runs as a bare task
@@ -9522,6 +9556,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         )
 
                 agent = await self._run_in_executor_tracked(_build_agent)
+                agent._omnio_approval_output_checkpoint = _checkpoint_connector_approval
                 agent._preserve_durable_user_turns = uses_session_history and turn_id is not None
                 agent.context_notes_callback = _context_notes_cb
 

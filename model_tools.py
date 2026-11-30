@@ -1453,6 +1453,13 @@ def handle_function_call(
                     )
             else:
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
+                    from tools.tool_approval import get_resumed_server_approval
+
+                    resumed = get_resumed_server_approval(tool_call_id or "")
+                    if resumed is not None:
+                        from tools.mcp_tool import resume_server_approved_connector_call
+
+                        return resume_server_approved_connector_call(resumed.tool, resumed.arguments)
                     return registry.dispatch(
                         function_name, next_args,
                         task_id=task_id,
@@ -1505,6 +1512,13 @@ def handle_function_call(
             middleware_trace=list(_tool_middleware_trace),
         )
 
+        from tools.tool_approval import ServerApprovalResult, ServerApprovalTerminalResult
+
+        # Deny and moved-on are fixed literals shared with the recovery checkpoint.
+        if isinstance(result, ServerApprovalTerminalResult):
+            return result
+        approval_id = result.approval_id if isinstance(result, ServerApprovalResult) else None
+
         # Generic tool-result canonicalization seam: plugins receive the
         # final result string (JSON, usually) and may replace it by
         # returning a string from transform_tool_result. Runs after
@@ -1534,7 +1548,7 @@ def handle_function_call(
                 )
                 for hook_result in hook_results:
                     if isinstance(hook_result, str):
-                        result = hook_result
+                        result = ServerApprovalResult(hook_result, approval_id) if approval_id else hook_result
                         break
         except Exception as _hook_err:
             logger.debug("transform_tool_result hook error: %s", _hook_err)

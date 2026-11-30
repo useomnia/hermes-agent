@@ -101,6 +101,43 @@ class ToolApprovalDenial(str):
     effect_disposition = "none"
 
 
+class ApprovalOutputNotPersisted(RuntimeError):
+    """Stop the turn before the model sees an unconfirmed approval result."""
+
+
+class ServerApprovalResult(str):
+    """A server-approved result awaiting the Omnia transcript checkpoint."""
+
+    approval_id: str
+
+    def __new__(cls, output: str, approval_id: str):
+        result = super().__new__(cls, output)
+        result.approval_id = approval_id
+        return result
+
+    def __getnewargs__(self):
+        return str(self), self.approval_id
+
+
+class ServerApprovalTerminalResult(ServerApprovalResult, ToolApprovalDenial):
+    """A fixed Deny or moved-on result from an authoritative approval."""
+
+
+_SERVER_APPROVAL_CLOSE_MESSAGES = {
+    "deny": "The user denied this action.",
+    "moved_on": "The user moved on.",
+}
+
+
+def server_approval_terminal_result(
+    scope: str, approval_id: str,
+) -> ServerApprovalTerminalResult | None:
+    message = _SERVER_APPROVAL_CLOSE_MESSAGES.get(scope)
+    if message is None:
+        return None
+    return ServerApprovalTerminalResult(json.dumps({"error": message}), approval_id)
+
+
 _lock = threading.Lock()
 # session_key -> tool names approved for the whole conversation.
 _session_approved: dict[str, set[str]] = {}
@@ -1095,7 +1132,7 @@ def maybe_require_tool_approval(
     """
     resumed = get_resumed_server_approval(tool_call_id)
     if resumed is not None:
-        if resumed.tool != function_name or not mcp_tool_uses_server_approvals(function_name):
+        if resumed.tool != function_name:
             return ToolApprovalDenial(json.dumps({
                 "error": "The saved approval does not match an available server-approved connector tool.",
             }))

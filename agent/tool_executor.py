@@ -54,7 +54,7 @@ from tools.tool_result_storage import (
     maybe_persist_tool_result,
     enforce_turn_budget,
 )
-from tools.tool_approval import ToolApprovalDenial
+from tools.tool_approval import ApprovalOutputNotPersisted, ServerApprovalResult, ToolApprovalDenial
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -147,18 +147,24 @@ def _flush_session_db_after_tool_progress(
     messages: list,
     *,
     stage: str,
+    approval_result: ServerApprovalResult | None = None,
 ) -> None:
-    """Best-effort incremental SessionDB flush for tool-call progress.
-
-    Tool execution can perform side effects that terminate or restart the
-    current Hermes process before the normal turn-end persistence path runs.
-    Flush the already-appended assistant/tool messages immediately so the
-    transcript survives destructive-but-valid tool calls.
-    """
+    """Flush tool-call progress before the next provider request."""
+    checkpoint = getattr(agent, "_omnio_approval_output_checkpoint", None)
+    if approval_result is not None:
+        tool_message = messages[-1]
+        if isinstance(approval_result, ToolApprovalDenial):
+            # Deny and moved-on are fixed literals, independent of tool output.
+            tool_message["content"] = str(approval_result)
+        tool_message["display_metadata"] = {"_omnio_approval_id": approval_result.approval_id}
     try:
         agent._flush_messages_to_session_db(messages)
     except Exception as exc:
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
+    if approval_result is not None and callable(checkpoint):
+        if tool_message.get(_ra()._DB_PERSISTED_MARKER) is not True:
+            raise ApprovalOutputNotPersisted("Could not save the connector approval result.")
+        checkpoint(tool_message["tool_call_id"], approval_result.approval_id, tool_message["content"])
 
 
 def _mark_omnio_timeout_tool_result(agent, tool_message: dict, tool_call_id: str) -> None:
@@ -912,6 +918,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # loop. Prefer that real result over a fabricated timeout message — the
         # tool genuinely succeeded, just slightly late.
         effect_disposition = None
+        approval_result = None
         if i in timed_out_indices and r is None:
             suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
             function_result = f"Error executing tool '{name}': timed out after {suffix}"
@@ -964,9 +971,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tool_duration = 0.0
         else:
             function_name, function_args, function_result, tool_duration, is_error, blocked, middleware_trace = r
-            if blocked:
-                effect_disposition = "none"
-            elif isinstance(function_result, ToolApprovalDenial):
+            if isinstance(function_result, ServerApprovalResult):
+                approval_result = function_result
+            if blocked or isinstance(function_result, ToolApprovalDenial):
                 effect_disposition = "none"
             elif isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
                 effect_disposition = "unknown"
@@ -1091,6 +1098,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             agent,
             messages,
             stage=f"tool result {name}",
+            approval_result=approval_result,
         )
 
     # ── Per-turn aggregate budget enforcement ─────────────────────────
@@ -1662,6 +1670,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
+        approval_result = function_result if isinstance(function_result, ServerApprovalResult) else None
         if isinstance(function_result, ToolApprovalDenial):
             effect_disposition = "none"
 
@@ -1804,6 +1813,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             agent,
             messages,
             stage=f"tool result {function_name}",
+            approval_result=approval_result,
         )
 
         if not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off":

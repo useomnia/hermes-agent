@@ -28,6 +28,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from agent import apply_patch_tool
+from tools.tool_approval import ApprovalOutputNotPersisted
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.conversation_compression import (
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE,
@@ -1289,6 +1290,8 @@ def run_conversation(
                     server_rounds[_call_id] = ServerApprovalResume(
                         _durable_grant["request_state"], _gated["tool"], _gated["arguments"],
                     )
+                    _name = _gated["tool"]
+                    _arguments = json.dumps(_gated["arguments"], ensure_ascii=False)
                 elif not rehydrate_resolved_approval(
                     get_current_tool_approval_session_key(),
                     _call_id,
@@ -7040,6 +7043,8 @@ def run_conversation(
                     agent._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
                 break
             
+        except ApprovalOutputNotPersisted:
+            raise
         except Exception as e:
             # Phase-aware error classification. The huge outer try/except spans
             # both the actual API request and all local post-processing of the

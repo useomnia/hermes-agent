@@ -5331,6 +5331,21 @@ class _ServerApprovalFinal(NamedTuple):
                 return outcome, None
         return None
 
+    def approval_id(self) -> str | None:
+        approval = (self.meta or {}).get("omnia/approval")
+        value = approval.get("approvalId") if isinstance(approval, dict) else None
+        return value if isinstance(value, str) and value else None
+
+    def model_output(self, approval_id: str, outcome: str) -> str:
+        from tools.tool_approval import ServerApprovalResult, server_approval_terminal_result
+
+        if outcome == "allowed":
+            return ServerApprovalResult(self.output, approval_id)
+        scope = {"denied": "deny", "superseded": "moved_on", "stopped": "moved_on"}.get(outcome)
+        if scope is not None:
+            return server_approval_terminal_result(scope, approval_id) or self.output
+        return self.output
+
 
 def _parse_approval_challenge(result, call_id):
     from mcp.types import ElicitRequest
@@ -5423,7 +5438,11 @@ def _drive_server_approval(
 
     result = send(request_state)
     if isinstance(result, _ServerApprovalFinal):
-        if request_state is not None and result.decision(request_state) is None:
+        approval_id = request_state or result.approval_id()
+        decision = result.decision(approval_id) if approval_id else None
+        if decision is not None and approval_id is not None:
+            return result.model_output(approval_id, decision[0])
+        if request_state is not None:
             return json.dumps({"error": "MCP server did not confirm the saved approval."})
         return result.output
     if request_state is not None:
@@ -5450,8 +5469,11 @@ def _drive_server_approval(
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
             result = send(approval_id, responses)
             if isinstance(result, _ServerApprovalFinal):
-                outcome, scope = result.decision(approval_id) or ("denied", None)
-                return result.output
+                decision = result.decision(approval_id)
+                if decision is None:
+                    return result.output
+                outcome, scope = decision
+                return result.model_output(approval_id, outcome)
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
             if choice is None:
@@ -5469,6 +5491,15 @@ def _drive_server_approval(
         return json.dumps({"error": str(exc)})
     finally:
         card.finish(outcome, scope, reason)
+
+
+def resume_server_approved_connector_call(tool_name: str, arguments: dict) -> str:
+    """Retry a saved call using the configured v2 session, even off catalog."""
+    server = _get_connected_server_for_call("connectors")
+    if server is None or server._config.get("approvals") != "server":
+        raise RuntimeError("Could not reach Omnia's connector approval route.")
+    tool_slug = tool_name.removeprefix("mcp__connectors__")
+    return _make_tool_handler("connectors", tool_slug, server.tool_timeout)(arguments)
 
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
