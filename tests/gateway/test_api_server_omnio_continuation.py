@@ -456,7 +456,116 @@ async def test_question_completion_survives_missing_wait_metadata(adapter, db):
     assert not any(e["type"] == "response.omnio.interaction_completed" for e in events)
 
 
+def _approval_result(output: str, /, **fields) -> dict:
+    return {
+        "kind": "approval_result",
+        "tool_call_id": "write-1",
+        "approval_id": "c1ecc36c-61c8-415f-933e-be7638d320c7",
+        "tool": "mcp__connectors__write",
+        "arguments": {"title": "café", "count": 2},
+        "output": output,
+        **fields,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [
+    '{ "result": {"title": "café", "count": 2} }',
+    '{"error": "The user denied this action."}',
+    '{"error": "The user moved on."}',
+    '{"error": "The action may have run. The outcome is unknown."}',
+])
+async def test_stored_approval_result_reaches_the_agent_once(adapter, db, output):
+    db.append_message(SESSION, "user", "Write it")
+    # Keep the original Tool Search wrapper when the session already has it.
+    original_call = _call("write-1", "tool_call", '{"name":"mcp__connectors__write"}')
+    db.append_message(SESSION, "assistant", "", tool_calls=[original_call])
+    agent = _agent()
+    close = _approval_result(output)
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent) as create_agent:
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            kwargs = await _wait_for_run(agent)
+            replay = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert replay.status == 202, await replay.text()
+            assert (await replay.json())["run_id"] == run_id
+            create_agent.assert_called_once()
+            agent.run_conversation.assert_called_once()
+
+    history = kwargs["conversation_history"]
+    assert history[-2]["tool_calls"] == [original_call]
+    assert history[-1]["tool_call_id"] == "write-1"
+    assert history[-1]["content"] == output
+    rows = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+    assert [row["content"] for row in rows] == [output]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seeded_pair", [True, False])
+async def test_replacement_receives_the_stored_approval_pair(adapter, db, seeded_pair):
+    output = '  {"result":"record saved"}\n'
+    close = _approval_result(output)
+    db.append_message(SESSION, "user", "Write it")
+    if seeded_pair:
+        db.append_message(SESSION, "assistant", "", tool_calls=[
+            _call("write-1", close["tool"], json.dumps(close["arguments"])),
+        ])
+        db.append_message(SESSION, "tool", output, tool_call_id="write-1", tool_name=close["tool"])
+    agent = _agent()
+    original_rows = db.get_messages(SESSION)
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            history = (await _wait_for_run(agent))["conversation_history"]
+
+    assert [message["role"] for message in history] == ["user", "assistant", "tool"]
+    [call] = history[1]["tool_calls"]
+    assert call["id"] == history[2]["tool_call_id"] == "write-1"
+    assert call["function"]["name"] == close["tool"]
+    assert json.loads(call["function"]["arguments"]) == close["arguments"]
+    assert history[2]["content"] == output
+    if seeded_pair:
+        assert db.get_messages(SESSION) == original_rows
+
+
+def test_replayed_approval_close_keeps_the_existing_output(db):
+    close = _approval_result('{"result":"first"}')
+    db.append_message(SESSION, "user", "Write it")
+
+    def apply(payload):
+        return db.close_continuation_tail(
+            SESSION, _parse_continuation({"close": payload}),
+            interrupted_content="interrupted",
+            is_interaction_tool=lambda name: name == "request_user_input",
+        )
+
+    assert apply(close)[0] == "ok"
+    original_rows = db.get_messages(SESSION)
+    assert apply({**close, "output": '{"result":"different"}'})[0] == "ok"
+    assert db.get_messages(SESSION) == original_rows
+
+
 class TestParseContinuation:
+    @pytest.mark.parametrize("fields", [
+        {"approval_id": "invalid"},
+        {"approval_id": 42},
+        {"tool": ""},
+        {"arguments": []},
+        {"output": None},
+        {"requestState": "removed wire"},
+    ])
+    def test_rejects_malformed_approval_result(self, fields):
+        with pytest.raises(ValueError):
+            _parse_continuation({"close": _approval_result("stored", **fields)})
+
+    def test_approval_result_accepts_empty_output(self):
+        close = _parse_continuation({"close": _approval_result("")})
+        assert close["content"] == ""
+
     def test_no_close(self):
         assert _parse_continuation({}) is None
         assert _parse_continuation({"close": None}) is None
@@ -497,24 +606,6 @@ class TestParseContinuation:
             }
         )
         assert close["gated"] == {"tool": "mcp_connectors_write", "arguments": {"id": 7}}
-        assert "request_state" not in close
-
-    @pytest.mark.parametrize("fields", [
-        {"requestState": None},
-        {"requestState": " "},
-        {"requestState": 42},
-        {"tool": "mcp__other__write"},
-        {"tool": None},
-        {"arguments": []},
-        {"scope": "session"},
-    ])
-    def test_server_approval_requires_the_saved_connector_round(self, fields):
-        close = {
-            "kind": "approval", "tool_call_id": "w1", "scope": "once",
-            "tool": "mcp__connectors__write", "arguments": {"id": 7}, "requestState": "approval-id",
-        }
-        with pytest.raises(ValueError):
-            _parse_continuation({"close": {**close, **fields}})
 
     def test_approval_without_a_gated_call_carries_none(self):
         close = _parse_continuation(
@@ -534,7 +625,6 @@ class TestParseContinuation:
             {"close": {"kind": "answer", "tool_call_id": "q1"}},
             {"close": {"kind": "answer", "tool_call_id": "", "response": "x"}},
             {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "forever"}},
-            {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "moved_on"}},
             {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "once", "tool": {"name": "x", "arguments": {}}}},
             {"close": {"kind": "resume"}},
             {"close": None, "extra": 1},

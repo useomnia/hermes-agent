@@ -6807,10 +6807,10 @@ class SessionDB:
         - ``{"kind": "approval", "tool_call_id", "scope", "content"}``: a
           ``deny`` records ``content`` as the gated call's result; any other
           scope stores a durable grant on the assistant row so the
-          continuation re-dispatches exactly that call. A server-enforced
-          approval with ``request_state`` keeps the saved round available
-          across handover. Its terminal result, if supplied, closes the call
-          in the same transaction.
+          continuation re-dispatches exactly that call.
+        - ``{"kind": "approval_result", "tool_call_id", "content", ...}``:
+          saves the stored outcome and restores its call if missing. A
+          completed result for that ID makes the close a no-op.
 
         Unresolved siblings of an answered or approved call are closed as
         interrupted. Replaying the same closing step is idempotent; a
@@ -6819,13 +6819,7 @@ class SessionDB:
         Returns ``("ok" | "not_resumable" | "not_found" | "conflict", info)``.
         """
         step = close if isinstance(close, dict) else {}
-        kind = step.get("kind")
         target_id = step.get("tool_call_id")
-        request_state = step.get("request_state") if kind == "approval" else None
-        if request_state is not None:
-            defers_call = step.get("content") is None
-        else:
-            defers_call = kind == "approval" and step.get("scope") != "deny"
         stored_interrupted = self._encode_content(interrupted_content)
         notes = list(notes or [])
         if notes and not continuation_id:
@@ -6882,16 +6876,12 @@ class SessionDB:
             name = function.get("name") if isinstance(function, dict) else None
             return name if isinstance(name, str) and name else None
 
-        def _append_tool(conn, call_id: str, name: Optional[str], content: Any, *, approval_id=None) -> None:
-            metadata = {"_omnio_approval_id": approval_id} if approval_id else None
+        def _append_tool(conn, call_id: str, name: Optional[str], content: Any) -> None:
             conn.execute(
                 "INSERT INTO messages "
                 "(session_id, role, content, tool_call_id, tool_name, "
-                "timestamp, observed, active, display_metadata) VALUES (?, 'tool', ?, ?, ?, ?, 0, 1, ?)",
-                (
-                    session_id, content, call_id, _scrub_surrogates(name), time.time(),
-                    self._encode_display_metadata(metadata),
-                ),
+                "timestamp, observed, active) VALUES (?, 'tool', ?, ?, ?, ?, 0, 1)",
+                (session_id, content, call_id, _scrub_surrogates(name), time.time()),
             )
             conn.execute(
                 "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
@@ -6899,6 +6889,14 @@ class SessionDB:
             )
 
         def _do(conn):
+            kind = step.get("kind")
+            if kind == "approval_result" and conn.execute(
+                "SELECT 1 FROM messages WHERE session_id = ? AND role = 'tool' "
+                "AND tool_call_id = ? LIMIT 1",
+                (session_id, target_id),
+            ).fetchone():
+                kind = None
+
             rows = conn.execute(
                 "SELECT id, role, content, tool_call_id, tool_calls, display_metadata "
                 "FROM messages WHERE session_id = ? AND active = 1 "
@@ -6926,14 +6924,14 @@ class SessionDB:
             if assistant_idx is None:
                 return "not_resumable", {"reason": "orphan_tool_results"}
             anchor = rows[assistant_idx]
-            if anchor["role"] == "user":
+            if anchor["role"] == "user" and kind != "approval_result":
                 if assistant_idx != len(rows) - 1:
                     return "not_resumable", {"reason": "orphan_tool_results"}
                 if kind not in (None, "interrupted"):
                     return "not_found", {"reason": "no_pending_call"}
                 return _with_notes(conn, anchor, {"tail": "user", "closed": []})
             calls = _calls(anchor["tool_calls"])
-            if not calls:
+            if not calls and kind != "approval_result":
                 return "not_resumable", {"reason": "final_assistant_message"}
             call_ids = [call.get("id") for call in calls if isinstance(call.get("id"), str)]
             results = {
@@ -6950,8 +6948,15 @@ class SessionDB:
                 grants = {}
 
             target = None
-            grant = None
-            if kind in ("answer", "approval"):
+            if kind == "approval_result":
+                target = next((call for call in calls if call.get("id") == target_id), None)
+                if target is None and any(
+                    call.get("id") == target_id
+                    for row in rows[:assistant_idx]
+                    for call in _calls(row["tool_calls"])
+                ):
+                    return "not_resumable", {"reason": "approval_call_outside_tail"}
+            elif kind in ("answer", "approval"):
                 target = next((call for call in calls if call.get("id") == target_id), None)
                 target_name = _call_name(target) if target is not None else None
                 if target is None or target_name is None:
@@ -6959,49 +6964,17 @@ class SessionDB:
                 interaction = is_interaction_tool(target_name)
                 if (kind == "answer") != interaction:
                     return "not_found", {"reason": "wrong_call_kind"}
-                if request_state is not None and target_name not in (step["gated"]["tool"], "tool_call"):
-                    return "not_found", {"reason": "wrong_call_kind"}
-                if defers_call or request_state is not None:
-                    raw_arguments = target["function"].get("arguments")
-                    grant = {
-                        "scope": step.get("scope"),
-                        "tool_name": target_name,
-                        "arguments": raw_arguments if isinstance(raw_arguments, str) else "{}",
-                    }
-                    if request_state:
-                        grant.update(
-                            request_state=request_state,
-                            gated=step["gated"],
-                        )
+                grants_call = kind == "approval" and step.get("scope") != "deny"
                 existing = results.get(target_id)
-                previous_grant = grants.get(target_id)
-                if previous_grant is not None:
-                    if request_state is not None or "request_state" in previous_grant:
-                        # An authoritative supersession can settle a staged
-                        # Allow while its exact call still has no result.
-                        if (
-                            step.get("scope") == "moved_on"
-                            and existing is None
-                            and previous_grant.get("scope") in ("once", "always")
-                        ):
-                            previous_grant = {**previous_grant, "scope": "moved_on"}
-                        if previous_grant != grant:
-                            return "conflict", {"replayed": True}
-                    elif defers_call and previous_grant.get("scope") != step.get("scope"):
+                if grants_call and target_id in grants:
+                    # The grant may already have been consumed: the approved
+                    # call then has its real result, which is not a conflict.
+                    same = grants[target_id].get("scope") == step.get("scope")
+                    if not same:
                         return "conflict", {"replayed": True}
-                    if defers_call and existing is None:
-                        return _with_notes(conn, anchor, {"replayed": True}, deferred=True)
+                    return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
                 if existing is not None:
-                    result_metadata = self._decode_display_metadata(existing["display_metadata"]) or {}
-                    if request_state is not None and defers_call and result_metadata.get("_omnio_approval_id") == request_state:
-                        return _with_notes(conn, anchor, {
-                            "replayed": True,
-                            "closed": [target_id],
-                            "approval_output": self._decode_content(existing["content"]),
-                        })
-                    if defers_call and previous_grant is not None:
-                        return _with_notes(conn, anchor, {"replayed": True})
-                    same = not defers_call and (
+                    same = not grants_call and (
                         existing["content"] == self._encode_content(step.get("content"))
                         or (
                             kind == "answer"
@@ -7012,12 +6985,7 @@ class SessionDB:
                     )
                     if not same:
                         return "conflict", {"replayed": True}
-                    replay: Dict[str, Any] = {"replayed": True}
-                    if request_state is not None:
-                        # A replacement can project the committed result when
-                        # the old Turn ended before its output was checkpointed.
-                        replay["closed"] = [target_id]
-                    return _with_notes(conn, anchor, replay)
+                    return _with_notes(conn, anchor, {"replayed": True})
             elif kind not in (None, "interrupted"):
                 return "not_found", {"reason": "unknown_close_kind"}
             elif kind is None and unresolved:
@@ -7027,25 +6995,54 @@ class SessionDB:
             for call in unresolved:
                 call_id = call["id"]
                 if target is not None and call_id == target_id:
-                    if grant is not None:
-                        grants[call_id] = grant
+                    if kind == "approval" and step.get("scope") != "deny":
+                        raw_arguments = (call.get("function") or {}).get("arguments")
+                        grants[call_id] = {
+                            "scope": step.get("scope"),
+                            "tool_name": _call_name(call),
+                            "arguments": (
+                                raw_arguments if isinstance(raw_arguments, str) else "{}"
+                            ),
+                        }
                         metadata["_omnio_resolved_approvals"] = grants
                         conn.execute(
                             "UPDATE messages SET display_metadata = ? WHERE id = ?",
                             (self._encode_display_metadata(metadata), anchor["id"]),
                         )
-                    if not defers_call:
+                    else:
                         _append_tool(
                             conn,
                             call_id,
                             _call_name(call),
                             self._encode_content(step.get("content")),
-                            approval_id=request_state,
                         )
                     closed.append(call_id)
                     continue
                 _append_tool(conn, call_id, _call_name(call), stored_interrupted)
                 closed.append(call_id)
+            if kind == "approval_result" and target is None:
+                assert isinstance(target_id, str)
+                saved_call = {
+                    "id": target_id,
+                    "type": "function",
+                    "function": {
+                        "name": step["tool"],
+                        "arguments": json.dumps(step["arguments"], ensure_ascii=False),
+                    },
+                }
+                inserted, tool_calls_total = self._insert_message_rows(conn, session_id, [
+                    {"role": "assistant", "content": "", "tool_calls": [saved_call]},
+                    {
+                        "role": "tool", "tool_call_id": target_id,
+                        "tool_name": step["tool"], "content": step["content"],
+                    },
+                ])
+                conn.execute(
+                    "UPDATE sessions SET message_count = message_count + ?, "
+                    "tool_call_count = tool_call_count + ? WHERE id = ?",
+                    (inserted, tool_calls_total, session_id),
+                )
+                closed.append(target_id)
             # Read the metadata after granting approval so adding notes cannot
             # overwrite the durable grant written in this transaction.
             anchor = conn.execute(
@@ -7053,30 +7050,10 @@ class SessionDB:
             ).fetchone()
             return _with_notes(
                 conn, anchor, {"tail": "tool_calls", "closed": closed},
-                deferred=defers_call,
+                deferred=kind == "approval" and step.get("scope") != "deny",
             )
 
         return self._execute_write(_do)
-
-    def confirm_approval_output_checkpoint(self, session_id: str, call_id: str, approval_id: str) -> None:
-        """Clear the local pending marker after Omnia acknowledges the exact output."""
-        def _confirm(conn):
-            row = conn.execute(
-                "SELECT id, display_metadata FROM messages WHERE session_id = ? "
-                "AND role = 'tool' AND tool_call_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
-                (session_id, call_id),
-            ).fetchone()
-            if row is None:
-                return
-            metadata = self._decode_display_metadata(row["display_metadata"]) or {}
-            if metadata.get("_omnio_approval_id") == approval_id:
-                metadata.pop("_omnio_approval_id")
-                conn.execute(
-                    "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                    (self._encode_display_metadata(metadata), row["id"]),
-                )
-
-        self._execute_write(_confirm)
 
     def set_latest_matching_message_display_kind(
         self, session_id: str, *, role: str, content: str, display_kind: str,

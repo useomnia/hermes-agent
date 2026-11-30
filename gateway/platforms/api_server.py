@@ -180,7 +180,7 @@ def _complete_brand_setup_succeeded(function_result: Any) -> bool:
     )
 
 
-# 4: approval closes can resume an Omnia server-enforced MCP round.
+# 4: a continuation can deliver a stored approval result.
 TURN_CONTINUATION_API_VERSION = 4
 _CONTINUATION_APPROVAL_SCOPES = frozenset({"once", "session", "always", "deny"})
 _CONTINUATION_INTERRUPTED_RESULT = json.dumps(
@@ -211,7 +211,8 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
     A continuation runs the agent from the session's saved history with no
     user message. Its optional ``close`` finishes an unfinished tool-call
     block first: ``interrupted`` closes every unresolved call, ``answer`` gives
-    a timed-out question its answer, and ``approval`` applies a late decision.
+    a timed-out question its answer, ``approval`` applies a late decision, and
+    ``approval_result`` delivers a result already stored by Omnia.
     """
     if not isinstance(value, dict) or not set(value) <= {"close", "notes"}:
         raise ValueError("continuation may only contain 'close' and 'notes'")
@@ -250,14 +251,10 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             "content": json.dumps(result, ensure_ascii=False),
         }
     if kind == "approval":
-        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments", "requestState"}:
+        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments"}:
             raise ValueError("unexpected field in an approval close")
         scope = close.get("scope")
-        server_approval = "requestState" in close
-        if server_approval:
-            if scope not in ("once", "always", "deny", "moved_on"):
-                raise ValueError("a server approval close requires scope once, always, deny or moved_on")
-        elif not isinstance(scope, str) or scope not in _CONTINUATION_APPROVAL_SCOPES:
+        if scope not in _CONTINUATION_APPROVAL_SCOPES:
             raise ValueError("continuation.close.scope must be once, session, always or deny")
         # The gated call as the host kept it while the card was open, for a
         # session that no longer remembers what the approval asked.
@@ -266,23 +263,6 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             gated = _pending_call({"tool": close.get("tool"), "arguments": close.get("arguments")})
             if gated is None:
                 raise ValueError("continuation.close.tool and arguments must name the gated call")
-        if server_approval:
-            request_state = close["requestState"]
-            if not isinstance(request_state, str) or not request_state.strip():
-                raise ValueError("continuation.close.requestState must be a non-empty string")
-            if gated is None or not gated["tool"].startswith("mcp__connectors__"):
-                raise ValueError("a server approval close requires the connector tool and arguments")
-            from tools.tool_approval import server_approval_terminal_result
-
-            return {
-                "kind": kind,
-                "tool_call_id": tool_call_id,
-                "scope": scope,
-                "gated": gated,
-                "request_state": request_state,
-                "content": server_approval_terminal_result(scope, request_state),
-            }
-
         from tools.tool_approval import _denial_result
 
         return {
@@ -293,7 +273,30 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             "content": str(_denial_result("deny")) if scope == "deny" else None,
             **({"gated": gated} if gated is not None else {}),
         }
-    raise ValueError("continuation.close.kind must be interrupted, answer or approval")
+    if kind == "approval_result":
+        if set(close) != {"kind", "tool_call_id", "approval_id", "tool", "arguments", "output"}:
+            raise ValueError("an approval_result close requires approval_id, tool, arguments and output")
+        approval_id = close["approval_id"]
+        if not isinstance(approval_id, str):
+            raise ValueError("continuation.close.approval_id must be a UUID")
+        try:
+            uuid.UUID(approval_id)
+        except ValueError:
+            raise ValueError("continuation.close.approval_id must be a UUID") from None
+        call = _pending_call(close)
+        if call is None:
+            raise ValueError("continuation.close.tool and arguments must name the saved call")
+        output = close["output"]
+        if not isinstance(output, str):
+            raise ValueError("continuation.close.output must be a string")
+        return {
+            "kind": kind,
+            "tool_call_id": tool_call_id,
+            "approval_id": approval_id,
+            "content": output,
+            **call,
+        }
+    raise ValueError("continuation.close.kind must be interrupted, answer, approval or approval_result")
 
 
 def _boot_mark(name: str) -> None:
@@ -4152,13 +4155,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
         status, info = await asyncio.to_thread(_close, close)
         note: Optional[str] = None
-        server_approval = close is not None and "request_state" in close
         # A gated call nested inside execute_code has no call of its own in
         # history; the gate remembered what it asked when the wait expired.
         expired = (
             take_expired_approval(grant_session_key, close["tool_call_id"])
-            if not server_approval
-            and status == "not_found"
+            if status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
             and close.get("kind") == "approval"
@@ -4166,7 +4167,6 @@ class APIServerAdapter(BasePlatformAdapter):
         )
         if (
             expired is None
-            and not server_approval
             and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
@@ -4214,17 +4214,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 closed_ids.append(target_id)
             for call_id in closed_ids:
                 entry: Dict[str, Any] = {"tool_call_id": call_id, "kind": "interrupted"}
-                if close is not None and call_id == target_id:
-                    if close.get("kind") == "answer":
-                        entry.update(kind="answer", choice=close["content"])
-                    elif close.get("kind") == "approval":
-                        entry["kind"] = "approval"
-                        if server_approval:
-                            output = info.get("approval_output", close.get("content"))
-                            if isinstance(output, str):
-                                entry.update(output=output, approval_id=close["request_state"])
-                        else:
-                            entry["choice"] = close["scope"]
+                if call_id == target_id and close.get("kind") == "answer":
+                    entry = {**entry, "kind": "answer", "choice": close["content"]}
+                elif call_id == target_id and close.get("kind") == "approval":
+                    entry = {**entry, "kind": "approval", "choice": close["scope"]}
+                elif close is not None and call_id == target_id and close.get("kind") == "approval_result":
+                    entry["kind"] = "approval"
                 closed.append(entry)
             return None, note, closed
         code = {
@@ -9455,26 +9450,6 @@ class APIServerAdapter(BasePlatformAdapter):
             "lock": asyncio.Lock(),
         }
 
-        from gateway.omnio_approval_output import APPROVAL_OUTPUT_WAIT_SECONDS, persist_approval_output
-        from tools.tool_approval import ApprovalOutputNotPersisted
-
-        async def _persist_connector_approval(call_id: str, approval_id: str, output: str) -> None:
-            item = await persist_approval_output(conversation_id, turn_id, approval_id, call_id, output)
-            db = await self._ensure_session_db_async()
-            if db is not None:
-                await asyncio.to_thread(db.confirm_approval_output_checkpoint, session_id, call_id, approval_id)
-            emitter.function_call_output(item)
-
-        def _checkpoint_connector_approval(call_id: str, approval_id: str, output: str) -> None:
-            future = asyncio.run_coroutine_threadsafe(
-                _persist_connector_approval(call_id, approval_id, output), loop,
-            )
-            try:
-                future.result(timeout=APPROVAL_OUTPUT_WAIT_SECONDS)
-            except TimeoutError:
-                future.cancel()
-                raise ApprovalOutputNotPersisted("Omnia did not acknowledge the connector approval result.") from None
-
         # Background task outlives the HTTP response (and thus the middleware
         # profile scope). Capture now and re-enter inside the task/executor.
         async def _run_and_close():
@@ -9502,23 +9477,6 @@ class APIServerAdapter(BasePlatformAdapter):
                     emitter.response_incomplete()
                     _legacy_terminal("run.cancelled")
                     return
-                checkpointed_call_ids = set()
-                for item in continuation_closed:
-                    if "output" in item:
-                        await _persist_connector_approval(
-                            item["tool_call_id"], item["approval_id"], item["output"],
-                        )
-                        checkpointed_call_ids.add(item["tool_call_id"])
-
-                for message in conversation_history:
-                    metadata = message.get("display_metadata")
-                    if (
-                        isinstance(metadata, dict)
-                        and metadata.get("_omnio_approval_id")
-                        and message.get("tool_call_id") not in checkpointed_call_ids
-                    ):
-                        raise ApprovalOutputNotPersisted("Omnia has not acknowledged a saved connector approval result.")
-
                 # Off the loop, unlike the rest of this coroutine. ``_create_agent``
                 # joins background MCP discovery, which can block for as long as a
                 # slow MCP server takes to enumerate; this body runs as a bare task
@@ -9556,7 +9514,6 @@ class APIServerAdapter(BasePlatformAdapter):
                         )
 
                 agent = await self._run_in_executor_tracked(_build_agent)
-                agent._omnio_approval_output_checkpoint = _checkpoint_connector_approval
                 agent._preserve_durable_user_turns = uses_session_history and turn_id is not None
                 agent.context_notes_callback = _context_notes_cb
 

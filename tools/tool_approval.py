@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import contextvars
 from collections import OrderedDict
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -42,7 +41,7 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Optional
 
 from tools.approval import get_current_session_key
 from tools.blocking_wait import BlockingWaitEntry, BlockingWaitRegistry
@@ -99,43 +98,6 @@ class ToolApprovalDenial(str):
     """
 
     effect_disposition = "none"
-
-
-class ApprovalOutputNotPersisted(RuntimeError):
-    """Stop the turn before the model sees an unconfirmed approval result."""
-
-
-class ServerApprovalResult(str):
-    """A server-approved result awaiting the Omnia transcript checkpoint."""
-
-    approval_id: str
-
-    def __new__(cls, output: str, approval_id: str):
-        result = super().__new__(cls, output)
-        result.approval_id = approval_id
-        return result
-
-    def __getnewargs__(self):
-        return str(self), self.approval_id
-
-
-class ServerApprovalTerminalResult(ServerApprovalResult, ToolApprovalDenial):
-    """A fixed Deny or moved-on result from an authoritative approval."""
-
-
-_SERVER_APPROVAL_CLOSE_MESSAGES = {
-    "deny": "The user denied this action.",
-    "moved_on": "The user moved on.",
-}
-
-
-def server_approval_terminal_result(
-    scope: str, approval_id: str,
-) -> ServerApprovalTerminalResult | None:
-    message = _SERVER_APPROVAL_CLOSE_MESSAGES.get(scope)
-    if message is None:
-        return None
-    return ServerApprovalTerminalResult(json.dumps({"error": message}), approval_id)
 
 
 _lock = threading.Lock()
@@ -439,30 +401,6 @@ def resolve_approval_target(
     ):
         return function_name, args
     return underlying_name, underlying_args
-
-
-class ServerApprovalResume(NamedTuple):
-    request_state: str
-    tool: str
-    arguments: dict
-
-
-_resumed_server_approvals: contextvars.ContextVar[dict[str, ServerApprovalResume] | None] = (
-    contextvars.ContextVar("resumed_server_approvals", default=None)
-)
-
-
-@contextmanager
-def bind_resumed_server_approvals(rounds: dict[str, ServerApprovalResume]):
-    token = _resumed_server_approvals.set(rounds)
-    try:
-        yield
-    finally:
-        _resumed_server_approvals.reset(token)
-
-
-def get_resumed_server_approval(tool_call_id: str) -> ServerApprovalResume | None:
-    return (_resumed_server_approvals.get() or {}).get(tool_call_id)
 
 
 def rehydrate_resolved_approval(
@@ -1130,13 +1068,6 @@ def maybe_require_tool_approval(
     tool-result string (the tool must not execute) on deny / skip / timeout /
     no-surface.
     """
-    resumed = get_resumed_server_approval(tool_call_id)
-    if resumed is not None:
-        if resumed.tool != function_name:
-            return ToolApprovalDenial(json.dumps({
-                "error": "The saved approval does not match an available server-approved connector tool.",
-            }))
-        return None
     if not is_gated_tool(function_name):
         return None
     from tools.interrupt import current_execution_scope

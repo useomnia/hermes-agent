@@ -493,6 +493,52 @@ def test_dangling_approval_continuation_consumes_once_grant_and_persists_real_re
     db.close()
 
 
+def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_path):
+    from contextlib import closing
+
+    from gateway.platforms.api_server import _parse_continuation
+
+    session_id = "stored-approval"
+    output = '{ "result": "café saved" }'
+    agent = _make_agent()
+    with closing(SessionDB(tmp_path / "state.db")) as db:
+        db.create_session(session_id, "api_server")
+        db.append_message(session_id, "user", "Write it")
+        close = _parse_continuation({"close": {
+            "kind": "approval_result",
+            "tool_call_id": "original-call",
+            "approval_id": "c1ecc36c-61c8-415f-933e-be7638d320c7",
+            "tool": "mcp__connectors__unregistered",
+            "arguments": {"title": "café"},
+            "output": output,
+        }})
+        status, _ = db.close_continuation_tail(
+            session_id, close,
+            interrupted_content="interrupted",
+            is_interaction_tool=lambda name: name == "request_user_input",
+        )
+        assert status == "ok"
+        agent.session_id = session_id
+        agent._session_db = db
+        agent._session_db_created = True
+        provider = agent.client.chat.completions.create
+        provider.return_value = _mock_response("done")
+        with (
+            patch.object(agent, "_execute_tool_calls") as execute,
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            agent.run_conversation(
+                None, conversation_history=db.get_messages_as_conversation(session_id), continuation=True,
+            )
+
+        execute.assert_not_called()
+        provider.assert_called_once()
+        [result] = [message for message in provider.call_args.kwargs["messages"] if message["role"] == "tool"]
+        assert result["tool_call_id"] == "original-call"
+        assert result["content"] == output
+
+
 def test_denied_dangling_approval_continuation_never_redispatches_or_adds_user():
     """A durable late Deny resumes from its result without asking again."""
     agent = _make_agent()

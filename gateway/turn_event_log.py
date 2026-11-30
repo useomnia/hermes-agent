@@ -864,12 +864,6 @@ class TurnEventEmitter:
             item=item,
         )
 
-    def function_call_output(self, item: Dict[str, Any]) -> None:
-        """Project the exact completed item acknowledged by the transcript."""
-        output_index = self._allocate_output_index()
-        for event in ("response.output_item.added", "response.output_item.done"):
-            self._emit(event, output_index=output_index, item=item)
-
     def function_call_incomplete(self, call_id: str) -> None:
         """Close a call announced by an abandoned provider stream attempt."""
         state = self._function_calls.pop(call_id, None)
