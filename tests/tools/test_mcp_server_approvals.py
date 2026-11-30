@@ -27,6 +27,7 @@ WRITE_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "write")
 READ_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "read")
 MCP_META = "io.modelcontextprotocol/"
 V2_PATH = "/api/agents/omnio/connectors-mcp-v2/brand"
+ALREADY_STARTED = "This action already started."
 
 
 def _tool_result(text, *, error=False, outcome=None, scope=None, approval_id=APPROVAL_ID):
@@ -76,7 +77,9 @@ def connectors(monkeypatch):
         response=None, reply_gate=None, legacy=False, rolled_back=False,
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
+        executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
     )
+    admission_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -128,13 +131,15 @@ def connectors(monkeypatch):
                     approval_id = server_state.approval_ids.setdefault(
                         call_id, APPROVAL_ID if not server_state.approval_ids else f"approval-{call_id}",
                     )
-                    # Only the server's record decides. The relay and the
-                    # advisory inputResponses never update this mapping.
+                    if server_state.pending_reply_gate is not None and (
+                        "inputResponses" in params
+                        or (server_state.hold_reconcile and "requestState" in params)
+                    ):
+                        server_state.awaiting_pending_reply.set()
+                        server_state.pending_reply_gate.wait(timeout=5)
+                    # The relay and advisory inputResponses never record a decision.
                     decision = server_state.decisions.get(call_id)
                     if decision is None or "requestState" not in params:
-                        if "inputResponses" in params and server_state.pending_reply_gate is not None:
-                            server_state.awaiting_pending_reply.set()
-                            server_state.pending_reply_gate.wait(timeout=5)
                         result = _challenge(call_id, server_state.scopes, approval_id)
                     elif decision in {"superseded", "stopped"}:
                         result = _tool_result(
@@ -142,16 +147,24 @@ def connectors(monkeypatch):
                         )
                     elif decision == "not_required":
                         result = _tool_result("ran", outcome=decision, approval_id=approval_id)
-                    else:
-                        if server_state.reply_gate is not None:
-                            server_state.reply_gate.wait(timeout=8)
-                        denied = decision == "deny"
+                    elif decision == "deny":
                         result = _tool_result(
-                            "The user denied this action." if denied else "ran",
-                            error=denied,
-                            outcome=None if server_state.omit_outcome else ("denied" if denied else "allowed"),
-                            scope=None if denied else decision,
-                            approval_id=approval_id,
+                            "The user denied this action.", error=True,
+                            outcome="denied", approval_id=approval_id,
+                        )
+                    else:
+                        with admission_lock:
+                            already_started = call_id in server_state.executions
+                            if not already_started:
+                                server_state.executions.append(call_id)
+                        if not already_started and server_state.reply_gate is not None:
+                            server_state.awaiting_admitted_reply.set()
+                            server_state.reply_gate.wait(timeout=8)
+                        result = _tool_result(
+                            ALREADY_STARTED if already_started else "ran",
+                            error=already_started,
+                            outcome=None if server_state.omit_outcome else "allowed",
+                            scope=decision, approval_id=approval_id,
                         )
                 leg = "initial" if "requestState" not in params else "retry"
                 if server_state.drop_replies.get(leg, 0):
@@ -328,10 +341,12 @@ def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
         call = workers.submit(_invoke)
         events.get(timeout=3)
         state.decisions["write-call"] = decision
-        expected = (
-            {"result": "ran"} if decision == "once"
-            else {"error": "The user denied this action."}
-        )
+        if decision == "deny":
+            expected = {"error": "The user denied this action."}
+        elif drop_reconcile:
+            expected = {"error": ALREADY_STARTED}
+        else:
+            expected = {"result": "ran"}
         assert call.result(timeout=3) == expected
     _, first = state.calls[0]
     assert [params for _, params in state.calls[1:]] == [
@@ -339,6 +354,7 @@ def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
     ] * (2 if drop_reconcile else 1)
     assert events.get(timeout=1)["interaction"] == {"timed_out": False, "answered": decision}
     assert events.empty()
+    assert state.executions == (["write-call"] if decision == "once" else [])
 
 
 @pytest.mark.parametrize("scopes", [(), ("once",), ("always",), ("always", "once")])
@@ -597,20 +613,28 @@ def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
     start(timeout=12)
     monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2")
     calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    messages = []
     with ThreadPoolExecutor(max_workers=1) as workers:
-        batch = workers.submit(_invoke_batch, batch_agent, calls)
+        batch = workers.submit(_invoke_batch, batch_agent, calls, messages)
         try:
             events.get(timeout=3)
             with pytest.raises(TimeoutError):
                 batch.result(timeout=2.1)
             assert _record_and_reply(state, "once")
+            assert state.awaiting_admitted_reply.wait(timeout=2)
             result = batch.result(timeout=3.5)
+            assert events.get(timeout=1)["interaction"] == {"answered": "deny", "timed_out": False}
+            assert events.empty()
         finally:
             state.reply_gate.set()
 
     assert result["read-call"] == {"result": "ran"}
-    write_result = str(result["write-call"])
-    assert "timed out after 2.0s" in write_result or "MCP call interrupted" in write_result
+    write_result = str(result["write-call"]).lower()
+    assert '"status": "timeout"' in write_result
+    assert "timed out" in write_result and "outcome is unknown" in write_result
+    write_message = next(msg for msg in messages if msg.get("tool_call_id") == "write-call")
+    assert write_message["effect_disposition"] == "unknown"
+    assert state.executions == ["write-call"]
     assert sum(params["name"] == "write" for _, params in state.calls) == 2
 
 
@@ -728,7 +752,8 @@ def test_transport_resend_preserves_the_approval_and_emits_one_card(connectors, 
         interaction = events.get(timeout=3)["interaction"]
         assert interaction["approval"]["approval_id"] == state.approval_ids["write-call"]
         assert _record_and_reply(state, "always")
-        assert call.result(timeout=3) == {"result": "ran"}
+        expected = {"error": ALREADY_STARTED} if dropped_leg == "retry" else {"result": "ran"}
+        assert call.result(timeout=3) == expected
 
     _, first = state.calls[0]
     _, retry = state.calls[-1]
@@ -741,6 +766,7 @@ def test_transport_resend_preserves_the_approval_and_emits_one_card(connectors, 
         **first, "requestState": APPROVAL_ID,
         "inputResponses": {"omnia_approval": {"action": "accept"}},
     }
+    assert state.executions == ["write-call"]
     assert state.approval_ids == {"write-call": APPROVAL_ID}
     assert events.get(timeout=1)["interaction"]["answered"] == "always"
     assert events.empty()
@@ -757,9 +783,12 @@ def test_transport_resend_is_bounded(connectors):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("when", ["before_first_park", "while_parked", "before_repark"])
-async def test_gateway_delivers_steer_when_reconcile_is_still_pending(
-    connectors, batch_agent, when,
+@pytest.mark.parametrize("when", [
+    "before_first_park", "while_parked", "before_repark",
+    "during_pending_reconcile", "during_final_reconcile",
+])
+async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
+    connectors, batch_agent, monkeypatch, when,
 ):
     state, start, _ = connectors
     start()
@@ -775,16 +804,23 @@ async def test_gateway_delivers_steer_when_reconcile_is_still_pending(
     steer = "Use the finished read to answer the question."
     if when == "before_first_park":
         assert batch_agent.steer(steer)
-    if when == "before_repark":
+    during_reconcile = when in {"during_pending_reconcile", "during_final_reconcile"}
+    if during_reconcile:
+        monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+        state.hold_reconcile = True
+    if during_reconcile or when == "before_repark":
         state.pending_reply_gate = threading.Event()
     calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
     messages = []
     batch = asyncio.create_task(asyncio.to_thread(_invoke_batch, batch_agent, calls, messages))
     try:
         await log.wait_for_change(0, timeout=3)
-        if when == "before_repark":
-            assert _reply("once")
+        if during_reconcile or when == "before_repark":
+            if when == "before_repark":
+                assert _reply("once")
             assert await asyncio.to_thread(state.awaiting_pending_reply.wait, 3)
+            if when == "during_final_reconcile":
+                state.decisions["write-call"] = "always"
             assert batch_agent.steer(steer)
             assert not adapter._supersede_steered_question(SURFACE, batch_agent)
             state.pending_reply_gate.set()
@@ -793,7 +829,10 @@ async def test_gateway_delivers_steer_when_reconcile_is_still_pending(
             assert adapter._supersede_steered_question(SURFACE, batch_agent)
 
         result = await asyncio.wait_for(asyncio.shield(batch), 4)
-        assert "approval_skipped" in str(result["write-call"])
+        if when == "during_final_reconcile":
+            assert result["write-call"] == {"result": "ran"}
+        else:
+            assert "approval_skipped" in str(result["write-call"])
         assert result["read-call"] == {"result": "ran"}
         assert messages[-1]["role"] == "user"
         assert steer in messages[-1]["content"]
@@ -817,8 +856,12 @@ async def test_gateway_delivers_steer_when_reconcile_is_still_pending(
     closed = [event for event in frames if event["type"] == "response.omnio.interaction_completed"]
     assert [event["tool_call_id"] for event in opened] == ["write-call"]
     assert len(closed) == 1
-    assert closed[0]["disposition"] == "supersede"
-    assert "timed_out" not in closed[0]
+    if when == "during_final_reconcile":
+        assert closed[0]["choice"] == "always"
+        assert "disposition" not in closed[0]
+    else:
+        assert closed[0]["disposition"] == "supersede"
+        assert "timed_out" not in closed[0]
     write_requests = [params for _, params in state.calls if params["name"] == "write"]
     assert len(write_requests) == (3 if when == "before_repark" else 2)
     assert write_requests[-1] == {**write_requests[0], "requestState": APPROVAL_ID}

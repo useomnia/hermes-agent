@@ -44,7 +44,11 @@ from tools.terminal_tool import (
     get_active_env,
 )
 from tools.interrupt import ToolBatchDeadline, bind_tool_batch_deadline
-from tools.mcp_tool import mcp_tool_is_read_only, mcp_tool_uses_server_approvals
+from tools.mcp_tool import (
+    MCPBatchTimeoutWithUnknownOutcome,
+    mcp_tool_is_read_only,
+    mcp_tool_uses_server_approvals,
+)
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
     maybe_persist_tool_result,
@@ -837,6 +841,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                                 _ra()._set_interrupt(True, tid)
                             except Exception:
                                 pass
+                        # Let MCP workers cancel their RPC and finish any open card.
+                        settling = {
+                            f for f in not_done
+                            if f.running() and future_to_index[f] in server_approval_calls
+                        }
+                        if settling:
+                            concurrent.futures.wait(settling, timeout=1.0)
                         break
 
                     # Check for interrupt — the per-thread interrupt signal
@@ -904,6 +915,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         if i in timed_out_indices and r is None:
             suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
             function_result = f"Error executing tool '{name}': timed out after {suffix}"
+            if mcp_tool_uses_server_approvals(name):
+                function_result += ". The tool outcome is unknown."
             effect_disposition = "unknown"
             _emit_terminal_post_tool_call(
                 agent,
@@ -955,6 +968,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 effect_disposition = "none"
             elif isinstance(function_result, ToolApprovalDenial):
                 effect_disposition = "none"
+            elif isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
+                effect_disposition = "unknown"
 
             if not blocked:
                 function_result = agent._append_guardrail_observation(

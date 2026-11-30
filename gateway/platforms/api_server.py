@@ -8152,9 +8152,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.get(run_id),
             )
 
+        def has_pending_steer() -> bool:
+            agent = self._active_run_agents.get(run_id)
+            return agent is not None and agent._has_pending_steer() is True
+
         return register_tool_approval_notify(
             run_id, _tool_interaction_notify, grant_session_key=grant_session_key,
-            on_waiting=on_waiting,
+            on_waiting=on_waiting, has_pending_steer=has_pending_steer,
         )
 
     def _make_run_custom_event_callback(

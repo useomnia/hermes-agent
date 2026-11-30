@@ -5002,7 +5002,9 @@ def _wrap_with_dashboard_oauth_flow(coro):
     return _scoped()
 
 
-def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
+def _run_on_mcp_loop(
+    coro_or_factory, timeout: float = 30, *, approval_leg: "_ApprovalRPCLeg | None" = None,
+):
     """Schedule a coroutine on the MCP event loop and block until done.
 
     Accepts either a coroutine object or a zero-arg callable that returns one.
@@ -5049,7 +5051,15 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     deadline = None if timeout is None else start_time + timeout
 
     while True:
-        if is_interrupted():
+        interrupted = is_interrupted()
+        if approval_leg is not None:
+            try:
+                approval_leg.check_deadline()
+            except _MCPBatchDeadlineExpired:
+                if not future.cancel():
+                    return future.result()
+                raise
+        if interrupted:
             future.cancel()
             raise InterruptedError("User sent a new message")
 
@@ -5280,7 +5290,30 @@ class _InvalidApprovalChallenge(ValueError):
 
 
 class _MCPBatchDeadlineExpired(TimeoutError):
-    pass
+    def __init__(self, *, admitted: bool):
+        super().__init__("MCP batch deadline expired")
+        self.admitted = admitted
+
+
+class MCPBatchTimeoutWithUnknownOutcome(str):
+    """A timed-out MCP call whose request may have reached the server."""
+
+
+class _ApprovalRPCLeg:
+    """Track admission across attempts of one logical RPC leg."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._admitted = False
+
+    def check_deadline(self, *, admitting: bool = False) -> None:
+        from tools.interrupt import tool_batch_deadline_expired
+
+        with self._lock:
+            if tool_batch_deadline_expired():
+                raise _MCPBatchDeadlineExpired(admitted=self._admitted)
+            if admitting:
+                self._admitted = True
 
 
 class _ServerApprovalFinal(NamedTuple):
@@ -5356,27 +5389,33 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     """Send each MCP leg outside the card's wait and trust the final result."""
     from mcp.types import ElicitResult
 
-    from tools.interrupt import is_interrupted
+    from tools.interrupt import interruption_reason, is_interrupted
     from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
 
     def send(state=None, response=None):
+        leg = _ApprovalRPCLeg()
         for attempt in range(_MAX_APPROVAL_RPC_ATTEMPTS):
-            if is_interrupted():
-                raise InterruptedError("Tool approval was superseded")
+            interrupted = is_interrupted()
+            leg.check_deadline()
+            if interrupted:
+                raise InterruptedError("MCP call interrupted")
             try:
                 return _run_on_mcp_loop(
                     lambda: call(
                         allow_input_required=True,
                         input_responses=response,
                         request_state=state,
+                        approval_leg=leg,
                     ),
                     timeout=timeout,
+                    approval_leg=leg,
                 )
             except Exception as exc:
                 if (
                     attempt + 1 == _MAX_APPROVAL_RPC_ATTEMPTS
                     or not _recover_approval_rpc_transport(server, exc, timeout)
                 ):
+                    leg.check_deadline()
                     raise
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
@@ -5410,11 +5449,14 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
             if choice is None:
-                reason = "superseded" if wait_reason == "superseded" else "expired"
+                reason = "expired"
+                if wait_reason == "superseded" or card.has_pending_steer():
+                    reason = "superseded"
                 return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
-        reason = "superseded"
+        if interruption_reason() == "interrupted" or card.has_pending_steer():
+            reason = "superseded"
         raise
     except _InvalidApprovalChallenge as exc:
         reason = None
@@ -5514,9 +5556,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 return json.dumps({"error": "MCP server approval requires a tool call ID"})
             origin_meta["omnia/toolCallId"] = call_id
 
-        async def _call(**round_fields):
-            from tools.interrupt import tool_batch_deadline_expired
-
+        async def _call(*, approval_leg: _ApprovalRPCLeg | None = None, **round_fields):
             _mark_server_call_started(server)
             # Only a tool that is still registered to this exact server and
             # explicitly advertises ``readOnlyHint: true`` may bypass the
@@ -5561,13 +5601,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     guarded_session, guard = guard_state if isinstance(guard_state, tuple) else (None, None)
 
                     async def send_rpc():
-                        if server_approvals:
-                            if tool_batch_deadline_expired():
-                                raise _MCPBatchDeadlineExpired()
+                        if approval_leg is not None:
                             if session is None:
                                 from tools.mcp_http_guard import MCPTransportFailedError
 
                                 raise MCPTransportFailedError("MCP session closed before RPC admission")
+                            approval_leg.check_deadline(admitting=True)
                         return await session.call_tool(tool_name, **call_kwargs)
 
                     if guarded_session is session and guard is not None:
@@ -5703,9 +5742,15 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # "offline" for the whole cooldown.
             _reset_server_error(server_name)
             return result
-        except _MCPBatchDeadlineExpired:
+        except _MCPBatchDeadlineExpired as exc:
             from tools.tool_approval import ToolApprovalDenial
 
+            if exc.admitted:
+                return MCPBatchTimeoutWithUnknownOutcome(json.dumps({
+                    "status": "timeout",
+                    "error": "MCP call timed out before a final reply. The tool outcome is unknown.",
+                    "outcome_uncertain": True,
+                }))
             return ToolApprovalDenial(json.dumps({
                 "status": "timeout", "error": "MCP batch deadline expired before RPC admission",
             }))
