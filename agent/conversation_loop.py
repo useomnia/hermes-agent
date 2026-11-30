@@ -1116,6 +1116,50 @@ def _notify_context_engine_turn_complete(
         )
 
 
+def _approval_ids_in_model_request(
+    api_mode: str, payload: dict, by_call: dict[str, str],
+) -> list[str]:
+    """Match stored results against the transport's final tool output items."""
+    if not by_call:
+        return []
+    messages = payload.get("messages") or []
+    if api_mode == "codex_responses":
+        from agent.codex_responses_adapter import _split_responses_tool_id
+
+        by_call = {
+            _split_responses_tool_id(call)[0] or call.strip(): ident
+            for call, ident in by_call.items()
+        }
+        result_ids = (
+            item.get("call_id") for item in payload.get("input") or []
+            if isinstance(item, dict) and item.get("type") == "function_call_output"
+        )
+    elif api_mode == "anthropic_messages":
+        from agent.anthropic_adapter import _sanitize_tool_id
+
+        by_call = {_sanitize_tool_id(call): ident for call, ident in by_call.items()}
+        result_ids = (
+            block.get("tool_use_id") for message in messages
+            if isinstance(content := message.get("content"), list)
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        )
+    elif api_mode == "bedrock_converse":
+        result_ids = (
+            block["toolResult"].get("toolUseId") for message in messages
+            if isinstance(content := message.get("content"), list)
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("toolResult"), dict)
+        )
+    else:
+        result_ids = (
+            message.get("tool_call_id") for message in messages if message.get("role") == "tool"
+        )
+    return list(dict.fromkeys(
+        by_call[call] for call in result_ids if isinstance(call, str) and call in by_call
+    ))
+
+
 def run_conversation(
     agent,
     user_message: Any,
@@ -1336,6 +1380,8 @@ def run_conversation(
 
     # Main conversation loop counters (pure locals consumed by the loop below).
     api_call_count = 0
+    approval_context_callback = getattr(agent, "approval_context_callback", None)
+    first_model_request = True
     final_response = None
     interrupted = False
     failed = False
@@ -1545,6 +1591,16 @@ def run_conversation(
                 name = msg.get("tool_name")
                 source = name if isinstance(name, str) and name.startswith("mcp_") else "mcp__connectors"
                 api_msg["content"] = _maybe_wrap_untrusted(source, msg.get("content"))
+
+            if (
+                callable(approval_context_callback)
+                and first_model_request
+                and msg.get("role") == "tool"
+                and isinstance(display_metadata, dict)
+                and display_metadata.get("_omnio_approval_placeholder") is not True
+                and isinstance(display_metadata.get("_omnio_approval_result_id"), str)
+            ):
+                api_msg["_omnio_approval_result_id"] = display_metadata["_omnio_approval_result_id"]
 
             # Inject ephemeral context into the current turn's user message.
             # Sources: memory manager prefetch + plugin pre_llm_call hooks
@@ -1762,6 +1818,16 @@ def run_conversation(
             api_messages,
             drop_codex_reasoning_items=agent.api_mode != "codex_responses",
         )
+
+        # Selection and orphan repair may have removed tagged results. Keep
+        # only surviving call IDs and strip the tag before building wire data.
+        approval_results_by_call = {}
+        if callable(approval_context_callback) and first_model_request:
+            for message in api_messages:
+                approval_id = message.pop("_omnio_approval_result_id", None)
+                call_id = message.get("tool_call_id")
+                if isinstance(call_id, str) and approval_id:
+                    approval_results_by_call[call_id] = approval_id
 
         # Normalize message whitespace and tool-call JSON for consistent
         # prefix matching.  Ensures bit-perfect prefixes across turns,
@@ -2347,6 +2413,7 @@ def run_conversation(
                         _use_streaming = False
 
                 def _perform_api_call(next_api_kwargs):
+                    nonlocal first_model_request
                     from agent.chat_completion_helpers import log_openrouter_request_reasoning
 
                     log_openrouter_request_reasoning(agent, next_api_kwargs, api_request_id)
@@ -2358,6 +2425,14 @@ def run_conversation(
                         )
                     if agent._interrupt_requested:
                         raise InterruptedError("Operation interrupted before model dispatch")
+                    if first_model_request:
+                        first_model_request = False
+                        if callable(approval_context_callback):
+                            approval_ids = _approval_ids_in_model_request(
+                                agent.api_mode, next_api_kwargs, approval_results_by_call,
+                            )
+                            if approval_ids:
+                                approval_context_callback(approval_ids)
                     # Calling the transport is the submission boundary, even if it
                     # returns no response. A later Stop must not replay this input.
                     agent._unsubmitted_steers = []

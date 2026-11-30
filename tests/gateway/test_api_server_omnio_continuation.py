@@ -741,6 +741,35 @@ async def test_older_approval_defers_to_a_newer_unresolved_question(adapter, db)
     assert db.get_messages(SESSION)[-1] == answer
 
 
+
+@pytest.mark.asyncio
+async def test_approval_context_receipt_is_in_the_durable_turn_stream(adapter, db):
+    db.append_message(SESSION, "user", "Write it")
+    close = _approval_result("stored output")
+    agent = _agent()
+
+    def model_run(**kwargs):
+        [result] = [row for row in kwargs["conversation_history"] if row["role"] == "tool"]
+        approval_id = result["display_metadata"]["_omnio_approval_result_id"]
+        agent.approval_context_callback([approval_id])
+        return {"final_response": "continued"}
+
+    agent.run_conversation.side_effect = model_run
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            stream = await client.get(f"/v1/runs/{run_id}/events?after=0", headers=AUTH)
+            events = _sse_events(await stream.text())
+
+    [receipt] = [event for event in events if event["type"] == "response.omnio.approval_context"]
+    assert receipt["approval_ids"] == [close["approval_id"]]
+    assert events.index(receipt) < next(
+        index for index, event in enumerate(events) if event["type"] == "response.completed"
+    )
+
+
 class TestParseContinuation:
     @pytest.mark.parametrize("fields", [
         {"approval_id": "invalid"},

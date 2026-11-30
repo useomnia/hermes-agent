@@ -56,6 +56,7 @@ OMNIO_EXTENSION_EVENT_TYPES = frozenset({
     # host that keeps it while the card is open. Never part of the card.
     "response.omnio.pending_call",
     "response.omnio.interaction_completed",
+    "response.omnio.approval_context",
     # First event of a no-user continuation: the unfinished calls it closed.
     "response.omnio.continuation",
     "response.omnio.compaction",

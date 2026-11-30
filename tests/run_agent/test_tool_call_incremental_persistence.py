@@ -502,6 +502,7 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
     from gateway.platforms.api_server import _parse_continuation
 
     session_id = "stored-approval"
+    approval_id = "c1ecc36c-61c8-415f-933e-be7638d320c7"
     output = '{ "result": "café saved in the underlying connector" }'
     agent = _make_agent()
     with closing(SessionDB(tmp_path / "state.db")) as db:
@@ -519,7 +520,7 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
         close = _parse_continuation({"close": {
             "kind": "approval_result",
             "tool_call_id": "original-call",
-            "approval_id": "c1ecc36c-61c8-415f-933e-be7638d320c7",
+            "approval_id": approval_id,
             "tool": "mcp__connectors__unregistered",
             "arguments": {"title": "café"},
             "output": output,
@@ -535,7 +536,10 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
                 {"role": "assistant", "content": "", "tool_calls": [call]},
                 {
                     "role": "tool", "content": output, "tool_call_id": "original-call",
-                    "display_metadata": {"_omnio_approval_placeholder": False},
+                    "display_metadata": {
+                        "_omnio_approval_placeholder": False,
+                        "_omnio_approval_result_id": approval_id,
+                    },
                 },
             ])
         else:
@@ -553,6 +557,7 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
                 is_interaction_tool=lambda name: name == "request_user_input",
             )
             assert status == "ok"
+        agent.approval_context_callback = MagicMock()
         agent.session_id = session_id
         agent._session_db = db
         agent._session_db_created = True
@@ -581,8 +586,86 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
             assert messages[index + 1]["content"] == "A later question"
         assert result["content"] == _maybe_wrap_untrusted("mcp__connectors", output)
         assert "display_metadata" not in result
+        assert "_omnio_approval_result_id" not in result
+        agent.approval_context_callback.assert_called_once_with([approval_id])
         [stored] = [row for row in db.get_messages(session_id) if row["tool_call_id"] == "original-call"]
         assert stored["content"] == output
+        assert stored["display_metadata"]["_omnio_approval_result_id"] == approval_id
+
+
+
+@pytest.mark.parametrize("history_state", ["warm", "trimmed", "rewound", "two_results"])
+def test_warm_turn_receipts_follow_the_actual_first_model_input(tmp_path, history_state):
+    from contextlib import closing
+
+    class TrimFirstRequest:
+        context_length = 100_000
+        trimmed = False
+
+        def select_context(self, request_messages, **_kwargs):
+            if self.trimmed:
+                return None
+            self.trimmed = True
+            return [
+                message for message in request_messages
+                if message["role"] != "tool" and not message.get("tool_calls")
+            ]
+
+    approval_ids = [
+        "c1ecc36c-61c8-415f-933e-be7638d320c7",
+        "825d547a-6dc0-4b9e-983c-5990290d883c",
+    ][:2 if history_state == "two_results" else 1]
+    session_id = "warm-approval"
+    agent = _make_agent()
+    agent.approval_context_callback = MagicMock()
+    with closing(SessionDB(tmp_path / "state.db")) as db:
+        db.create_session(session_id, "api_server")
+        user_id = db.append_message(session_id, "user", "Write it")
+        calls = [{
+            "id": f"call_{index}", "type": "function",
+            "function": {"name": "mcp__connectors__write", "arguments": "{}"},
+        } for index in range(len(approval_ids))]
+        db.append_message(session_id, "assistant", "", tool_calls=calls)
+        for call, approval_id in zip(calls, approval_ids):
+            db.append_message(
+                session_id, "tool", '{"result":"connector write finished"}', tool_call_id=call["id"],
+                display_metadata={
+                    "_omnio_approval_result_id": approval_id,
+                    "_omnio_approval_placeholder": False,
+                },
+            )
+        db.append_message(session_id, "assistant", "Done")
+        if history_state == "rewound":
+            db.rewind_to_message(session_id, user_id)
+        if history_state == "trimmed":
+            agent.context_compressor = TrimFirstRequest()
+        agent.session_id = session_id
+        agent._session_db = db
+        agent._session_db_created = True
+        provider = agent.client.chat.completions.create
+        provider.side_effect = [
+            _mock_response(None, finish_reason="tool_calls", tool_calls=[_mock_tool_call(call_id="call_next")]),
+            _mock_response("done"),
+        ]
+        with (
+            patch("run_agent.handle_function_call", return_value='{"ok":true}'),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            agent.run_conversation("Check again", conversation_history=db.get_messages_as_conversation(session_id))
+
+        assert provider.call_count == 2
+        first_request = provider.call_args_list[0].kwargs["messages"]
+        sent_results = [msg["tool_call_id"] for msg in first_request if msg["role"] == "tool"]
+        if history_state == "trimmed":
+            second_request = provider.call_args_list[1].kwargs["messages"]
+            assert any(msg.get("tool_call_id") == calls[0]["id"] for msg in second_request)
+        if history_state in {"trimmed", "rewound"}:
+            assert sent_results == []
+            agent.approval_context_callback.assert_not_called()
+        else:
+            assert sent_results == [call["id"] for call in calls]
+            agent.approval_context_callback.assert_called_once_with(approval_ids)
 
 
 def test_denied_dangling_approval_continuation_never_redispatches_or_adds_user():

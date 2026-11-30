@@ -9160,6 +9160,16 @@ class APIServerAdapter(BasePlatformAdapter):
             except RuntimeError:
                 pass
 
+        def _approval_context_cb(approval_ids: List[str]) -> None:
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: emitter.omnio_event(
+                        "response.omnio.approval_context", approval_ids=approval_ids,
+                    )
+                )
+            except RuntimeError:
+                pass
+
         def _emit_reasoning(delta: Optional[str]) -> None:
             nonlocal reasoning_started
             if not isinstance(delta, str) or not delta:
@@ -9516,6 +9526,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent = await self._run_in_executor_tracked(_build_agent)
                 agent._preserve_durable_user_turns = uses_session_history and turn_id is not None
                 agent.context_notes_callback = _context_notes_cb
+                if turn_id:
+                    agent.approval_context_callback = _approval_context_cb
 
                 def _memory_review_cb(summary: str) -> None:
                     # Runs in the background-review thread, after this turn's

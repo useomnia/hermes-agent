@@ -243,6 +243,7 @@ def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
         "response.omnio.interaction",
         "response.omnio.pending_call",
         "response.omnio.interaction_completed",
+        "response.omnio.approval_context",
         "response.omnio.continuation",
         "response.omnio.compaction",
         "response.omnio.client_event",

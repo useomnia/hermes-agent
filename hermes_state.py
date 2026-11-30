@@ -6983,10 +6983,14 @@ class SessionDB:
             ).fetchall()
             archived = next((row for row in archived_results if not _is_placeholder(row)), None)
             content = self._encode_content(step["content"])
-            metadata = {_APPROVAL_PLACEHOLDER: False}
+            metadata = {
+                _APPROVAL_PLACEHOLDER: False,
+                "_omnio_approval_result_id": step["approval_id"],
+            }
             if archived is not None:
                 content = archived["content"]
                 metadata = self._decode_display_metadata(archived["display_metadata"]) or {}
+                metadata.setdefault("_omnio_approval_result_id", step["approval_id"])
                 metadata.pop(_APPROVAL_RESULT_AFTER, None)
             position = (
                 {_APPROVAL_RESULT_AFTER: original_row["id"]}
