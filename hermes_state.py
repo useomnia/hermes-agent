@@ -6807,7 +6807,9 @@ class SessionDB:
         - ``{"kind": "approval", "tool_call_id", "scope", "content"}``: a
           ``deny`` records ``content`` as the gated call's result; any other
           scope stores a durable grant on the assistant row so the
-          continuation re-dispatches exactly that call.
+          continuation re-dispatches exactly that call. A server-enforced
+          approval with ``request_state`` defers every decision to the MCP
+          server and keeps the saved round available across handover.
 
         Unresolved siblings of an answered or approved call are closed as
         interrupted. Replaying the same closing step is idempotent; a
@@ -6815,8 +6817,11 @@ class SessionDB:
 
         Returns ``("ok" | "not_resumable" | "not_found" | "conflict", info)``.
         """
-        kind = close.get("kind") if isinstance(close, dict) else None
-        target_id = close.get("tool_call_id") if isinstance(close, dict) else None
+        step = close if isinstance(close, dict) else {}
+        kind = step.get("kind")
+        target_id = step.get("tool_call_id")
+        request_state = step.get("request_state") if kind == "approval" else None
+        defers_call = kind == "approval" and (request_state is not None or step.get("scope") != "deny")
         stored_interrupted = self._encode_content(interrupted_content)
         notes = list(notes or [])
         if notes and not continuation_id:
@@ -6937,6 +6942,7 @@ class SessionDB:
                 grants = {}
 
             target = None
+            grant = None
             if kind in ("answer", "approval"):
                 target = next((call for call in calls if call.get("id") == target_id), None)
                 target_name = _call_name(target) if target is not None else None
@@ -6945,22 +6951,38 @@ class SessionDB:
                 interaction = is_interaction_tool(target_name)
                 if (kind == "answer") != interaction:
                     return "not_found", {"reason": "wrong_call_kind"}
-                grants_call = kind == "approval" and close.get("scope") != "deny"
+                if request_state is not None and target_name not in (step["gated"]["tool"], "tool_call"):
+                    return "not_found", {"reason": "wrong_call_kind"}
+                if defers_call:
+                    raw_arguments = target["function"].get("arguments")
+                    grant = {
+                        "scope": step.get("scope"),
+                        "tool_name": target_name,
+                        "arguments": raw_arguments if isinstance(raw_arguments, str) else "{}",
+                    }
+                    if request_state:
+                        grant.update(
+                            request_state=request_state,
+                            gated=step["gated"],
+                        )
                 existing = results.get(target_id)
-                if grants_call and target_id in grants:
-                    # The grant may already have been consumed: the approved
-                    # call then has its real result, which is not a conflict.
-                    same = grants[target_id].get("scope") == close.get("scope")
-                    if not same:
+                previous_grant = grants.get(target_id)
+                if previous_grant is not None:
+                    if request_state is not None or "request_state" in previous_grant:
+                        # A new Turn can resume this exact round after handover.
+                        if previous_grant != grant:
+                            return "conflict", {"replayed": True}
+                    elif defers_call and previous_grant.get("scope") != step.get("scope"):
                         return "conflict", {"replayed": True}
-                    return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
+                    if defers_call:
+                        return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
                 if existing is not None:
-                    same = not grants_call and (
-                        existing["content"] == self._encode_content(close.get("content"))
+                    same = not defers_call and (
+                        existing["content"] == self._encode_content(step.get("content"))
                         or (
                             kind == "answer"
                             and _same_answer(
-                                self._decode_content(existing["content"]), close.get("content")
+                                self._decode_content(existing["content"]), step.get("content")
                             )
                         )
                     )
@@ -6976,15 +6998,8 @@ class SessionDB:
             for call in unresolved:
                 call_id = call["id"]
                 if target is not None and call_id == target_id:
-                    if kind == "approval" and close.get("scope") != "deny":
-                        raw_arguments = (call.get("function") or {}).get("arguments")
-                        grants[call_id] = {
-                            "scope": close.get("scope"),
-                            "tool_name": _call_name(call),
-                            "arguments": (
-                                raw_arguments if isinstance(raw_arguments, str) else "{}"
-                            ),
-                        }
+                    if grant is not None:
+                        grants[call_id] = grant
                         metadata["_omnio_resolved_approvals"] = grants
                         conn.execute(
                             "UPDATE messages SET display_metadata = ? WHERE id = ?",
@@ -6995,7 +7010,7 @@ class SessionDB:
                             conn,
                             call_id,
                             _call_name(call),
-                            self._encode_content(close.get("content")),
+                            self._encode_content(step.get("content")),
                         )
                     closed.append(call_id)
                     continue
@@ -7008,7 +7023,7 @@ class SessionDB:
             ).fetchone()
             return _with_notes(
                 conn, anchor, {"tail": "tool_calls", "closed": closed},
-                deferred=kind == "approval" and close.get("scope") != "deny",
+                deferred=defers_call,
             )
 
         return self._execute_write(_do)

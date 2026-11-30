@@ -1217,10 +1217,9 @@ def run_conversation(
     # A continuation can begin at a durable assistant(tool_calls) block after a
     # late approval, optionally followed by results from sibling calls in that
     # same block. Re-dispatch only the unresolved calls the user explicitly
-    # approved before the first provider request; the one-shot approval grant is
-    # consumed by the normal gate. Every other unresolved call was closed by the
-    # continuation's closing step: a call that may already have run must never
-    # be re-executed blindly.
+    # resolved before the first provider request. The normal gate consumes a
+    # local grant or lets the connector server settle its saved round. The
+    # closing step already closed any other unresolved calls as interrupted.
     _continuation_boundary_tool_call_ids = set()
     if continuation and messages:
         _assistant_idx = next(
@@ -1238,6 +1237,13 @@ def run_conversation(
             for _message in messages[_assistant_idx + 1:]
         ):
             from types import SimpleNamespace
+
+            from tools.tool_approval import (
+                ServerApprovalResume,
+                bind_resumed_server_approvals,
+                get_current_tool_approval_session_key,
+                rehydrate_resolved_approval,
+            )
 
             _assistant = messages[_assistant_idx]
             _continuation_boundary_tool_call_ids = {
@@ -1257,6 +1263,7 @@ def run_conversation(
                 else {}
             )
             pending_calls = []
+            server_rounds = {}
             for _call in _assistant["tool_calls"]:
                 if not isinstance(_call, dict):
                     continue
@@ -1275,14 +1282,14 @@ def run_conversation(
                     if isinstance(_durable_grants, dict)
                     else None
                 )
-                if _durable_grant is None:
+                if not isinstance(_durable_grant, dict):
                     continue
-                from tools.tool_approval import (
-                    get_current_tool_approval_session_key,
-                    rehydrate_resolved_approval,
-                )
-
-                if not rehydrate_resolved_approval(
+                if "request_state" in _durable_grant:
+                    _gated = _durable_grant["gated"]
+                    server_rounds[_call_id] = ServerApprovalResume(
+                        _durable_grant["request_state"], _gated["tool"], _gated["arguments"],
+                    )
+                elif not rehydrate_resolved_approval(
                     get_current_tool_approval_session_key(),
                     _call_id,
                     _name,
@@ -1300,9 +1307,10 @@ def run_conversation(
                     )
                 )
             if pending_calls:
-                agent._execute_tool_calls(
-                    SimpleNamespace(tool_calls=pending_calls), messages, effective_task_id
-                )
+                with bind_resumed_server_approvals(server_rounds):
+                    agent._execute_tool_calls(
+                        SimpleNamespace(tool_calls=pending_calls), messages, effective_task_id
+                    )
             # Notes are durable on the call block while an approved call is
             # pending. They enter model history only after every result exists.
             resolved_ids = {

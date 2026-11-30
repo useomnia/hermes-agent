@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextvars
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -41,7 +42,7 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from tools.approval import get_current_session_key
 from tools.blocking_wait import BlockingWaitEntry, BlockingWaitRegistry
@@ -401,6 +402,30 @@ def resolve_approval_target(
     ):
         return function_name, args
     return underlying_name, underlying_args
+
+
+class ServerApprovalResume(NamedTuple):
+    request_state: str
+    tool: str
+    arguments: dict
+
+
+_resumed_server_approvals: contextvars.ContextVar[dict[str, ServerApprovalResume] | None] = (
+    contextvars.ContextVar("resumed_server_approvals", default=None)
+)
+
+
+@contextmanager
+def bind_resumed_server_approvals(rounds: dict[str, ServerApprovalResume]):
+    token = _resumed_server_approvals.set(rounds)
+    try:
+        yield
+    finally:
+        _resumed_server_approvals.reset(token)
+
+
+def get_resumed_server_approval(tool_call_id: str) -> ServerApprovalResume | None:
+    return (_resumed_server_approvals.get() or {}).get(tool_call_id)
 
 
 def rehydrate_resolved_approval(
@@ -1068,6 +1093,13 @@ def maybe_require_tool_approval(
     tool-result string (the tool must not execute) on deny / skip / timeout /
     no-surface.
     """
+    resumed = get_resumed_server_approval(tool_call_id)
+    if resumed is not None:
+        if resumed.tool != function_name or not mcp_tool_uses_server_approvals(function_name):
+            return ToolApprovalDenial(json.dumps({
+                "error": "The saved approval does not match an available server-approved connector tool.",
+            }))
+        return None
     if not is_gated_tool(function_name):
         return None
     from tools.interrupt import current_execution_scope

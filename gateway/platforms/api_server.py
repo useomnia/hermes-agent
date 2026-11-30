@@ -180,8 +180,8 @@ def _complete_brand_setup_succeeded(function_result: Any) -> bool:
     )
 
 
-# 3: continuations carry durable application notes after their closing results.
-TURN_CONTINUATION_API_VERSION = 3
+# 4: approval closes can resume an Omnia server-enforced MCP round.
+TURN_CONTINUATION_API_VERSION = 4
 _CONTINUATION_APPROVAL_SCOPES = frozenset({"once", "session", "always", "deny"})
 _CONTINUATION_INTERRUPTED_RESULT = json.dumps(
     {
@@ -250,10 +250,10 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             "content": json.dumps(result, ensure_ascii=False),
         }
     if kind == "approval":
-        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments"}:
+        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments", "requestState"}:
             raise ValueError("unexpected field in an approval close")
         scope = close.get("scope")
-        if scope not in _CONTINUATION_APPROVAL_SCOPES:
+        if not isinstance(scope, str) or scope not in _CONTINUATION_APPROVAL_SCOPES:
             raise ValueError("continuation.close.scope must be once, session, always or deny")
         # The gated call as the host kept it while the card was open, for a
         # session that no longer remembers what the approval asked.
@@ -262,6 +262,22 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             gated = _pending_call({"tool": close.get("tool"), "arguments": close.get("arguments")})
             if gated is None:
                 raise ValueError("continuation.close.tool and arguments must name the gated call")
+        if "requestState" in close:
+            request_state = close["requestState"]
+            if not isinstance(request_state, str) or not request_state.strip():
+                raise ValueError("continuation.close.requestState must be a non-empty string")
+            if gated is None or not gated["tool"].startswith("mcp__connectors__"):
+                raise ValueError("a server approval close requires the connector tool and arguments")
+            if scope == "session":
+                raise ValueError("a server approval close requires scope once, always or deny")
+            return {
+                "kind": kind,
+                "tool_call_id": tool_call_id,
+                "scope": scope,
+                "gated": gated,
+                "request_state": request_state,
+            }
+
         from tools.tool_approval import _denial_result
 
         return {
@@ -4131,11 +4147,13 @@ class APIServerAdapter(BasePlatformAdapter):
 
         status, info = await asyncio.to_thread(_close, close)
         note: Optional[str] = None
+        server_approval = close is not None and "request_state" in close
         # A gated call nested inside execute_code has no call of its own in
         # history; the gate remembered what it asked when the wait expired.
         expired = (
             take_expired_approval(grant_session_key, close["tool_call_id"])
-            if status == "not_found"
+            if not server_approval
+            and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
             and close.get("kind") == "approval"
@@ -4143,6 +4161,7 @@ class APIServerAdapter(BasePlatformAdapter):
         )
         if (
             expired is None
+            and not server_approval
             and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
@@ -4190,10 +4209,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 closed_ids.append(target_id)
             for call_id in closed_ids:
                 entry: Dict[str, Any] = {"tool_call_id": call_id, "kind": "interrupted"}
-                if call_id == target_id and close.get("kind") == "answer":
-                    entry = {**entry, "kind": "answer", "choice": close["content"]}
-                elif call_id == target_id and close.get("kind") == "approval":
-                    entry = {**entry, "kind": "approval", "choice": close["scope"]}
+                if close is not None and call_id == target_id:
+                    if close.get("kind") == "answer":
+                        entry.update(kind="answer", choice=close["content"])
+                    elif close.get("kind") == "approval":
+                        entry["kind"] = "approval"
+                        if not server_approval:
+                            entry["choice"] = close["scope"]
                 closed.append(entry)
             return None, note, closed
         code = {
@@ -8954,7 +8976,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 ],
             )
             for item in continuation_closed:
-                if item["kind"] == "interrupted":
+                if "choice" not in item:
                     continue
                 choice = item["choice"]
                 if item["kind"] == "answer":

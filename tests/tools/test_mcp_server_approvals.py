@@ -585,6 +585,153 @@ def _invoke_batch(agent, calls, messages=None):
     return results
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "recorded", "mount", "expected"),
+    [
+        ("once", "once", "direct", "ran"),
+        ("always", "always", "bridge", "ran"),
+        ("deny", "deny", "direct", "The user denied this action."),
+        ("once", "superseded", "direct", "The user moved on."),
+        ("once", "stopped", "direct", "The user moved on."),
+        ("once", None, "direct", "MCP server has no final result for the saved approval."),
+        ("once", None, "old-server", "MCP server did not confirm the saved approval."),
+        ("once", None, "legacy", "The saved approval does not match an available server-approved connector tool."),
+    ],
+)
+async def test_late_approval_continuation_uses_the_saved_round(
+    connectors, batch_agent, monkeypatch, tmp_path, scope, recorded, mount, expected,
+):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    import model_tools
+    from gateway.platforms.api_server import _parse_continuation
+    from gateway.run_idempotency import RunIdempotencyStore
+    from hermes_state import SessionDB
+
+    state, start, _ = connectors
+    start(legacy=mount == "legacy")
+    if mount == "old-server":
+        state.response = _tool_result("unconfirmed")
+    call_id = "write-call"
+    state.approval_ids[call_id] = APPROVAL_ID
+    state.decisions[call_id] = recorded
+    allowed = recorded in {"once", "always"}
+    if allowed:
+        state.reply_gate = threading.Event()
+    assistant_tool = "tool_call" if mount == "bridge" else WRITE_TOOL
+    # The stored model call can have a different outward-facing shape. The
+    # durable round from Omnia carries the arguments that reached the server.
+    assistant_args = {"label": "before middleware"}
+    if mount == "bridge":
+        assistant_args = {"name": WRITE_TOOL, "arguments": assistant_args}
+        monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **_: [{
+            "type": "function", "function": {"name": WRITE_TOOL},
+        }])
+    assistant_call = {
+        "id": call_id, "type": "function",
+        "function": {"name": assistant_tool, "arguments": json.dumps(assistant_args)},
+    }
+
+    db = SessionDB(tmp_path / "replacement-session.db")
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
+    adapter._session_db = db
+    adapter._run_idempotency.close()
+    adapter._run_idempotency = RunIdempotencyStore(tmp_path / "replacement-runs.db")
+    db.create_session(SESSION, "api_server")
+    db.append_message(SESSION, "user", "Write it")
+    db.append_message(SESSION, "assistant", "", tool_calls=[assistant_call])
+    batch_agent.session_id = SESSION
+    batch_agent._session_db = db
+    batch_agent._session_db_created = True
+    batch_agent.save_trajectories = False
+    model_response = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="Continued", tool_calls=None), finish_reason="stop",
+        )],
+        model=batch_agent.model, usage=None,
+    )
+    provider = batch_agent.client.chat.completions.create
+    provider.return_value = model_response
+    create_agent = MagicMock(return_value=batch_agent)
+    monkeypatch.setattr(adapter, "_create_agent", create_agent)
+    app = web.Application()
+    app.router.add_post("/v1/runs", adapter._handle_runs)
+    app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+    auth = {"Authorization": "Bearer test-key"}
+    body = {
+        "input": None, "session_id": SESSION, "conversation_id": SESSION, "turn_id": "continuation-turn",
+        "continuation": {"close": {
+            "kind": "approval", "tool_call_id": call_id, "scope": scope,
+            "tool": WRITE_TOOL, "arguments": ARGS, "requestState": APPROVAL_ID,
+        }},
+    }
+    if mount == "bridge":
+        # Recover a round staged just before the original sandbox halted. Its
+        # Turn reservation is absent on the replacement, which has a new ID.
+        status, _ = db.close_continuation_tail(
+            SESSION,
+            _parse_continuation(body["continuation"]),
+            interrupted_content="interrupted",
+            is_interaction_tool=lambda name: name == "request_user_input",
+            continuation_id="halted-turn",
+        )
+        assert status == "ok"
+    try:
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/v1/runs", headers=auth, json=body)
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            if allowed:
+                try:
+                    assert await asyncio.to_thread(state.awaiting_admitted_reply.wait, 4)
+                    replay = await client.post("/v1/runs", headers=auth, json=body)
+                    assert replay.status == 202, await replay.text()
+                    assert (await replay.json())["run_id"] == run_id
+                finally:
+                    state.reply_gate.set()
+            stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
+            events = await asyncio.wait_for(stream.text(), timeout=5)
+            assert ": run.completed" in events
+            event_types = {
+                json.loads(line.removeprefix("data: "))["type"]
+                for line in events.splitlines()
+                if line.startswith("data: {")
+            }
+            assert "response.omnio.interaction" not in event_types
+            assert "response.omnio.pending_call" not in event_types
+            assert "response.omnio.interaction_completed" not in event_types
+
+        create_agent.assert_called_once()
+        provider.assert_called_once()
+        model_history = provider.call_args.kwargs["messages"]
+        model_results = [message for message in model_history if message["role"] == "tool"]
+        assert len(model_results) == 1
+        assert model_results[0]["tool_call_id"] == call_id
+        assert expected in model_results[0]["content"]
+        saved_results = [message for message in db.get_messages(SESSION) if message["role"] == "tool"]
+        assert len(saved_results) == 1
+        assert saved_results[0]["tool_call_id"] == call_id
+        assert expected in saved_results[0]["content"]
+        assert state.executions == ([call_id] if allowed else [])
+        if mount == "legacy":
+            assert state.calls == []
+            return
+        [(path, request)] = state.calls
+        assert path == V2_PATH
+        assert request["name"] == "write"
+        assert request["arguments"] == ARGS
+        assert request["requestState"] == APPROVAL_ID
+        assert "inputResponses" not in request
+        assert request["_meta"]["omnia/toolCallId"] == call_id
+        assert request["_meta"]["omnia/originTurnId"] == "continuation-turn"
+        assert request["_meta"]["omnia/originConversationId"] == SESSION
+    finally:
+        adapter._run_idempotency.close()
+        db.close()
+
+
 def test_batch_executor_excludes_approval_time_from_its_deadline(
     connectors, batch_agent, monkeypatch,
 ):

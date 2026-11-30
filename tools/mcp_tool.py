@@ -5320,7 +5320,7 @@ class _ServerApprovalFinal(NamedTuple):
     output: str
     meta: dict | None
 
-    def decision(self, approval_id: str) -> tuple[str, str | None]:
+    def decision(self, approval_id: str) -> tuple[str, str | None] | None:
         approval = (self.meta or {}).get("omnia/approval")
         if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
             outcome = approval.get("outcome")
@@ -5329,7 +5329,7 @@ class _ServerApprovalFinal(NamedTuple):
                 return outcome, scope
             if outcome in ("denied", "superseded", "stopped", "not_required"):
                 return outcome, None
-        return "denied", None
+        return None
 
 
 def _parse_approval_challenge(result, call_id):
@@ -5385,7 +5385,9 @@ def _recover_approval_rpc_transport(server, error: Exception, timeout: float) ->
     )
 
 
-def _drive_server_approval(server, call, function_name, args, call_id, timeout):
+def _drive_server_approval(
+    server, call, function_name, args, call_id, timeout, *, request_state=None,
+):
     """Send each MCP leg outside the card's wait and trust the final result."""
     from mcp.types import ElicitResult
 
@@ -5419,9 +5421,13 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                     raise
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
-    result = send()
+    result = send(request_state)
     if isinstance(result, _ServerApprovalFinal):
+        if request_state is not None and result.decision(request_state) is None:
+            return json.dumps({"error": "MCP server did not confirm the saved approval."})
         return result.output
+    if request_state is not None:
+        return json.dumps({"error": "MCP server has no final result for the saved approval."})
     try:
         challenge = _parse_approval_challenge(result, call_id)
     except _InvalidApprovalChallenge as exc:
@@ -5444,7 +5450,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
             result = send(approval_id, responses)
             if isinstance(result, _ServerApprovalFinal):
-                outcome, scope = result.decision(approval_id)
+                outcome, scope = result.decision(approval_id) or ("denied", None)
                 return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
@@ -5546,15 +5552,25 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         server_approvals = config.get("approvals") == "server"
         prefixed_tool_name = mcp_prefixed_tool_name(server_name, tool_name)
         call_id = ""
+        request_state = None
         if server_approvals:
             from mcp.types import InputRequiredResult
 
             from tools.approval import get_current_tool_call_id
+            from tools.tool_approval import get_resumed_server_approval
 
             call_id = get_current_tool_call_id()
             if not call_id:
                 return json.dumps({"error": "MCP server approval requires a tool call ID"})
             origin_meta["omnia/toolCallId"] = call_id
+            resumed = get_resumed_server_approval(call_id)
+            if resumed is not None:
+                if resumed.tool != prefixed_tool_name:
+                    return json.dumps({"error": "The connector tool does not match the saved approval."})
+                # These arguments are the ones Omnia admitted to the approval
+                # round. History retains the model's outward-facing call.
+                args = resumed.arguments
+                request_state = resumed.request_state
 
         async def _call(*, approval_leg: _ApprovalRPCLeg | None = None, **round_fields):
             _mark_server_call_started(server)
@@ -5718,6 +5734,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             if server_approvals:
                 return _drive_server_approval(
                     server, _call, prefixed_tool_name, args, call_id, tool_timeout,
+                    request_state=request_state,
                 )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 

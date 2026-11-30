@@ -497,6 +497,24 @@ class TestParseContinuation:
             }
         )
         assert close["gated"] == {"tool": "mcp_connectors_write", "arguments": {"id": 7}}
+        assert "request_state" not in close
+
+    @pytest.mark.parametrize("fields", [
+        {"requestState": None},
+        {"requestState": " "},
+        {"requestState": 42},
+        {"tool": "mcp__other__write"},
+        {"tool": None},
+        {"arguments": []},
+        {"scope": "session"},
+    ])
+    def test_server_approval_requires_the_saved_connector_round(self, fields):
+        close = {
+            "kind": "approval", "tool_call_id": "w1", "scope": "once",
+            "tool": "mcp__connectors__write", "arguments": {"id": 7}, "requestState": "approval-id",
+        }
+        with pytest.raises(ValueError):
+            _parse_continuation({"close": {**close, **fields}})
 
     def test_approval_without_a_gated_call_carries_none(self):
         close = _parse_continuation(
