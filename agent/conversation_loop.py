@@ -85,6 +85,7 @@ from agent.retry_utils import (
     jittered_backoff,
     zai_coding_overload_retry_ceiling,
 )
+from agent.tool_dispatch_helpers import _maybe_wrap_untrusted
 from agent.trajectory import has_incomplete_scratchpad
 from agent.usage_pricing import (
     extract_provider_cost_usd,
@@ -1532,7 +1533,18 @@ def run_conversation(
             # don't reject the request after a model switch or resumed typed
             # event row enters the live history.
             api_msg.pop("display_kind", None)
-            api_msg.pop("display_metadata", None)
+            display_metadata = api_msg.pop("display_metadata", None)
+            if (
+                msg.get("role") == "tool"
+                and isinstance(display_metadata, dict)
+                and display_metadata.get("_omnio_approval_placeholder") is False
+            ):
+                # Stored connector approvals bypass dispatch. Frame their raw
+                # output on the provider copy, including when a seed lacks a
+                # tool name or the saved call uses the tool search wrapper.
+                name = msg.get("tool_name")
+                source = name if isinstance(name, str) and name.startswith("mcp_") else "mcp__connectors"
+                api_msg["content"] = _maybe_wrap_untrusted(source, msg.get("content"))
 
             # Inject ephemeral context into the current turn's user message.
             # Sources: memory manager prefetch + plugin pre_llm_call hooks

@@ -31,7 +31,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.tool_dispatch_helpers import make_tool_result_message
+from agent.tool_dispatch_helpers import _maybe_wrap_untrusted, make_tool_result_message
 from hermes_state import SessionDB
 from run_agent import AIAgent
 import tools.tool_approval as tool_approval
@@ -495,18 +495,27 @@ def test_dangling_approval_continuation_consumes_once_grant_and_persists_real_re
     db.close()
 
 
-@pytest.mark.parametrize("after_later_turn", [False, True])
-def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_path, after_later_turn):
+@pytest.mark.parametrize("source", ["close", "historical_close", "cold_seed"])
+def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_path, source):
     from contextlib import closing
 
     from gateway.platforms.api_server import _parse_continuation
 
     session_id = "stored-approval"
-    output = '{ "result": "café saved" }'
+    output = '{ "result": "café saved in the underlying connector" }'
     agent = _make_agent()
     with closing(SessionDB(tmp_path / "state.db")) as db:
         db.create_session(session_id, "api_server")
-        db.append_message(session_id, "user", "Write it")
+        db.append_message(session_id, "user", "Check then write it")
+        ordinary = make_tool_result_message("mcp__connectors__read", output, "read-call")
+        db.append_message(session_id, "assistant", "", tool_calls=[{
+            "id": "read-call", "type": "function",
+            "function": {"name": ordinary["name"], "arguments": "{}"},
+        }])
+        db.append_message(
+            session_id, "tool", ordinary["content"],
+            tool_call_id="read-call", tool_name=ordinary["tool_name"],
+        )
         close = _parse_continuation({"close": {
             "kind": "approval_result",
             "tool_call_id": "original-call",
@@ -516,24 +525,34 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
             "output": output,
         }})
         assert close is not None
-        if after_later_turn:
-            db.append_message(session_id, "assistant", "", tool_calls=[{
-                "id": "original-call",
-                "type": "function",
-                "function": {"name": close["tool"], "arguments": json.dumps(close["arguments"])},
-            }])
-            db.append_message(
-                session_id, "tool", "interrupted",
-                tool_call_id="original-call", tool_name=close["tool"],
+        call = {
+            "id": "original-call", "type": "function",
+            "function": {"name": "tool_call", "arguments": json.dumps(close["arguments"])},
+        }
+        if source == "cold_seed":
+            db.replace_messages(session_id, [
+                *db.get_messages_as_conversation(session_id),
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {
+                    "role": "tool", "content": output, "tool_call_id": "original-call",
+                    "display_metadata": {"_omnio_approval_placeholder": False},
+                },
+            ])
+        else:
+            db.append_message(session_id, "assistant", "", tool_calls=[call])
+            if source == "historical_close":
+                db.append_message(
+                    session_id, "tool", "interrupted",
+                    tool_call_id="original-call", tool_name="tool_call",
+                )
+                db.append_message(session_id, "user", "A later question")
+                db.append_message(session_id, "assistant", "I answered it")
+            status, _ = db.close_continuation_tail(
+                session_id, close,
+                interrupted_content="interrupted",
+                is_interaction_tool=lambda name: name == "request_user_input",
             )
-            db.append_message(session_id, "user", "A later question")
-            db.append_message(session_id, "assistant", "I answered it")
-        status, _ = db.close_continuation_tail(
-            session_id, close,
-            interrupted_content="interrupted",
-            is_interaction_tool=lambda name: name == "request_user_input",
-        )
-        assert status == "ok"
+            assert status == "ok"
         agent.session_id = session_id
         agent._session_db = db
         agent._session_db_created = True
@@ -551,13 +570,19 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
         execute.assert_not_called()
         provider.assert_called_once()
         messages = provider.call_args.kwargs["messages"]
-        [index] = [index for index, message in enumerate(messages) if message["role"] == "tool"]
-        result = messages[index]
+        results = {
+            message["tool_call_id"]: (index, message)
+            for index, message in enumerate(messages) if message["role"] == "tool"
+        }
+        assert results["read-call"][1]["content"] == ordinary["content"]
+        index, result = results["original-call"]
         assert messages[index - 1]["tool_calls"][0]["id"] == "original-call"
-        if after_later_turn:
+        if source == "historical_close":
             assert messages[index + 1]["content"] == "A later question"
-        assert result["tool_call_id"] == "original-call"
-        assert result["content"] == output
+        assert result["content"] == _maybe_wrap_untrusted("mcp__connectors", output)
+        assert "display_metadata" not in result
+        [stored] = [row for row in db.get_messages(session_id) if row["tool_call_id"] == "original-call"]
+        assert stored["content"] == output
 
 
 def test_denied_dangling_approval_continuation_never_redispatches_or_adds_user():

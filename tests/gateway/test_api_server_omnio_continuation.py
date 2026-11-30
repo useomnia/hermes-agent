@@ -663,6 +663,84 @@ async def test_seeded_earlier_approval_result_replay(adapter, db, seed_has_final
     assert db.get_messages(SESSION) == after_delivery
 
 
+
+@pytest.mark.asyncio
+async def test_approval_result_restores_the_original_pair_after_rewind(adapter, db):
+    user_id = db.append_message(SESSION, "user", "Write it")
+    original_call = _call("write-1", "tool_call", '{"name":"mcp__connectors__write"}')
+    db.append_message(SESSION, "assistant", "", tool_calls=[original_call])
+    output = ' {"result":"record saved"}\n'
+    close = _approval_result(output)
+    db.append_message(
+        SESSION, "tool", output, tool_call_id="write-1",
+        display_metadata={"_omnio_approval_placeholder": False},
+    )
+    db.rewind_to_message(SESSION, user_id)
+    archived = db.get_messages(SESSION, include_inactive=True)
+    db.append_message(SESSION, "user", "New request")
+    agent = _agent()
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post(
+                "/v1/runs", headers=AUTH,
+                json=_continue({**close, "output": "different", "arguments": {"title": "different"}}),
+            )
+            assert response.status == 202, await response.text()
+            history = (await _wait_for_run(agent))["conversation_history"]
+
+    assert [row["role"] for row in history] == ["user", "assistant", "tool"]
+    assert history[1]["tool_calls"] == [original_call]
+    assert history[2]["tool_call_id"] == "write-1"
+    assert history[2]["content"] == output
+    assert [row for row in db.get_messages(SESSION, include_inactive=True) if not row["active"]] == archived
+
+
+@pytest.mark.asyncio
+async def test_older_approval_defers_to_a_newer_unresolved_question(adapter, db):
+    close = _approval_result('{"result":"record saved"}')
+    db.append_message(SESSION, "user", "Write it")
+    db.append_message(SESSION, "assistant", "", tool_calls=[
+        _call("write-1", close["tool"]), _call("sibling", "other_tool"),
+    ])
+    db.append_message(
+        SESSION, "tool", _CONTINUATION_INTERRUPTED_RESULT,
+        tool_call_id="write-1", tool_name=close["tool"],
+    )
+    db.append_message(SESSION, "user", "Ask a different question")
+    db.append_message(SESSION, "assistant", "", tool_calls=[_call("question", "request_user_input")])
+    before = db.get_messages(SESSION)
+    agent = _agent()
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent) as create_agent:
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 409, await response.text()
+            assert (await response.json())["error"]["code"] == "continuation_not_resumable"
+            assert db.get_messages(SESSION) == before
+            create_agent.assert_not_called()
+
+            status, _ = db.close_continuation_tail(
+                SESSION, _parse_continuation({"close": {
+                    "kind": "answer", "tool_call_id": "question", "response": "Yes",
+                }}),
+                interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
+                is_interaction_tool=lambda name: name == "request_user_input",
+            )
+            assert status == "ok"
+            answer = db.get_messages(SESSION)[-1]
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            history = (await _wait_for_run(agent))["conversation_history"]
+
+    assert [(row["tool_call_id"], row["content"]) for row in history if row["role"] == "tool"] == [
+        ("sibling", _CONTINUATION_INTERRUPTED_RESULT),
+        ("write-1", close["output"]),
+        ("question", answer["content"]),
+    ]
+    assert db.get_messages(SESSION)[-1] == answer
+
+
 class TestParseContinuation:
     @pytest.mark.parametrize("fields", [
         {"approval_id": "invalid"},

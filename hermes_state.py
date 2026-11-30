@@ -6940,43 +6940,75 @@ class SessionDB:
                 "note": "The user has not answered this request yet; it is still open. Do not assume an answer.",
             }
 
-        def _complete_approval_result(conn, rows, anchor, unresolved):
-            saved_results = conn.execute(
-                "SELECT id, active, content, display_metadata FROM messages "
-                "WHERE session_id = ? AND role = 'tool' AND tool_call_id = ? ORDER BY id",
-                (session_id, target_id),
-            ).fetchall()
-            if any(not _is_placeholder(row) for row in saved_results):
-                if unresolved:
-                    return "not_resumable", {"reason": "unresolved_calls"}
-                return _with_notes(conn, anchor, {"closed": []})
-
-            assert isinstance(target_id, str)
-            content = self._encode_content(step["content"])
-            metadata = {_APPROVAL_PLACEHOLDER: False}
-            placeholder = next((row for row in saved_results if row["active"]), None)
-            original = next(
-                ((row, call) for row in reversed(rows) for call in _calls(row["tool_calls"])
-                 if call.get("id") == target_id),
+        def _find_call(rows):
+            return next(
+                ((index, call) for index in range(len(rows) - 1, -1, -1)
+                 for call in _calls(rows[index]["tool_calls"]) if call.get("id") == target_id),
                 None,
             )
+
+        def _complete_approval_result(conn, rows, anchor, unresolved):
+            assert isinstance(target_id, str)
+            original = _find_call(rows)
+            same_block = original is not None and rows[original[0]]["id"] == anchor["id"]
+            if unresolved and not same_block:
+                return "not_resumable", {"reason": "unresolved_calls"}
+
+            active_result = None
+            original_row = None
+            siblings = []
+            if original is not None:
+                index, _ = original
+                original_row = rows[index]
+                block_results = {}
+                for row in rows[index + 1:]:
+                    if row["role"] != "tool":
+                        break
+                    block_results[row["tool_call_id"]] = row
+                active_result = block_results.get(target_id)
+                if active_result is not None and not _is_placeholder(active_result):
+                    if unresolved:
+                        return "not_resumable", {"reason": "unresolved_calls"}
+                    return _with_notes(conn, anchor, {"closed": []})
+                siblings = [
+                    call for call in _calls(original_row["tool_calls"])
+                    if call["id"] != target_id and call["id"] not in block_results
+                ]
+
+            archived_results = conn.execute(
+                "SELECT id, content, display_metadata FROM messages "
+                "WHERE session_id = ? AND active = 0 AND role = 'tool' AND tool_call_id = ? "
+                "ORDER BY id DESC",
+                (session_id, target_id),
+            ).fetchall()
+            archived = next((row for row in archived_results if not _is_placeholder(row)), None)
+            content = self._encode_content(step["content"])
+            metadata = {_APPROVAL_PLACEHOLDER: False}
+            if archived is not None:
+                content = archived["content"]
+                metadata = self._decode_display_metadata(archived["display_metadata"]) or {}
+                metadata.pop(_APPROVAL_RESULT_AFTER, None)
+            position = (
+                {_APPROVAL_RESULT_AFTER: original_row["id"]}
+                if original_row is not None and not same_block else {}
+            )
+
             closed = []
-            for call in unresolved:
-                if call["id"] != target_id:
-                    _interrupt_call(conn, call)
-                    closed.append(call["id"])
-            if placeholder is not None:
-                saved_metadata = self._decode_display_metadata(placeholder["display_metadata"]) or {}
+            for call in siblings:
+                sibling_metadata = {_APPROVAL_PLACEHOLDER: True, **position}
+                _append_tool(conn, call["id"], _call_name(call), stored_interrupted, sibling_metadata)
+                closed.append(call["id"])
+            if active_result is not None:
+                saved_metadata = self._decode_display_metadata(active_result["display_metadata"]) or {}
+                saved_metadata.pop(_APPROVAL_PLACEHOLDER, None)
                 conn.execute(
                     "UPDATE messages SET content = ?, api_content = NULL, effect_disposition = NULL, "
                     "display_metadata = ? WHERE id = ?",
-                    (content, self._encode_display_metadata({**saved_metadata, **metadata}), placeholder["id"]),
+                    (content, self._encode_display_metadata({**saved_metadata, **metadata}), active_result["id"]),
                 )
             elif original is not None:
-                row, call = original
-                if row["id"] != anchor["id"]:
-                    metadata[_APPROVAL_RESULT_AFTER] = row["id"]
-                _append_tool(conn, target_id, _call_name(call), content, metadata)
+                _, call = original
+                _append_tool(conn, target_id, _call_name(call), content, {**metadata, **position})
             else:
                 saved_call = {
                     "id": target_id,
@@ -6986,11 +7018,20 @@ class SessionDB:
                         "arguments": json.dumps(step["arguments"], ensure_ascii=False),
                     },
                 }
+                if archived is not None:
+                    archived_assistants = conn.execute(
+                        "SELECT tool_calls FROM messages WHERE session_id = ? AND active = 0 "
+                        "AND role = 'assistant' AND tool_calls IS NOT NULL AND id < ? ORDER BY id",
+                        (session_id, archived["id"]),
+                    ).fetchall()
+                    archived_call = _find_call(archived_assistants)
+                    if archived_call is not None:
+                        _, saved_call = archived_call
                 inserted, tool_calls_total = self._insert_message_rows(conn, session_id, [
                     {"role": "assistant", "content": "", "tool_calls": [saved_call]},
                     {
                         "role": "tool", "tool_call_id": target_id,
-                        "tool_name": step["tool"], "content": step["content"],
+                        "tool_name": _call_name(saved_call), "content": self._decode_content(content),
                         "display_metadata": metadata,
                     },
                 ])
