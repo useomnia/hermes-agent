@@ -7980,9 +7980,14 @@ class APIServerAdapter(BasePlatformAdapter):
 
     def _supersede_steered_question(self, run_id: str, agent) -> bool:
         """Let accepted input release a question without stopping other work."""
+        from tools.tool_approval import supersede_server_tool_approvals
         from tools.user_input import supersede_user_input
 
-        if self._active_run_agents.get(run_id) is not agent or agent._has_pending_steer() is not True:
+        if (
+            agent is None
+            or self._active_run_agents.get(run_id) is not agent
+            or agent._has_pending_steer() is not True
+        ):
             return False
 
         def commit(call_id: str) -> None:
@@ -8001,7 +8006,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "response": None, "action": "supersede",
             }
 
-        return supersede_user_input(run_id, commit)
+        superseded_approval = supersede_server_tool_approvals(run_id)
+        return supersede_user_input(run_id, commit) or superseded_approval
 
     def _interrupt_run(
         self,
@@ -8011,6 +8017,8 @@ class APIServerAdapter(BasePlatformAdapter):
         failure_reason: Optional[str] = None,
     ) -> bool:
         """Use the one cooperative interrupt path for user stops and log caps."""
+        from tools.tool_approval import supersede_server_tool_approvals
+
         agent = self._active_run_agents.get(run_id)
         task = self._active_run_tasks.get(run_id)
         if agent is None and task is None:
@@ -8025,6 +8033,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent.interrupt(message)
             except Exception:
                 pass
+        supersede_server_tool_approvals(run_id)
         return True
 
     def _handle_run_log_cap_exceeded(self, run_id: str) -> None:
@@ -8144,12 +8153,15 @@ class APIServerAdapter(BasePlatformAdapter):
             tool_call_id: str,
             choice: Any,
             timed_out: Any,
+            disposition: Any,
         ) -> None:
             fields: Dict[str, Any] = {"tool_call_id": tool_call_id}
             if choice is not missing and choice is not None:
                 fields["choice"] = _redact_response_extension_value(choice)
             if timed_out is not missing:
                 fields["timed_out"] = bool(timed_out)
+            if disposition == "supersede":
+                fields["disposition"] = disposition
             emitter.omnio_event(
                 "response.omnio.interaction_completed",
                 **fields,
@@ -8195,7 +8207,9 @@ class APIServerAdapter(BasePlatformAdapter):
             answered = kwargs.get("answered", missing)
             timed_out = kwargs.get("timedOut", kwargs.get("timed_out", missing))
             completed = kwargs.get("completed") is True
+            disposition = None
             if isinstance(interaction, dict):
+                disposition = interaction.get("disposition")
                 if answered is missing:
                     answered = interaction.get("answered", missing)
                 if timed_out is missing:
@@ -8213,6 +8227,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         raw_call_id,
                         answered,
                         timed_out,
+                        disposition,
                     )
                 except RuntimeError:
                     pass
@@ -9237,6 +9252,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 tool_name=str(tool_name or ""),
                 **event,
             )
+            interaction = event.get("interaction", {})
+            if interaction.get("approval", {}).get("approval_id") and not event.get("completed"):
+                loop.call_soon_threadsafe(
+                    self._supersede_steered_question, run_id,
+                    self._active_run_agents.get(run_id),
+                )
             approval_call_id = event.get("toolCallId")
             self._interrupt_for_expired_tool_approval(
                 self._active_run_agents.get(run_id),

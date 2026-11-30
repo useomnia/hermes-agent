@@ -251,6 +251,21 @@ class BlockingWaitRegistry(Generic[ResultT, SurfaceT, PayloadT]):
                 entry.event.set()
         return True
 
+    def supersede_matching(
+        self, session_key: str, matches: Callable[[PayloadT | None], bool],
+    ) -> bool:
+        """Release matching waits with a supersession reason and no answer."""
+        with self._lock:
+            queue = self._waits.get(session_key, [])
+            superseded = [entry for entry in queue if matches(entry.payload)]
+            for entry in superseded:
+                entry.completion_reason = "superseded"
+                queue.remove(entry)
+            if not queue:
+                self._waits.pop(session_key, None)
+        self._signal(superseded)
+        return bool(superseded)
+
     def waiter_payload(
         self, session_key: str, tool_call_id: str = ""
     ) -> PayloadT | None:

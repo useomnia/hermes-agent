@@ -2105,6 +2105,22 @@ class ElicitationHandler:
 # Server task -- each MCP server lives in one long-lived asyncio Task
 # ---------------------------------------------------------------------------
 
+def _server_approval_session_class():
+    from mcp.types import ElicitationCapability, FormElicitationCapability
+
+    class ServerApprovalSession(ClientSession):
+        def _build_capabilities(self, version):
+            capabilities = super()._build_capabilities(version)
+            # The driver handles embedded forms. There is no receive-loop
+            # callback, so pushed elicitation stays disabled.
+            capabilities.elicitation = ElicitationCapability(
+                form=FormElicitationCapability(),
+            )
+            return capabilities
+
+    return ServerApprovalSession
+
+
 class MCPServerTask:
     """Manages a single MCP server connection in a dedicated asyncio Task.
 
@@ -2266,6 +2282,12 @@ class MCPServerTask:
         probe) work unchanged on either.
         """
         mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
+        if (self._config or {}).get("approvals") == "server":
+            # An approval mount cannot downgrade to a protocol that omits
+            # its per-request capabilities.
+            return await asyncio.wait_for(
+                session.discover(), timeout=connect_timeout
+            )
         if mode in ("stateless", "modern", "2026-07-28"):
             try:
                 return await asyncio.wait_for(
@@ -3267,6 +3289,12 @@ class MCPServerTask:
         if _MCP_LOGGING_CALLBACK_SUPPORTED:
             sampling_kwargs["logging_callback"] = self._make_logging_callback()
 
+        session_class = (
+            _server_approval_session_class()
+            if config.get("approvals") == "server"
+            else ClientSession
+        )
+
         # SSE transport (for MCP servers that implement the SSE transport protocol
         # rather than Streamable HTTP). Configure with ``transport: sse`` in the
         # mcp_servers entry in config.yaml.
@@ -3331,7 +3359,7 @@ class MCPServerTask:
                 _sse_kwargs["httpx_client_factory"] = _mcp_http_client_factory
             try:
                 async with sse_client(**_sse_kwargs) as (read_stream, write_stream):
-                    async with ClientSession(
+                    async with session_class(
                         read_stream, write_stream, **sampling_kwargs
                     ) as session:
                         # Bound the handshake — same orphaned-task hang as the
@@ -3410,7 +3438,7 @@ class MCPServerTask:
                     # and get_session_id was never used here.
                     async with streamable_http_client(url, http_client=http_client) as _streams:
                         read_stream, write_stream = _streams[0], _streams[1]
-                        async with ClientSession(read_stream, write_stream, **sampling_kwargs) as session:
+                        async with session_class(read_stream, write_stream, **sampling_kwargs) as session:
                             # Bound the handshake (#59349) — see stdio path.
                             async with self._rpc_context():
                                 self.initialize_result = await self._negotiate_session(
@@ -3459,7 +3487,7 @@ class MCPServerTask:
                 async with streamablehttp_client(url, **_http_kwargs) as (
                     read_stream, write_stream, _get_session_id,
                 ):
-                    async with ClientSession(read_stream, write_stream, **sampling_kwargs) as session:
+                    async with session_class(read_stream, write_stream, **sampling_kwargs) as session:
                         # Bound the handshake (#59349) — see stdio path.
                         async with self._rpc_context():
                             self.initialize_result = await self._negotiate_session(
@@ -3562,7 +3590,11 @@ class MCPServerTask:
         # input mid-tool-call (e.g. payment authorization). The handler
         # routes those requests through Hermes' approval system.
         elicitation_config = config.get("elicitation", {})
-        if elicitation_config.get("enabled", True) and _MCP_ELICITATION_TYPES:
+        if (
+            config.get("approvals") != "server"
+            and elicitation_config.get("enabled", True)
+            and _MCP_ELICITATION_TYPES
+        ):
             self._elicitation = ElicitationHandler(self.name, elicitation_config, owner=self)
         else:
             self._elicitation = None
@@ -4759,6 +4791,7 @@ _parallel_read_safe_servers: set = set()
 # captured at registration time so parallel safety never relies on prefix
 # guessing.
 _mcp_tool_server_names: Dict[str, str] = {}
+_server_approval_tools: set[str] = set()
 
 # Omnia approval metadata captured from each live MCP tool registration.
 # Missing read-only hints are intentionally represented as ``None`` so the
@@ -5230,6 +5263,63 @@ def _origin_call_metadata() -> dict[str, str]:
     }
 
 
+_APPROVAL_INPUT = "omnia_approval"
+_MAX_APPROVAL_ROUNDS = 10
+
+
+def _drive_server_approval(call, function_name, args, call_id, timeout):
+    """Send one MCP request at a time, parking the worker between requests."""
+    from mcp.types import ElicitRequest, ElicitResult, InputRequiredResult
+    from tools.interrupt import is_interrupted
+    from tools.tool_approval import ToolApprovalDenial, wait_for_server_tool_approval
+
+    responses = None
+    approval_id = None
+    for round_number in range(_MAX_APPROVAL_ROUNDS + 1):
+        if is_interrupted():
+            raise InterruptedError("Tool approval was superseded")
+        result = _run_on_mcp_loop(
+            lambda: call(
+                allow_input_required=True,
+                input_responses=responses,
+                request_state=approval_id,
+            ),
+            timeout=timeout,
+        )
+        if not isinstance(result, InputRequiredResult):
+            return result
+        if round_number == _MAX_APPROVAL_ROUNDS:
+            return json.dumps({"error": "MCP tool exceeded the approval round limit"})
+
+        requests = result.input_requests or {}
+        request = requests.get(_APPROVAL_INPUT)
+        if (
+            len(requests) != 1
+            or not isinstance(request, ElicitRequest)
+            or request.params.mode != "form"
+        ):
+            return json.dumps({"error": "MCP tool returned an unsupported approval request"})
+        approval = (request.params.meta or {}).get("omnia/approval")
+        if (
+            not isinstance(approval, dict)
+            or approval.get("toolCallId") != call_id
+            or not result.request_state
+            or approval.get("approvalId") != result.request_state
+            or (approval_id is not None and approval_id != result.request_state)
+        ):
+            return json.dumps({"error": "MCP tool returned a mismatched approval request"})
+
+        approval_id = result.request_state
+        if responses is None:
+            action = wait_for_server_tool_approval(
+                function_name, args, call_id, approval_id, request.params.message,
+            )
+            if isinstance(action, ToolApprovalDenial):
+                return action
+            responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
+    raise AssertionError("MCP approval loop must terminate within its round limit")
+
+
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     """Return a sync handler that calls an MCP tool via the background loop.
 
@@ -5307,7 +5397,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     "error": f"MCP server '{server_name}' is not connected"
                 }, ensure_ascii=False)
 
-        async def _call():
+        config = getattr(server, "_config", None) or {}
+        server_approvals = config.get("approvals") == "server"
+        prefixed_tool_name = mcp_prefixed_tool_name(server_name, tool_name)
+        call_id = ""
+        if server_approvals:
+            from mcp.types import InputRequiredResult
+
+            from tools.approval import get_current_tool_call_id
+
+            call_id = get_current_tool_call_id()
+            if not call_id:
+                return json.dumps({"error": "MCP server approval requires a tool call ID"})
+            origin_meta["omnia/toolCallId"] = call_id
+
+        async def _call(**round_fields):
             _mark_server_call_started(server)
             # Only a tool that is still registered to this exact server and
             # explicitly advertises ``readOnlyHint: true`` may bypass the
@@ -5315,7 +5419,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # checked inside ``is_mcp_tool_parallel_read_safe``; the task
             # check below also prevents a stale registry flag from bypassing
             # the lock after a reconnect or config validation failure.
-            prefixed_tool_name = mcp_prefixed_tool_name(server_name, tool_name)
             parallel_read = (
                 getattr(server, "_parallel_read_enabled", False)
                 and getattr(server, "_parallel_read_gate", None) is not None
@@ -5332,6 +5435,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 if rpc_context is not None
                 else server._rpc_lock
             )
+            capture_callback_context = not (parallel_read or server_approvals)
             async with context:
                 # Snapshot the agent's context so an elicitation callback
                 # triggered during this call (fired on the MCP recv loop
@@ -5339,12 +5443,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 # it and detect the gateway platform / session for routing.
                 # Parallel reads have sampling and elicitation disabled by
                 # config validation, so they intentionally do not touch this
-                # singular context slot. Every serialized call retains the
-                # previous capture/replay behavior.
-                if not parallel_read:
+                # singular context slot. Round-trip approvals carry context
+                # on the worker that owns the call.
+                if capture_callback_context:
                     server._pending_call_context = contextvars.copy_context()
                 try:
-                    call_kwargs = {"arguments": args}
+                    call_kwargs = {"arguments": args, **round_fields}
                     if origin_meta:
                         call_kwargs["meta"] = origin_meta
                     session = server.session
@@ -5355,7 +5459,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     else:
                         result = await session.call_tool(tool_name, **call_kwargs)
                 finally:
-                    if not parallel_read:
+                    if capture_callback_context:
                         server._pending_call_context = None
             # The RPC round-trip completed — the session is demonstrably
             # healthy at the transport level (even if the tool itself
@@ -5363,6 +5467,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             _mark_proven = getattr(server, "_mark_session_proven", None)
             if _mark_proven is not None:
                 _mark_proven()
+            if server_approvals and isinstance(result, InputRequiredResult):
+                return result
             # MCP CallToolResult has .content (list of content blocks) and
             # .is_error (.isError before mcp 2.0)
             if mcp_field(result, "is_error", "isError", False):
@@ -5447,6 +5553,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return json.dumps({"result": text_result}, ensure_ascii=False)
 
         def _call_once():
+            if server_approvals:
+                return _drive_server_approval(
+                    _call, prefixed_tool_name, args, call_id, tool_timeout,
+                )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 
         deadline = time.monotonic() + tool_timeout
@@ -5473,32 +5583,31 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            # Auth-specific recovery path: consult the manager, signal
-            # reconnect if viable, retry once. Returns None to fall
-            # through for non-auth exceptions.
-            recovered = _handle_auth_error_and_retry(
-                server_name, exc, _call_once,
-                f"tools/call {tool_name}",
-            )
-            if recovered is not None:
-                return recovered
+            may_have_side_effects = not mcp_tool_is_read_only(prefixed_tool_name)
+            if not server_approvals:
+                # Auth-specific recovery path: consult the manager, signal
+                # reconnect if viable, retry once. Returns None to fall
+                # through for non-auth exceptions.
+                recovered = _handle_auth_error_and_retry(
+                    server_name, exc, _call_once,
+                    f"tools/call {tool_name}",
+                )
+                if recovered is not None:
+                    return recovered
 
-            # Transport session expiry (#13383): same reconnect flow
-            # but skips OAuth recovery because the access token is
-            # still valid — only the server-side session is stale.
-            # Only a tool annotated readOnlyHint=True is replayed; a 401 is
-            # always pre-dispatch, so the auth path above retries every tool.
-            may_have_side_effects = not mcp_tool_is_read_only(
-                mcp_prefixed_tool_name(server_name, tool_name)
-            )
-            recovered = _handle_session_expired_and_retry(
-                server_name, exc, _call_within_deadline,
-                f"tools/call {tool_name}",
-                call_may_have_side_effects=may_have_side_effects,
-                deadline=deadline,
-            )
-            if recovered is not None:
-                return recovered
+                # Transport session expiry (#13383): same reconnect flow
+                # but skips OAuth recovery because the access token is
+                # still valid — only the server-side session is stale.
+                # Only a tool annotated readOnlyHint=True is replayed; a 401 is
+                # always pre-dispatch, so the auth path above retries every tool.
+                recovered = _handle_session_expired_and_retry(
+                    server_name, exc, _call_within_deadline,
+                    f"tools/call {tool_name}",
+                    call_may_have_side_effects=may_have_side_effects,
+                    deadline=deadline,
+                )
+                if recovered is not None:
+                    return recovered
 
             # One failed transport fails every call in flight at once; the
             # reconnect, not that many copies of one failure, decides
@@ -6243,11 +6352,17 @@ _UTILITY_CAPABILITY_ATTRS = {
 }
 
 
-def _track_mcp_tool_server(tool_name: str, server_name: str) -> None:
+def _track_mcp_tool_server(
+    tool_name: str, server_name: str, *, server_approvals: bool = False,
+) -> None:
     """Remember the exact MCP server that registered *tool_name*."""
     safe_server_name = sanitize_mcp_name_component(server_name)
     with _lock:
         _mcp_tool_server_names[tool_name] = safe_server_name
+        if server_approvals:
+            _server_approval_tools.add(tool_name)
+        else:
+            _server_approval_tools.discard(tool_name)
 
 
 def _track_mcp_tool_metadata(
@@ -6280,8 +6395,15 @@ def _forget_mcp_tool_server(tool_name: str) -> None:
     """Forget MCP provenance and approval metadata for a deregistered tool."""
     with _lock:
         _mcp_tool_server_names.pop(tool_name, None)
+        _server_approval_tools.discard(tool_name)
         _mcp_tool_read_only_hints.pop(tool_name, None)
         _mcp_tool_credits_meta.pop(tool_name, None)
+
+
+def mcp_tool_uses_server_approvals(tool_name: str) -> bool:
+    """Return whether the registered tool's mount owns connector approvals."""
+    with _lock:
+        return tool_name in _server_approval_tools
 
 
 def mcp_tool_is_read_only(tool_name: str) -> bool:
@@ -6447,7 +6569,9 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             is_async=False,
             description=schema["description"],
         )
-        _track_mcp_tool_server(tool_name_prefixed, name)
+        _track_mcp_tool_server(
+            tool_name_prefixed, name, server_approvals=config.get("approvals") == "server",
+        )
         annotations = getattr(mcp_tool, "annotations", None)
         tool_meta = getattr(mcp_tool, "meta", None)
         _track_mcp_tool_metadata(
