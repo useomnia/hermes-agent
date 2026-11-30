@@ -48,6 +48,33 @@ except ImportError:  # pragma: no cover - stripped/scaffold installs only
 
 logger = logging.getLogger(__name__)
 
+_APPROVAL_PLACEHOLDER = "_omnio_approval_placeholder"
+_APPROVAL_RESULT_AFTER = "_omnio_approval_result_after"
+# A missing result recovered after a newer turn belongs to its original call
+# block. Preserve message IDs and use the assistant row as its ordering anchor.
+_TRANSCRIPT_POSITION = (
+    "COALESCE(CASE WHEN role = 'tool' AND json_valid(display_metadata) THEN "
+    f"json_extract(display_metadata, '$.{_APPROVAL_RESULT_AFTER}') END, id)"
+)
+_TRANSCRIPT_ORDER = f"{_TRANSCRIPT_POSITION}, id"
+_TRANSCRIPT_FROM = (
+    f"({_TRANSCRIPT_ORDER}) >= (COALESCE((SELECT {_TRANSCRIPT_POSITION} FROM messages "
+    "WHERE id = :from_id AND session_id = :session_id), :from_id), :from_id)"
+)
+
+
+def _approval_placeholder_payload(content: Any) -> Any:
+    if not isinstance(content, str):
+        return content
+    if content.startswith('<untrusted_tool_result source="') and content.endswith("</untrusted_tool_result>"):
+        _, _, content = content.partition("\n\n")
+        content = content.removesuffix("\n</untrusted_tool_result>")
+    try:
+        return json.loads(content)
+    except ValueError:
+        return content
+
+
 _COMPRESSION_LOCK_HOLDER_PID_RE = re.compile(r"(?:^|:)pid=(\d+)(?::|$)")
 
 
@@ -6809,8 +6836,9 @@ class SessionDB:
           scope stores a durable grant on the assistant row so the
           continuation re-dispatches exactly that call.
         - ``{"kind": "approval_result", "tool_call_id", "content", ...}``:
-          saves the stored outcome and restores its call if missing. A
-          completed result for that ID makes the close a no-op.
+          saves the stored outcome at its call, replacing a synthetic
+          placeholder even in an earlier turn. If the call is missing, restore
+          it with its result. A completed result for that ID is immutable.
 
         Unresolved siblings of an answered or approved call are closed as
         interrupted. Replaying the same closing step is idempotent; a
@@ -6876,31 +6904,109 @@ class SessionDB:
             name = function.get("name") if isinstance(function, dict) else None
             return name if isinstance(name, str) and name else None
 
-        def _append_tool(conn, call_id: str, name: Optional[str], content: Any) -> None:
+        def _append_tool(conn, call_id: str, name: Optional[str], content: Any, metadata=None) -> None:
             conn.execute(
                 "INSERT INTO messages "
                 "(session_id, role, content, tool_call_id, tool_name, "
-                "timestamp, observed, active) VALUES (?, 'tool', ?, ?, ?, ?, 0, 1)",
-                (session_id, content, call_id, _scrub_surrogates(name), time.time()),
+                "timestamp, observed, active, display_metadata) "
+                "VALUES (?, 'tool', ?, ?, ?, ?, 0, 1, ?)",
+                (session_id, content, call_id, _scrub_surrogates(name), time.time(),
+                 self._encode_display_metadata(metadata)),
             )
             conn.execute(
                 "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
                 (session_id,),
             )
 
+        def _interrupt_call(conn, call):
+            _append_tool(conn, call["id"], _call_name(call), stored_interrupted, {_APPROVAL_PLACEHOLDER: True})
+
+        def _is_placeholder(row):
+            metadata = self._decode_display_metadata(row["display_metadata"]) or {}
+            marked = metadata.get(_APPROVAL_PLACEHOLDER)
+            if isinstance(marked, bool):
+                return marked
+            payload = _approval_placeholder_payload(self._decode_content(row["content"]))
+            if payload == _approval_placeholder_payload(interrupted_content):
+                return True
+            if not isinstance(payload, dict):
+                return False
+            if payload.get("status") == "approval_no_response":
+                from tools.tool_approval import _denial_result
+
+                return payload == json.loads(_denial_result(None))
+            return payload == {
+                "status": "pending",
+                "note": "The user has not answered this request yet; it is still open. Do not assume an answer.",
+            }
+
+        def _complete_approval_result(conn, rows, anchor, unresolved):
+            saved_results = conn.execute(
+                "SELECT id, active, content, display_metadata FROM messages "
+                "WHERE session_id = ? AND role = 'tool' AND tool_call_id = ? ORDER BY id",
+                (session_id, target_id),
+            ).fetchall()
+            if any(not _is_placeholder(row) for row in saved_results):
+                if unresolved:
+                    return "not_resumable", {"reason": "unresolved_calls"}
+                return _with_notes(conn, anchor, {"closed": []})
+
+            assert isinstance(target_id, str)
+            content = self._encode_content(step["content"])
+            metadata = {_APPROVAL_PLACEHOLDER: False}
+            placeholder = next((row for row in saved_results if row["active"]), None)
+            original = next(
+                ((row, call) for row in reversed(rows) for call in _calls(row["tool_calls"])
+                 if call.get("id") == target_id),
+                None,
+            )
+            closed = []
+            for call in unresolved:
+                if call["id"] != target_id:
+                    _interrupt_call(conn, call)
+                    closed.append(call["id"])
+            if placeholder is not None:
+                saved_metadata = self._decode_display_metadata(placeholder["display_metadata"]) or {}
+                conn.execute(
+                    "UPDATE messages SET content = ?, api_content = NULL, effect_disposition = NULL, "
+                    "display_metadata = ? WHERE id = ?",
+                    (content, self._encode_display_metadata({**saved_metadata, **metadata}), placeholder["id"]),
+                )
+            elif original is not None:
+                row, call = original
+                if row["id"] != anchor["id"]:
+                    metadata[_APPROVAL_RESULT_AFTER] = row["id"]
+                _append_tool(conn, target_id, _call_name(call), content, metadata)
+            else:
+                saved_call = {
+                    "id": target_id,
+                    "type": "function",
+                    "function": {
+                        "name": step["tool"],
+                        "arguments": json.dumps(step["arguments"], ensure_ascii=False),
+                    },
+                }
+                inserted, tool_calls_total = self._insert_message_rows(conn, session_id, [
+                    {"role": "assistant", "content": "", "tool_calls": [saved_call]},
+                    {
+                        "role": "tool", "tool_call_id": target_id,
+                        "tool_name": step["tool"], "content": step["content"],
+                        "display_metadata": metadata,
+                    },
+                ])
+                conn.execute(
+                    "UPDATE sessions SET message_count = message_count + ?, "
+                    "tool_call_count = tool_call_count + ? WHERE id = ?",
+                    (inserted, tool_calls_total, session_id),
+                )
+            return _with_notes(conn, anchor, {"tail": "tool_calls", "closed": [*closed, target_id]})
+
         def _do(conn):
             kind = step.get("kind")
-            if kind == "approval_result" and conn.execute(
-                "SELECT 1 FROM messages WHERE session_id = ? AND role = 'tool' "
-                "AND tool_call_id = ? LIMIT 1",
-                (session_id, target_id),
-            ).fetchone():
-                kind = None
-
             rows = conn.execute(
                 "SELECT id, role, content, tool_call_id, tool_calls, display_metadata "
                 "FROM messages WHERE session_id = ? AND active = 1 "
-                "AND role IN ('user', 'assistant', 'tool') ORDER BY id",
+                f"AND role IN ('user', 'assistant', 'tool') ORDER BY {_TRANSCRIPT_ORDER}",
                 (session_id,),
             ).fetchall()
             if not rows:
@@ -6947,16 +7053,11 @@ class SessionDB:
             if not isinstance(grants, dict):
                 grants = {}
 
-            target = None
             if kind == "approval_result":
-                target = next((call for call in calls if call.get("id") == target_id), None)
-                if target is None and any(
-                    call.get("id") == target_id
-                    for row in rows[:assistant_idx]
-                    for call in _calls(row["tool_calls"])
-                ):
-                    return "not_resumable", {"reason": "approval_call_outside_tail"}
-            elif kind in ("answer", "approval"):
+                return _complete_approval_result(conn, rows, anchor, unresolved)
+
+            target = None
+            if kind in ("answer", "approval"):
                 target = next((call for call in calls if call.get("id") == target_id), None)
                 target_name = _call_name(target) if target is not None else None
                 if target is None or target_name is None:
@@ -7018,31 +7119,8 @@ class SessionDB:
                         )
                     closed.append(call_id)
                     continue
-                _append_tool(conn, call_id, _call_name(call), stored_interrupted)
+                _interrupt_call(conn, call)
                 closed.append(call_id)
-            if kind == "approval_result" and target is None:
-                assert isinstance(target_id, str)
-                saved_call = {
-                    "id": target_id,
-                    "type": "function",
-                    "function": {
-                        "name": step["tool"],
-                        "arguments": json.dumps(step["arguments"], ensure_ascii=False),
-                    },
-                }
-                inserted, tool_calls_total = self._insert_message_rows(conn, session_id, [
-                    {"role": "assistant", "content": "", "tool_calls": [saved_call]},
-                    {
-                        "role": "tool", "tool_call_id": target_id,
-                        "tool_name": step["tool"], "content": step["content"],
-                    },
-                ])
-                conn.execute(
-                    "UPDATE sessions SET message_count = message_count + ?, "
-                    "tool_call_count = tool_call_count + ? WHERE id = ?",
-                    (inserted, tool_calls_total, session_id),
-                )
-                closed.append(target_id)
             # Read the metadata after granting approval so adding notes cannot
             # overwrite the durable grant written in this transaction.
             anchor = conn.execute(
@@ -7147,6 +7225,14 @@ class SessionDB:
             )
 
             api_content = msg.get("api_content")
+            display_metadata = msg.get("display_metadata")
+            if isinstance(display_metadata, str) and _APPROVAL_RESULT_AFTER in display_metadata:
+                display_metadata = self._decode_display_metadata(display_metadata)
+            if isinstance(display_metadata, dict) and _APPROVAL_RESULT_AFTER in display_metadata:
+                # The replacement transcript has the correct order. Its old
+                # SQLite row IDs have no meaning in the new history.
+                display_metadata = dict(display_metadata)
+                display_metadata.pop(_APPROVAL_RESULT_AFTER)
 
             conn.execute(
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
@@ -7175,7 +7261,7 @@ class SessionDB:
                     1,
                     _scrub_surrogates(api_content) if isinstance(api_content, str) else None,
                     _scrub_surrogates(msg.get("display_kind")) if isinstance(msg.get("display_kind"), str) else None,
-                    self._encode_display_metadata(msg.get("display_metadata")),
+                    self._encode_display_metadata(display_metadata),
                 ),
             )
             inserted += 1
@@ -7349,18 +7435,18 @@ class SessionDB:
         limit: Optional[int] = None,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Load messages for a session in insertion order.
+        """Load messages for a session in transcript order.
 
         By default only active messages are returned. Pass
         ``include_inactive=True`` to load soft-deleted rows (e.g. for
         audit / debug views of rewound history). See
         :meth:`rewind_to_message` for the soft-delete mechanic.
 
-        Ordered by AUTOINCREMENT id (true insertion order) rather than
-        timestamp — see c03acca50 for the WSL2 clock-regression rationale.
+        Orders by insertion ID. A recovered tool result can use its original
+        assistant row as its position.
 
         When ``limit`` is provided, returns at most ``limit`` messages
-        starting from ``offset`` (0-based, in insertion order). Enables
+        starting from ``offset`` (0-based, in transcript order). Enables
         pagination for the API endpoint to avoid loading entire transcripts.
         ``offset`` alone (without ``limit``) also pages — SQLite requires a
         LIMIT clause for OFFSET, so it's emitted as ``LIMIT -1`` (unbounded).
@@ -7368,7 +7454,7 @@ class SessionDB:
         active_clause = "" if include_inactive else " AND active = 1"
         sql = (
             "SELECT * FROM messages WHERE session_id = ?"
-            f"{active_clause} ORDER BY id"
+            f"{active_clause} ORDER BY {_TRANSCRIPT_ORDER}"
         )
         params: list = [session_id]
         if limit is not None or offset:
@@ -7390,7 +7476,10 @@ class SessionDB:
                     logger.warning("Failed to deserialize tool_calls in get_messages, falling back to []")
                     msg["tool_calls"] = []
             if msg.get("display_metadata") is not None:
-                msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
+                metadata = self._decode_display_metadata(msg["display_metadata"])
+                if metadata is not None:
+                    metadata.pop(_APPROVAL_RESULT_AFTER, None)
+                msg["display_metadata"] = metadata
             result.append(msg)
         return result
 
@@ -7723,15 +7812,9 @@ class SessionDB:
                 "codex_reasoning_items, codex_message_items, platform_message_id, observed, timestamp, "
                 "api_content, display_kind, display_metadata "
                 f"FROM messages WHERE session_id IN ({placeholders})"
-                # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
-                # append_message stamps rows with time.time(), which is not
-                # monotonic (WSL2, NTP steps, VM/laptop sleep resume). A later
-                # row can carry an earlier timestamp than its predecessor, and
-                # ORDER BY timestamp would then sort an assistant tool_calls row
-                # after its tool response, breaking tool-call/response adjacency
-                # and triggering an HTTP 400 on replay. This matches get_messages
-                # — see c03acca50 for the original fix.
-                f"{active_clause} ORDER BY id",
+                # Insertion IDs keep ordinary tool blocks together even
+                # when wall-clock timestamps move backwards.
+                f"{active_clause} ORDER BY {_TRANSCRIPT_ORDER}",
                 tuple(session_ids),
             ).fetchall()
 
@@ -7764,8 +7847,8 @@ class SessionDB:
 
         Extracted from get_messages_as_conversation so get_resume_conversations
         can build the model-fed and display views from one SELECT. ``rows`` must
-        already be ordered by ``id`` (insertion order) and filtered to the
-        desired session set / active state by the caller.
+        already be in transcript order and filtered to the desired session
+        set / active state by the caller.
         """
         messages = []
         for row in rows:
@@ -7786,6 +7869,7 @@ class SessionDB:
             if row["display_metadata"]:
                 decoded = self._decode_display_metadata(row["display_metadata"])
                 if decoded is not None:
+                    decoded.pop(_APPROVAL_RESULT_AFTER, None)
                     msg["display_metadata"] = decoded
             if row["timestamp"]:
                 msg["timestamp"] = row["timestamp"]
@@ -7894,15 +7978,13 @@ class SessionDB:
             rows = self._conn.execute(
                 f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders}) AND active = 1 "
-                # ORDER BY id (insertion order) — see get_messages_as_conversation
-                # for why timestamp ordering is unsafe.
-                "ORDER BY id",
+                f"ORDER BY {_TRANSCRIPT_ORDER}",
                 tuple(session_ids),
             ).fetchall()
 
         # Tip rows are exactly the model-fed set (get_messages_as_conversation
         # with session_ids=[session_id]); filtering the lineage fetch preserves
-        # their relative id order.
+        # their relative transcript order.
         tip_rows = [r for r in rows if r["session_id"] == session_id]
         model_history = self._rows_to_conversation(
             tip_rows,
@@ -7946,7 +8028,7 @@ class SessionDB:
             rows = self._conn.execute(
                 f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders}) AND active = 1 "
-                "ORDER BY id",
+                f"ORDER BY {_TRANSCRIPT_ORDER}",
                 tuple(session_ids),
             ).fetchall()
         ancestor_rows = [r for r in rows if r["session_id"] != session_id]
@@ -8016,7 +8098,7 @@ class SessionDB:
     def rewind_to_message(
         self, session_id: str, target_message_id: int
     ) -> Dict[str, Any]:
-        """Soft-delete all messages with id >= ``target_message_id`` in *session_id*.
+        """Soft-delete messages at and after ``target_message_id`` in *session_id*.
 
         The target message itself becomes inactive as well so the caller
         can pre-fill it as the next user prompt without it appearing
@@ -8067,7 +8149,7 @@ class SessionDB:
         def _do(conn):
             cursor = conn.execute(
                 "SELECT id FROM messages "
-                "WHERE session_id = ? AND id >= ? AND active = 1",
+                f"WHERE session_id = ? AND {_TRANSCRIPT_POSITION} >= ? AND active = 1",
                 (session_id, target_message_id),
             )
             ids = [r[0] for r in cursor.fetchall()]
@@ -8086,10 +8168,11 @@ class SessionDB:
 
         rewound = self._execute_write(_do)
 
-        # 2) Compute new head id (largest still-active row id in session).
+        # 2) Find the last active message in transcript order.
         with self._lock:
             head_row = self._conn.execute(
-                "SELECT MAX(id) FROM messages WHERE session_id = ? AND active = 1",
+                "SELECT id FROM messages WHERE session_id = ? AND active = 1 "
+                f"ORDER BY {_TRANSCRIPT_POSITION} DESC, id DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
         new_head_id = head_row[0] if head_row and head_row[0] is not None else None
@@ -8101,7 +8184,7 @@ class SessionDB:
         }
 
     def restore_rewound(self, session_id: str, since_message_id: int) -> int:
-        """Mark inactive messages with id >= *since_message_id* active again.
+        """Reactivate messages at and after *since_message_id*.
 
         Returns the number of rows flipped back to ``active=1``.
         Intended for undo-of-rewind and test cleanup; not wired to a
@@ -8110,8 +8193,8 @@ class SessionDB:
         def _do(conn):
             cursor = conn.execute(
                 "SELECT id FROM messages "
-                "WHERE session_id = ? AND id >= ? AND active = 0",
-                (session_id, since_message_id),
+                f"WHERE session_id = :session_id AND {_TRANSCRIPT_FROM} AND active = 0",
+                {"session_id": session_id, "from_id": since_message_id},
             )
             ids = [r[0] for r in cursor.fetchall()]
             if ids:
@@ -9806,7 +9889,7 @@ class SessionDB:
         self._execute_write(_do)
 
     def delete_messages_from(self, session_id: str, from_id: int) -> int:
-        """Delete messages with ``id >= from_id`` for a session, keeping the
+        """Delete messages at and after ``from_id`` in a session, keeping the
         earlier rows untouched (surgical truncate-after). Returns the number of
         rows deleted.
 
@@ -9823,8 +9906,8 @@ class SessionDB:
         """
         def _do(conn):
             deleted = conn.execute(
-                "DELETE FROM messages WHERE session_id = ? AND id >= ?",
-                (session_id, from_id),
+                f"DELETE FROM messages WHERE session_id = :session_id AND {_TRANSCRIPT_FROM}",
+                {"session_id": session_id, "from_id": from_id},
             ).rowcount
             message_count = 0
             tool_call_count = 0

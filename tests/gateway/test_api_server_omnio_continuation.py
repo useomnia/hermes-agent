@@ -16,6 +16,7 @@ from gateway.config import PlatformConfig
 from gateway.platforms.api_server import (
     TURN_CONTINUATION_API_VERSION,
     APIServerAdapter,
+    _CONTINUATION_INTERRUPTED_RESULT,
     _parse_continuation,
 )
 from gateway.run_idempotency import RunIdempotencyStore
@@ -65,6 +66,7 @@ def _app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/v1/runs", adapter._handle_runs)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/stop", adapter._handle_stop_run)
+    app.router.add_put("/v1/sessions/{session_id}/messages", adapter._handle_replace_session_messages)
     return app
 
 
@@ -547,6 +549,118 @@ def test_replayed_approval_close_keeps_the_existing_output(db):
     original_rows = db.get_messages(SESSION)
     assert apply({**close, "output": '{"result":"different"}'})[0] == "ok"
     assert db.get_messages(SESSION) == original_rows
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", [
+    "interrupted", "kept", "pending", "timeout", "new_interrupted", "missing",
+])
+async def test_stored_result_repairs_an_earlier_turn(adapter, db, placeholder):
+    close = _approval_result('{"result":"recovered write"}')
+    call = _call("write-1", close["tool"])
+    db.append_message(SESSION, "user", "Write it")
+    db.append_message(SESSION, "assistant", "", tool_calls=[call])
+    if placeholder == "interrupted":
+        # Legacy storage predates the marker and may serialize JSON differently.
+        content = json.dumps(json.loads(_CONTINUATION_INTERRUPTED_RESULT), indent=2)
+        db.append_message(SESSION, "tool", content, tool_call_id="write-1", tool_name=close["tool"])
+    elif placeholder == "pending":
+        content = json.dumps({
+            "status": "pending",
+            "note": "The user has not answered this request yet; it is still open. Do not assume an answer.",
+        })
+        db.append_message(SESSION, "tool", content, tool_call_id="write-1", tool_name=close["tool"])
+    elif placeholder == "timeout":
+        from agent.tool_dispatch_helpers import _maybe_wrap_untrusted
+
+        content = _maybe_wrap_untrusted("mcp_connectors_WRITE", tool_approval._denial_result(None))
+        assert content.startswith("<untrusted_tool_result ")
+        db.append_message(SESSION, "tool", content, tool_call_id="write-1", tool_name=close["tool"])
+    elif placeholder == "kept":
+        db.append_message(
+            SESSION, "tool", "kept", tool_call_id="write-1", tool_name=close["tool"],
+            api_content="previous model-facing placeholder",
+            display_metadata={"_omnio_approval_placeholder": True},
+        )
+    elif placeholder == "new_interrupted":
+        status, _ = db.close_continuation_tail(
+            SESSION, {"kind": "interrupted"},
+            interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
+            is_interaction_tool=lambda _: False,
+        )
+        assert status == "ok"
+        assert db.get_messages(SESSION)[-1]["display_metadata"]["_omnio_approval_placeholder"] is True
+    db.append_message(SESSION, "user", "A later question")
+    db.append_message(SESSION, "assistant", "I answered it")
+    before = db.get_messages(SESSION)
+    agent = _agent()
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            history = (await _wait_for_run(agent))["conversation_history"]
+            replay = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert replay.status == 202, await replay.text()
+            assert (await replay.json())["run_id"] == (await response.json())["run_id"]
+            agent.run_conversation.assert_called_once()
+
+    assert [row["role"] for row in history] == ["user", "assistant", "tool", "user", "assistant"]
+    assert history[1]["tool_calls"] == [call]
+    assert history[2]["tool_call_id"] == "write-1"
+    assert history[2]["content"] == close["output"]
+    assert "api_content" not in history[2]
+    after = db.get_messages(SESSION)
+    assert after[:2] == before[:2]
+    assert after[-2:] == before[-2:]
+    if placeholder != "missing":
+        assert after[2]["id"] == before[2]["id"]
+    else:
+        db.delete_messages_from(SESSION, after[3]["id"])
+        assert [row["role"] for row in db.get_messages(SESSION)] == ["user", "assistant", "tool"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed_has_final_result", [False, True])
+async def test_seeded_earlier_approval_result_replay(adapter, db, seed_has_final_result):
+    # A recorded result can have the same text as a synthetic placeholder.
+    close = _approval_result(_CONTINUATION_INTERRUPTED_RESULT)
+    messages = [
+        {"role": "user", "content": "Write it"},
+        {"role": "assistant", "content": "", "tool_calls": [_call("write-1", close["tool"])]},
+        {
+            "role": "tool", "tool_call_id": "write-1", "tool_name": close["tool"],
+            "content": close["output"] if seed_has_final_result else "kept",
+            "display_metadata": {"_omnio_approval_placeholder": not seed_has_final_result},
+        },
+        {"role": "user", "content": "Later question"},
+        {"role": "assistant", "content": "Later answer"},
+    ]
+    agent = _agent()
+    async with TestClient(TestServer(_app(adapter))) as client:
+        seeded = await client.put(f"/v1/sessions/{SESSION}/messages", headers=AUTH, json={"messages": messages})
+        assert seeded.status == 200, await seeded.text()
+        seed_rows = db.get_messages(SESSION)
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 202, await response.text()
+            history = (await _wait_for_run(agent))["conversation_history"]
+        assert history[2]["content"] == close["output"]
+
+    after_delivery = db.get_messages(SESSION)
+    assert after_delivery[2]["id"] == seed_rows[2]["id"]
+    if seed_has_final_result:
+        assert after_delivery == seed_rows
+    replay = {**close, "output": "different output"}
+    status, info = db.close_continuation_tail(
+        SESSION, _parse_continuation({"close": replay}),
+        interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
+        is_interaction_tool=lambda _: False,
+    )
+    assert status == "ok"
+    assert info["closed"] == []
+    assert db.get_messages(SESSION) == after_delivery
 
 
 class TestParseContinuation:

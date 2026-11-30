@@ -29,6 +29,8 @@ from pathlib import Path
 import tempfile
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.tool_dispatch_helpers import make_tool_result_message
 from hermes_state import SessionDB
 from run_agent import AIAgent
@@ -493,7 +495,8 @@ def test_dangling_approval_continuation_consumes_once_grant_and_persists_real_re
     db.close()
 
 
-def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_path):
+@pytest.mark.parametrize("after_later_turn", [False, True])
+def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_path, after_later_turn):
     from contextlib import closing
 
     from gateway.platforms.api_server import _parse_continuation
@@ -512,6 +515,19 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
             "arguments": {"title": "café"},
             "output": output,
         }})
+        assert close is not None
+        if after_later_turn:
+            db.append_message(session_id, "assistant", "", tool_calls=[{
+                "id": "original-call",
+                "type": "function",
+                "function": {"name": close["tool"], "arguments": json.dumps(close["arguments"])},
+            }])
+            db.append_message(
+                session_id, "tool", "interrupted",
+                tool_call_id="original-call", tool_name=close["tool"],
+            )
+            db.append_message(session_id, "user", "A later question")
+            db.append_message(session_id, "assistant", "I answered it")
         status, _ = db.close_continuation_tail(
             session_id, close,
             interrupted_content="interrupted",
@@ -534,7 +550,12 @@ def test_stored_approval_result_reaches_the_provider_without_tool_dispatch(tmp_p
 
         execute.assert_not_called()
         provider.assert_called_once()
-        [result] = [message for message in provider.call_args.kwargs["messages"] if message["role"] == "tool"]
+        messages = provider.call_args.kwargs["messages"]
+        [index] = [index for index, message in enumerate(messages) if message["role"] == "tool"]
+        result = messages[index]
+        assert messages[index - 1]["tool_calls"][0]["id"] == "original-call"
+        if after_later_turn:
+            assert messages[index + 1]["content"] == "A later question"
         assert result["tool_call_id"] == "original-call"
         assert result["content"] == output
 
