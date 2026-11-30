@@ -587,20 +587,25 @@ def _invoke_batch(agent, calls, messages=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scope", "recorded", "mount", "expected"),
+    ("scope", "recorded", "mount", "checkpoint", "expected"),
     [
-        ("once", "once", "direct", "ran"),
-        ("always", "always", "bridge", "ran"),
-        ("deny", "deny", "direct", "The user denied this action."),
-        ("once", "superseded", "direct", "The user moved on."),
-        ("once", "stopped", "direct", "The user moved on."),
-        ("once", None, "direct", "MCP server has no final result for the saved approval."),
-        ("once", None, "old-server", "MCP server did not confirm the saved approval."),
-        ("once", None, "legacy", "The saved approval does not match an available server-approved connector tool."),
+        ("once", "once", "direct", None, "ran"),
+        ("once", "once", "direct", "allow-result", "ran"),
+        ("always", "always", "bridge", "staged", "ran"),
+        ("deny", "deny", "direct", "staged", "The user denied this action."),
+        ("deny", "deny", "missing", None, "The user denied this action."),
+        ("deny", "deny", "missing", "result", "The user denied this action."),
+        ("moved_on", "superseded", "missing", "staged", "The user moved on."),
+        ("once", "once", "missing", None, "The saved approval does not match an available server-approved connector tool."),
+        ("once", "superseded", "direct", None, "The user moved on."),
+        ("once", "stopped", "direct", None, "The user moved on."),
+        ("once", None, "direct", None, "MCP server has no final result for the saved approval."),
+        ("once", None, "old-server", None, "MCP server did not confirm the saved approval."),
+        ("once", None, "legacy", None, "The saved approval does not match an available server-approved connector tool."),
     ],
 )
 async def test_late_approval_continuation_uses_the_saved_round(
-    connectors, batch_agent, monkeypatch, tmp_path, scope, recorded, mount, expected,
+    connectors, batch_agent, monkeypatch, tmp_path, scope, recorded, mount, checkpoint, expected,
 ):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -611,13 +616,18 @@ async def test_late_approval_continuation_uses_the_saved_round(
     from hermes_state import SessionDB
 
     state, start, _ = connectors
-    start(legacy=mount == "legacy")
+    if mount != "missing":
+        start(legacy=mount == "legacy")
+    else:
+        assert not mcp_tool.mcp_tool_uses_server_approvals(WRITE_TOOL)
     if mount == "old-server":
         state.response = _tool_result("unconfirmed")
     call_id = "write-call"
     state.approval_ids[call_id] = APPROVAL_ID
     state.decisions[call_id] = recorded
-    allowed = recorded in {"once", "always"}
+    terminal = scope in {"deny", "moved_on"}
+    dispatches_mcp = mount not in {"legacy", "missing"} and not terminal and checkpoint != "allow-result"
+    allowed = dispatches_mcp and recorded in {"once", "always"}
     if allowed:
         state.reply_gate = threading.Event()
     assistant_tool = "tool_call" if mount == "bridge" else WRITE_TOOL
@@ -652,9 +662,25 @@ async def test_late_approval_continuation_uses_the_saved_round(
         )],
         model=batch_agent.model, usage=None,
     )
+    def exact_saved_result():
+        rows = [message for message in db.get_messages(SESSION) if message["role"] == "tool"]
+        assert len(rows) == 1
+        assert rows[0]["tool_call_id"] == call_id
+        assert expected in rows[0]["content"]
+        return rows[0]["content"]
+
+    def complete_model(**_kwargs):
+        exact_saved_result()
+        return model_response
+
+    def build_agent(**_kwargs):
+        if terminal:
+            assert json.loads(exact_saved_result()) == {"error": expected}
+        return batch_agent
+
     provider = batch_agent.client.chat.completions.create
-    provider.return_value = model_response
-    create_agent = MagicMock(return_value=batch_agent)
+    provider.side_effect = complete_model
+    create_agent = MagicMock(side_effect=build_agent)
     monkeypatch.setattr(adapter, "_create_agent", create_agent)
     app = web.Application()
     app.router.add_post("/v1/runs", adapter._handle_runs)
@@ -667,17 +693,31 @@ async def test_late_approval_continuation_uses_the_saved_round(
             "tool": WRITE_TOOL, "arguments": ARGS, "requestState": APPROVAL_ID,
         }},
     }
-    if mount == "bridge":
-        # Recover a round staged just before the original sandbox halted. Its
-        # Turn reservation is absent on the replacement, which has a new ID.
+    if checkpoint in {"staged", "allow-result"}:
+        # When only the staged round survives the halt, a terminal decision can
+        # settle it on the replacement without making an MCP request.
+        staged = _parse_continuation(body["continuation"])
+        staged["content"] = None
+        if scope == "moved_on":
+            staged["scope"] = "once"
         status, _ = db.close_continuation_tail(
             SESSION,
-            _parse_continuation(body["continuation"]),
+            staged,
             interrupted_content="interrupted",
             is_interaction_tool=lambda name: name == "request_user_input",
             continuation_id="halted-turn",
         )
         assert status == "ok"
+    if checkpoint == "allow-result":
+        db.append_message(
+            SESSION, "tool", json.dumps({"result": expected}),
+            tool_call_id=call_id, tool_name=assistant_tool,
+        )
+    elif checkpoint == "result":
+        db.append_message(
+            SESSION, "tool", json.dumps({"error": expected}),
+            tool_call_id=call_id, tool_name=assistant_tool,
+        )
     try:
         async with TestClient(TestServer(app)) as client:
             response = await client.post("/v1/runs", headers=auth, json=body)
@@ -694,14 +734,34 @@ async def test_late_approval_continuation_uses_the_saved_round(
             stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
             events = await asyncio.wait_for(stream.text(), timeout=5)
             assert ": run.completed" in events
-            event_types = {
-                json.loads(line.removeprefix("data: "))["type"]
+            frames = [
+                json.loads(line.removeprefix("data: "))
                 for line in events.splitlines()
                 if line.startswith("data: {")
-            }
+            ]
+            event_types = {frame["type"] for frame in frames}
             assert "response.omnio.interaction" not in event_types
             assert "response.omnio.pending_call" not in event_types
             assert "response.omnio.interaction_completed" not in event_types
+            outputs = [
+                frame for frame in frames
+                if frame.get("item", {}).get("type") == "function_call_output"
+            ]
+            if terminal:
+                assert [frame["type"] for frame in outputs] == [
+                    "response.output_item.added", "response.output_item.done",
+                ]
+                for frame in outputs:
+                    item = frame["item"]
+                    assert item["call_id"] == call_id
+                    assert item["status"] == "completed"
+                    [part] = item["output"]
+                    assert part == {"type": "input_text", "text": exact_saved_result()}
+                replay = await client.post("/v1/runs", headers=auth, json=body)
+                assert replay.status == 202, await replay.text()
+                assert (await replay.json())["run_id"] == run_id
+            else:
+                assert outputs == []
 
         create_agent.assert_called_once()
         provider.assert_called_once()
@@ -710,12 +770,9 @@ async def test_late_approval_continuation_uses_the_saved_round(
         assert len(model_results) == 1
         assert model_results[0]["tool_call_id"] == call_id
         assert expected in model_results[0]["content"]
-        saved_results = [message for message in db.get_messages(SESSION) if message["role"] == "tool"]
-        assert len(saved_results) == 1
-        assert saved_results[0]["tool_call_id"] == call_id
-        assert expected in saved_results[0]["content"]
+        exact_saved_result()
         assert state.executions == ([call_id] if allowed else [])
-        if mount == "legacy":
+        if not dispatches_mcp:
             assert state.calls == []
             return
         [(path, request)] = state.calls

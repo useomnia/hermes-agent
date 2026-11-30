@@ -534,6 +534,7 @@ class TestParseContinuation:
             {"close": {"kind": "answer", "tool_call_id": "q1"}},
             {"close": {"kind": "answer", "tool_call_id": "", "response": "x"}},
             {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "forever"}},
+            {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "moved_on"}},
             {"close": {"kind": "approval", "tool_call_id": "w1", "scope": "once", "tool": {"name": "x", "arguments": {}}}},
             {"close": {"kind": "resume"}},
             {"close": None, "extra": 1},

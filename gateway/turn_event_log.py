@@ -864,6 +864,19 @@ class TurnEventEmitter:
             item=item,
         )
 
+    def function_call_output(self, call_id: str, output: str) -> None:
+        """Project a committed tool result for a call from saved history."""
+        output_index = self._allocate_output_index()
+        item = {
+            "id": f"fco_{self.run_id.removeprefix('run_')}_{output_index}",
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": [{"type": "input_text", "text": output}],
+            "status": "completed",
+        }
+        for event in ("response.output_item.added", "response.output_item.done"):
+            self._emit(event, output_index=output_index, item=item)
+
     def function_call_incomplete(self, call_id: str) -> None:
         """Close a call announced by an abandoned provider stream attempt."""
         state = self._function_calls.pop(call_id, None)

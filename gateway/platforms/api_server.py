@@ -183,6 +183,10 @@ def _complete_brand_setup_succeeded(function_result: Any) -> bool:
 # 4: approval closes can resume an Omnia server-enforced MCP round.
 TURN_CONTINUATION_API_VERSION = 4
 _CONTINUATION_APPROVAL_SCOPES = frozenset({"once", "session", "always", "deny"})
+_SERVER_APPROVAL_CLOSE_RESULTS = {
+    "deny": json.dumps({"error": "The user denied this action."}),
+    "moved_on": json.dumps({"error": "The user moved on."}),
+}
 _CONTINUATION_INTERRUPTED_RESULT = json.dumps(
     {
         "status": "interrupted",
@@ -253,7 +257,11 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
         if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments", "requestState"}:
             raise ValueError("unexpected field in an approval close")
         scope = close.get("scope")
-        if not isinstance(scope, str) or scope not in _CONTINUATION_APPROVAL_SCOPES:
+        server_approval = "requestState" in close
+        if server_approval:
+            if scope not in ("once", "always", "deny", "moved_on"):
+                raise ValueError("a server approval close requires scope once, always, deny or moved_on")
+        elif not isinstance(scope, str) or scope not in _CONTINUATION_APPROVAL_SCOPES:
             raise ValueError("continuation.close.scope must be once, session, always or deny")
         # The gated call as the host kept it while the card was open, for a
         # session that no longer remembers what the approval asked.
@@ -262,20 +270,19 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             gated = _pending_call({"tool": close.get("tool"), "arguments": close.get("arguments")})
             if gated is None:
                 raise ValueError("continuation.close.tool and arguments must name the gated call")
-        if "requestState" in close:
+        if server_approval:
             request_state = close["requestState"]
             if not isinstance(request_state, str) or not request_state.strip():
                 raise ValueError("continuation.close.requestState must be a non-empty string")
             if gated is None or not gated["tool"].startswith("mcp__connectors__"):
                 raise ValueError("a server approval close requires the connector tool and arguments")
-            if scope == "session":
-                raise ValueError("a server approval close requires scope once, always or deny")
             return {
                 "kind": kind,
                 "tool_call_id": tool_call_id,
                 "scope": scope,
                 "gated": gated,
                 "request_state": request_state,
+                "content": _SERVER_APPROVAL_CLOSE_RESULTS.get(scope),
             }
 
         from tools.tool_approval import _denial_result
@@ -4214,7 +4221,10 @@ class APIServerAdapter(BasePlatformAdapter):
                         entry.update(kind="answer", choice=close["content"])
                     elif close.get("kind") == "approval":
                         entry["kind"] = "approval"
-                        if not server_approval:
+                        if server_approval:
+                            if close.get("content") is not None:
+                                entry["output"] = close["content"]
+                        else:
                             entry["choice"] = close["scope"]
                 closed.append(entry)
             return None, note, closed
@@ -8976,6 +8986,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 ],
             )
             for item in continuation_closed:
+                if "output" in item:
+                    emitter.function_call_output(item["tool_call_id"], item["output"])
                 if "choice" not in item:
                     continue
                 choice = item["choice"]

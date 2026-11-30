@@ -6808,8 +6808,9 @@ class SessionDB:
           ``deny`` records ``content`` as the gated call's result; any other
           scope stores a durable grant on the assistant row so the
           continuation re-dispatches exactly that call. A server-enforced
-          approval with ``request_state`` defers every decision to the MCP
-          server and keeps the saved round available across handover.
+          approval with ``request_state`` keeps the saved round available
+          across handover. Its terminal result, if supplied, closes the call
+          in the same transaction.
 
         Unresolved siblings of an answered or approved call are closed as
         interrupted. Replaying the same closing step is idempotent; a
@@ -6821,7 +6822,10 @@ class SessionDB:
         kind = step.get("kind")
         target_id = step.get("tool_call_id")
         request_state = step.get("request_state") if kind == "approval" else None
-        defers_call = kind == "approval" and (request_state is not None or step.get("scope") != "deny")
+        if request_state is not None:
+            defers_call = step.get("content") is None
+        else:
+            defers_call = kind == "approval" and step.get("scope") != "deny"
         stored_interrupted = self._encode_content(interrupted_content)
         notes = list(notes or [])
         if notes and not continuation_id:
@@ -6953,7 +6957,7 @@ class SessionDB:
                     return "not_found", {"reason": "wrong_call_kind"}
                 if request_state is not None and target_name not in (step["gated"]["tool"], "tool_call"):
                     return "not_found", {"reason": "wrong_call_kind"}
-                if defers_call:
+                if defers_call or request_state is not None:
                     raw_arguments = target["function"].get("arguments")
                     grant = {
                         "scope": step.get("scope"),
@@ -6969,7 +6973,14 @@ class SessionDB:
                 previous_grant = grants.get(target_id)
                 if previous_grant is not None:
                     if request_state is not None or "request_state" in previous_grant:
-                        # A new Turn can resume this exact round after handover.
+                        # An authoritative supersession can settle a staged
+                        # Allow while its exact call still has no result.
+                        if (
+                            step.get("scope") == "moved_on"
+                            and existing is None
+                            and previous_grant.get("scope") in ("once", "always")
+                        ):
+                            previous_grant = {**previous_grant, "scope": "moved_on"}
                         if previous_grant != grant:
                             return "conflict", {"replayed": True}
                     elif defers_call and previous_grant.get("scope") != step.get("scope"):
@@ -6988,7 +6999,12 @@ class SessionDB:
                     )
                     if not same:
                         return "conflict", {"replayed": True}
-                    return _with_notes(conn, anchor, {"replayed": True})
+                    replay: Dict[str, Any] = {"replayed": True}
+                    if request_state is not None:
+                        # A replacement can project the committed result when
+                        # the old Turn ended before its output was checkpointed.
+                        replay["closed"] = [target_id]
+                    return _with_notes(conn, anchor, replay)
             elif kind not in (None, "interrupted"):
                 return "not_found", {"reason": "unknown_close_kind"}
             elif kind is None and unresolved:
@@ -7005,7 +7021,7 @@ class SessionDB:
                             "UPDATE messages SET display_metadata = ? WHERE id = ?",
                             (self._encode_display_metadata(metadata), anchor["id"]),
                         )
-                    else:
+                    if not defers_call:
                         _append_tool(
                             conn,
                             call_id,
