@@ -1,7 +1,9 @@
 """Exercise connector approvals over the real MCP HTTP client."""
 
+import asyncio
 import json
 import queue
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -27,15 +29,20 @@ MCP_META = "io.modelcontextprotocol/"
 V2_PATH = "/api/agents/omnio/connectors-mcp-v2/brand"
 
 
-def _tool_result(text, *, error=False):
-    return {
+def _tool_result(text, *, error=False, outcome=None, scope=None, approval_id=APPROVAL_ID):
+    result = {
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
         "isError": error,
     }
+    if outcome is not None:
+        result["_meta"] = {"omnia/approval": {
+            "approvalId": approval_id, "outcome": outcome, "scope": scope,
+        }}
+    return result
 
 
-def _challenge(call_id, scopes=("once", "always")):
+def _challenge(call_id, scopes=("once", "always"), approval_id=APPROVAL_ID):
     return {
         "resultType": "input_required",
         "inputRequests": {
@@ -47,7 +54,7 @@ def _challenge(call_id, scopes=("once", "always")):
                     "requestedSchema": {"type": "object", "properties": {}},
                     "_meta": {
                         "omnia/approval": {
-                            "approvalId": APPROVAL_ID,
+                            "approvalId": approval_id,
                             "toolCallId": call_id,
                             "scopes": list(scopes),
                         }
@@ -55,7 +62,7 @@ def _challenge(call_id, scopes=("once", "always")):
                 },
             }
         },
-        "requestState": APPROVAL_ID,
+        "requestState": approval_id,
     }
 
 
@@ -67,6 +74,8 @@ def connectors(monkeypatch):
     server_state = SimpleNamespace(
         calls=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
         response=None, reply_gate=None, legacy=False, rolled_back=False,
+        approval_ids={}, drop_replies={}, pending_reply_gate=None,
+        awaiting_pending_reply=threading.Event(), omit_outcome=False,
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -111,25 +120,44 @@ def connectors(monkeypatch):
                     self.send_error(404)
                     return
                 if server_state.legacy or params["name"] == "read":
-                    result = _tool_result("ran")
+                    result = _tool_result("ran", outcome="not_required", approval_id=None)
                 elif server_state.response is not None:
                     result = server_state.response
                 else:
                     call_id = params["_meta"]["omnia/toolCallId"]
+                    approval_id = server_state.approval_ids.setdefault(
+                        call_id, APPROVAL_ID if not server_state.approval_ids else f"approval-{call_id}",
+                    )
                     # Only the server's record decides. The relay and the
                     # advisory inputResponses never update this mapping.
                     decision = server_state.decisions.get(call_id)
                     if decision is None or "requestState" not in params:
-                        result = _challenge(call_id, server_state.scopes)
-                    elif decision == "superseded":
-                        result = _tool_result("The user moved on.", error=True)
+                        if "inputResponses" in params and server_state.pending_reply_gate is not None:
+                            server_state.awaiting_pending_reply.set()
+                            server_state.pending_reply_gate.wait(timeout=5)
+                        result = _challenge(call_id, server_state.scopes, approval_id)
+                    elif decision in {"superseded", "stopped"}:
+                        result = _tool_result(
+                            "The user moved on.", error=True, outcome=decision, approval_id=approval_id,
+                        )
+                    elif decision == "not_required":
+                        result = _tool_result("ran", outcome=decision, approval_id=approval_id)
                     else:
                         if server_state.reply_gate is not None:
                             server_state.reply_gate.wait(timeout=8)
-                        result = (
-                            _tool_result("The user denied this action.", error=True)
-                            if decision == "deny" else _tool_result("ran")
+                        denied = decision == "deny"
+                        result = _tool_result(
+                            "The user denied this action." if denied else "ran",
+                            error=denied,
+                            outcome=None if server_state.omit_outcome else ("denied" if denied else "allowed"),
+                            scope=None if denied else decision,
+                            approval_id=approval_id,
                         )
+                leg = "initial" if "requestState" not in params else "retry"
+                if server_state.drop_replies.get(leg, 0):
+                    server_state.drop_replies[leg] -= 1
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
             else:
                 raise AssertionError(f"Unexpected MCP method {method}")
             body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
@@ -287,10 +315,13 @@ def test_pending_after_advisory_answer_reuses_one_card(connectors):
 
 
 @pytest.mark.parametrize("decision", ["once", "deny"])
+@pytest.mark.parametrize("drop_reconcile", [False, True])
 def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
-    connectors, monkeypatch, decision,
+    connectors, monkeypatch, decision, drop_reconcile,
 ):
     state, start, events = connectors
+    if drop_reconcile:
+        state.drop_replies["retry"] = 1
     start()
     monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 1)
     with ThreadPoolExecutor(max_workers=1) as workers:
@@ -302,9 +333,11 @@ def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
             else {"error": "The user denied this action."}
         )
         assert call.result(timeout=3) == expected
-    (_, first), (_, reconcile) = state.calls
-    assert reconcile == {**first, "requestState": APPROVAL_ID}
-    assert events.get(timeout=1)["interaction"] == {"timed_out": False}
+    _, first = state.calls[0]
+    assert [params for _, params in state.calls[1:]] == [
+        {**first, "requestState": APPROVAL_ID},
+    ] * (2 if drop_reconcile else 1)
+    assert events.get(timeout=1)["interaction"] == {"timed_out": False, "answered": decision}
     assert events.empty()
 
 
@@ -371,17 +404,18 @@ def test_expired_approval_keeps_the_call_open(connectors, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("trigger", "recorded", "expected", "timed_out"),
+    ("trigger", "recorded", "expected", "completion"),
     [
-        ("steer", "once", {"result": "ran"}, False),
-        ("steer", "superseded", {"error": "The user moved on."}, False),
-        ("steer", None, None, True),
-        ("skip", "superseded", {"error": "The user moved on."}, False),
-        ("surface_closed", "once", {"result": "ran"}, False),
+        ("steer", "once", {"result": "ran"}, {"timed_out": False, "answered": "once"}),
+        ("steer", "superseded", {"error": "The user moved on."}, {"disposition": "supersede"}),
+        ("steer", "stopped", {"error": "The user moved on."}, {"disposition": "supersede"}),
+        ("steer", None, None, {"disposition": "supersede"}),
+        ("skip", "superseded", {"error": "The user moved on."}, {"disposition": "supersede"}),
+        ("surface_closed", "once", {"result": "ran"}, {"timed_out": False, "answered": "once"}),
     ],
 )
 def test_local_supersession_reconciles_once_with_omnia(
-    connectors, batch_agent, trigger, recorded, expected, timed_out,
+    connectors, batch_agent, trigger, recorded, expected, completion,
 ):
     state, start, events = connectors
     start()
@@ -401,14 +435,14 @@ def test_local_supersession_reconciles_once_with_omnia(
         else:
             tool_approval.clear_session(SESSION)
         result = call.result(timeout=3)
-    if timed_out:
-        assert result["status"] == "approval_no_response"
+    if expected is None:
+        assert result["status"] == "approval_skipped"
     else:
         assert result == expected
 
     (_, first), (_, reconcile) = state.calls
     assert reconcile == {**first, "requestState": APPROVAL_ID}
-    assert events.get(timeout=1)["interaction"] == {"timed_out": timed_out}
+    assert events.get(timeout=1)["interaction"] == completion
     assert events.empty()
 
 
@@ -426,7 +460,7 @@ def test_stop_does_not_reconcile_even_with_a_recorded_allow(connectors):
         assert call.result(timeout=3)["status"] == "approval_skipped"
     assert len(state.calls) == 1
     assert events.get(timeout=1)["interaction"] == {
-        "timed_out": False, "disposition": "supersede",
+        "disposition": "supersede",
     }
 
 
@@ -510,7 +544,7 @@ def batch_agent(monkeypatch):
     )
 
 
-def _invoke_batch(agent, calls):
+def _invoke_batch(agent, calls, messages=None):
     tool_calls = [
         SimpleNamespace(
             id=call_id, type="function",
@@ -518,7 +552,8 @@ def _invoke_batch(agent, calls):
         )
         for tool, call_id in calls
     ]
-    messages = []
+    if messages is None:
+        messages = []
     with _approval_context():
         agent._execute_tool_calls(SimpleNamespace(tool_calls=tool_calls), messages, "task")
     results = {}
@@ -647,3 +682,190 @@ def test_nested_approval_keeps_script_timeout_and_does_not_reconcile(connectors,
     assert events.get(timeout=1)["interaction"] == {"timed_out": True}
     assert len(state.calls) == 1
     assert not state.decisions
+
+
+
+@pytest.mark.parametrize(
+    ("wake", "record", "omit_outcome", "choice"),
+    [
+        ("always", "once", False, "once"),
+        ("deny", "always", False, "always"),
+        ("once", "deny", False, "deny"),
+        ("once", "once", True, "deny"),
+        ("once", "not_required", False, None),
+    ],
+)
+def test_card_finishes_from_the_recorded_outcome_and_scope(
+    connectors, wake, record, omit_outcome, choice,
+):
+    state, start, events = connectors
+    state.omit_outcome = omit_outcome
+    start()
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        events.get(timeout=3)
+        state.decisions["write-call"] = record
+        assert _reply(wake)
+        expected = (
+            {"error": "The user denied this action."} if record == "deny" else {"result": "ran"}
+        )
+        assert call.result(timeout=3) == expected
+
+    completion = {"timed_out": False}
+    if choice is not None:
+        completion["answered"] = choice
+    assert events.get(timeout=1)["interaction"] == completion
+    assert events.empty()
+
+
+@pytest.mark.parametrize("dropped_leg", ["initial", "retry"])
+def test_transport_resend_preserves_the_approval_and_emits_one_card(connectors, dropped_leg):
+    state, start, events = connectors
+    state.drop_replies[dropped_leg] = 1
+    start()
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        interaction = events.get(timeout=3)["interaction"]
+        assert interaction["approval"]["approval_id"] == state.approval_ids["write-call"]
+        assert _record_and_reply(state, "always")
+        assert call.result(timeout=3) == {"result": "ran"}
+
+    _, first = state.calls[0]
+    _, retry = state.calls[-1]
+    assert len(state.calls) == 3
+    if dropped_leg == "initial":
+        assert state.calls[0] == state.calls[1]
+    else:
+        assert state.calls[1] == state.calls[2]
+    assert retry == {
+        **first, "requestState": APPROVAL_ID,
+        "inputResponses": {"omnia_approval": {"action": "accept"}},
+    }
+    assert state.approval_ids == {"write-call": APPROVAL_ID}
+    assert events.get(timeout=1)["interaction"]["answered"] == "always"
+    assert events.empty()
+
+
+def test_transport_resend_is_bounded(connectors):
+    state, start, events = connectors
+    state.drop_replies["initial"] = 10
+    start()
+    assert "error" in _invoke()
+    assert len(state.calls) == 2
+    assert state.calls[0] == state.calls[1]
+    assert events.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_first_park", "while_parked", "before_repark"])
+async def test_gateway_delivers_steer_when_reconcile_is_still_pending(
+    connectors, batch_agent, when,
+):
+    state, start, _ = connectors
+    start()
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._active_run_agents[SURFACE] = batch_agent
+    loop = asyncio.get_running_loop()
+    event_cb = adapter._make_run_event_callback(SURFACE, loop)
+    token = adapter._register_run_tool_approval_surface(
+        SURFACE, SESSION, loop, event_cb, ("write-call", "read-call"), set(),
+    )
+    log = adapter._turn_event_logs.get_log(SURFACE)
+    assert log is not None
+    steer = "Use the finished read to answer the question."
+    if when == "before_first_park":
+        assert batch_agent.steer(steer)
+    if when == "before_repark":
+        state.pending_reply_gate = threading.Event()
+    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    messages = []
+    batch = asyncio.create_task(asyncio.to_thread(_invoke_batch, batch_agent, calls, messages))
+    try:
+        await log.wait_for_change(0, timeout=3)
+        if when == "before_repark":
+            assert _reply("once")
+            assert await asyncio.to_thread(state.awaiting_pending_reply.wait, 3)
+            assert batch_agent.steer(steer)
+            assert not adapter._supersede_steered_question(SURFACE, batch_agent)
+            state.pending_reply_gate.set()
+        elif when == "while_parked":
+            assert batch_agent.steer(steer)
+            assert adapter._supersede_steered_question(SURFACE, batch_agent)
+
+        result = await asyncio.wait_for(asyncio.shield(batch), 4)
+        assert "approval_skipped" in str(result["write-call"])
+        assert result["read-call"] == {"result": "ran"}
+        assert messages[-1]["role"] == "user"
+        assert steer in messages[-1]["content"]
+        assert not batch_agent._interrupt_requested
+        assert not batch_agent._has_pending_steer()
+    finally:
+        if state.pending_reply_gate is not None:
+            state.pending_reply_gate.set()
+        if token is not None:
+            tool_approval.unregister_tool_approval_notify(SURFACE, token)
+        if not batch.done():
+            batch_agent.interrupt("test cleanup")
+            await asyncio.wait_for(batch, 4)
+
+    frames = [
+        json.loads(line.removeprefix(b"data: "))
+        for event in log.events for line in event.frame.splitlines()
+        if line.startswith(b"data: ")
+    ]
+    opened = [event for event in frames if event["type"] == "response.omnio.interaction"]
+    closed = [event for event in frames if event["type"] == "response.omnio.interaction_completed"]
+    assert [event["tool_call_id"] for event in opened] == ["write-call"]
+    assert len(closed) == 1
+    assert closed[0]["disposition"] == "supersede"
+    assert "timed_out" not in closed[0]
+    write_requests = [params for _, params in state.calls if params["name"] == "write"]
+    assert len(write_requests) == (3 if when == "before_repark" else 2)
+    assert write_requests[-1] == {**write_requests[0], "requestState": APPROVAL_ID}
+
+
+@pytest.mark.parametrize("after_card", [False, True])
+def test_rpc_admission_checks_deadline_after_acquiring_gate(connectors, monkeypatch, after_card):
+    from tools import interrupt
+
+    state, start, events = connectors
+    start()
+    server = mcp_tool._servers["connectors"]
+    gate = server._parallel_read_gate
+    held = threading.Event()
+    release = threading.Event()
+    now = 0.0
+    monkeypatch.setattr(interrupt, "time", SimpleNamespace(monotonic=lambda: now))
+    deadline = interrupt.ToolBatchDeadline(1)
+
+    async def hold_gate():
+        async with server._rpc_context():
+            held.set()
+            await asyncio.to_thread(release.wait, 3)
+
+    def invoke():
+        with interrupt.bind_tool_batch_deadline(deadline):
+            return _invoke()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        if after_card:
+            call = workers.submit(invoke)
+            events.get(timeout=3)
+        blocker = workers.submit(mcp_tool._run_on_mcp_loop, hold_gate, timeout=4)
+        try:
+            assert held.wait(timeout=3)
+            if after_card:
+                assert _record_and_reply(state, "once")
+            else:
+                call = workers.submit(invoke)
+            wait_until = time.monotonic() + 1.5
+            while not gate._waiting_writers and time.monotonic() < wait_until:
+                threading.Event().wait(0.01)
+            assert gate._waiting_writers
+            now = 2.0
+        finally:
+            release.set()
+        blocker.result(timeout=3)
+        assert call.result(timeout=3)["status"] == "timeout"
+
+    assert len(state.calls) == int(after_card)

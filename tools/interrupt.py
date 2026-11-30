@@ -95,6 +95,11 @@ def bind_tool_batch_deadline(deadline: ToolBatchDeadline | None):
         _tool_batch_deadline.reset(token)
 
 
+def tool_batch_deadline_expired() -> bool:
+    deadline = _tool_batch_deadline.get()
+    return deadline is not None and deadline.remaining() == 0
+
+
 @contextmanager
 def pause_tool_batch_deadline():
     deadline = _tool_batch_deadline.get()

@@ -60,7 +60,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -8112,6 +8112,51 @@ class APIServerAdapter(BasePlatformAdapter):
                 "(tool_call_id=%s)", event.get("toolCallId"), exc_info=True,
             )
 
+    def _register_run_tool_approval_surface(
+        self,
+        run_id: str,
+        grant_session_key: str,
+        loop: "asyncio.AbstractEventLoop",
+        event_cb: Callable[..., None],
+        started_tool_calls: Iterable[str],
+        ended_tool_calls: set[str],
+    ) -> object | None:
+        from tools.tool_approval import register_tool_approval_notify
+
+        def _tool_interaction_notify(interaction_event: Dict[str, Any]) -> None:
+            event = copy.deepcopy(interaction_event) if isinstance(
+                interaction_event, dict
+            ) else {}
+            tool_name = event.pop("tool", None)
+            event_cb(
+                "tool.progress",
+                tool_name=str(tool_name or ""),
+                **event,
+            )
+            approval_call_id = event.get("toolCallId")
+            self._interrupt_for_expired_tool_approval(
+                self._active_run_agents.get(run_id),
+                event,
+                ()
+                if approval_call_id in started_tool_calls
+                else [
+                    call_id
+                    for call_id in list(started_tool_calls)
+                    if call_id not in ended_tool_calls
+                ],
+            )
+
+        def on_waiting() -> None:
+            loop.call_soon_threadsafe(
+                self._supersede_steered_question, run_id,
+                self._active_run_agents.get(run_id),
+            )
+
+        return register_tool_approval_notify(
+            run_id, _tool_interaction_notify, grant_session_key=grant_session_key,
+            on_waiting=on_waiting,
+        )
+
     def _make_run_custom_event_callback(
         self,
         emitter: TurnEventEmitter,
@@ -9242,35 +9287,6 @@ class APIServerAdapter(BasePlatformAdapter):
             except RuntimeError:
                 pass
 
-        def _tool_interaction_notify(interaction_event: Dict[str, Any]) -> None:
-            event = copy.deepcopy(interaction_event) if isinstance(
-                interaction_event, dict
-            ) else {}
-            tool_name = event.pop("tool", None)
-            event_cb(
-                "tool.progress",
-                tool_name=str(tool_name or ""),
-                **event,
-            )
-            interaction = event.get("interaction", {})
-            if interaction.get("approval", {}).get("approval_id") and not event.get("completed"):
-                loop.call_soon_threadsafe(
-                    self._supersede_steered_question, run_id,
-                    self._active_run_agents.get(run_id),
-                )
-            approval_call_id = event.get("toolCallId")
-            self._interrupt_for_expired_tool_approval(
-                self._active_run_agents.get(run_id),
-                event,
-                ()
-                if approval_call_id in started_tool_calls
-                else [
-                    call_id
-                    for call_id in list(started_tool_calls)
-                    if call_id not in ended_tool_calls
-                ],
-            )
-
         def _emit_tool_end(
             tool_call_id: str,
             tool_name: str,
@@ -9647,14 +9663,9 @@ class APIServerAdapter(BasePlatformAdapter):
                                         self._supersede_steered_question, run_id, agent,
                                     ),
                                 )
-                                tool_approval_notify_token = (
-                                    register_tool_approval_notify(
-                                        tool_approval_surface_key,
-                                        _tool_interaction_notify,
-                                        grant_session_key=(
-                                            tool_approval_grant_session_key
-                                        ),
-                                    )
+                                tool_approval_notify_token = self._register_run_tool_approval_surface(
+                                    run_id, tool_approval_grant_session_key, loop,
+                                    event_cb, started_tool_calls, ended_tool_calls,
                                 )
                             with tool_approval_registration_lock:
                                 cancelled_before_publish = (

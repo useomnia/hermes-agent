@@ -113,6 +113,16 @@ def outcome_may_be_unknown(error: BaseException) -> bool:
     return name is not None and name not in _NOT_SENT_TRANSPORT_ERRORS
 
 
+def is_request_transport_failure(error: BaseException) -> bool:
+    """Identify a failed HTTP request without treating application errors as retryable."""
+    data = _isolated_failure_data(error) or {}
+    return (
+        isinstance(error, (ConnectionError, httpx.TransportError))
+        or "transportError" in data
+        or data.get("httpStatus") in _MAYBE_LANDED_STATUSES
+    )
+
+
 def is_isolated_request_failure(error: BaseException) -> bool:
     """Return True if this tool call's own HTTP request failed (the session is intact)."""
     return _isolated_failure_data(error) is not None

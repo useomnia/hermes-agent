@@ -131,6 +131,15 @@ class _ApprovalWait:
     server_scopes: tuple[str, ...] | None = None
 
 
+@dataclass(frozen=True)
+class _ApprovalSurface:
+    notify: Callable[[dict], None]
+    on_waiting: Callable[[], None]
+
+    def __call__(self, event: dict) -> None:
+        self.notify(event)
+
+
 # Mechanical surface/wait state stays isolated from the user-input gate by this
 # module's own registry instance.
 _wait_registry: BlockingWaitRegistry[
@@ -481,11 +490,13 @@ def register_tool_approval_notify(
     cb: Callable[[dict], None],
     *,
     grant_session_key: str | None = None,
+    on_waiting: Callable[[], None] | None = None,
 ) -> object | None:
-    """Register one run-owned chat surface and its conversation grant scope."""
+    """Register a chat surface and a callback for server-owned waiter registration."""
     if not surface_key:
         return None
-    token = _wait_registry.register_surface(surface_key, cb)
+    surface = cb if on_waiting is None else _ApprovalSurface(cb, on_waiting)
+    token = _wait_registry.register_surface(surface_key, surface)
     with _lock:
         _surface_grant_sessions[surface_key] = (
             token,
@@ -549,12 +560,12 @@ def await_tool_approval(
     """
     notified_surface: Callable[[dict], None] | None = None
 
-    def notify(cb: Callable[[dict], None] | None) -> None:
+    def notify(surface: Callable[[dict], None] | None) -> None:
         nonlocal notified_surface
-        if cb is None:
+        if surface is None:
             raise RuntimeError("tool-approval surface has no notify callback")
-        cb(interaction_event)
-        notified_surface = cb
+        surface(interaction_event)
+        notified_surface = surface
 
     from tools.interrupt import current_execution_scope
 
@@ -948,12 +959,14 @@ class ServerToolApproval:
         self._notify: Callable[[dict], None] | None = None
         self._expires_at = time.monotonic() + _approval_timeout()
 
-    def _present(self, notify: Callable[[dict], None] | None) -> None:
-        if notify is None:
+    def _on_parked(self, surface: Callable[[dict], None] | None) -> None:
+        if surface is None:
             raise RuntimeError("tool-approval surface has no notify callback")
         if self._notify is None:
-            notify(self.event)
-            self._notify = notify
+            surface(self.event)
+            self._notify = surface
+        if isinstance(surface, _ApprovalSurface):
+            surface.on_waiting()
 
     def wait(self) -> tuple[str | None, str | None]:
         from tools.interrupt import ToolExecutionScope, pause_tool_batch_deadline
@@ -965,7 +978,7 @@ class ServerToolApproval:
                     self.surface, self.call_id, self._expires_at - time.monotonic(),
                     "waiting for tool approval",
                     payload=_ApprovalWait(self.tool, self.scopes),
-                    on_parked=self._present, cancelled=execution.is_cancelled,
+                    on_parked=self._on_parked, cancelled=execution.is_cancelled,
                 )
         except Exception:
             logger.warning("tool-approval notify failed", exc_info=True)
@@ -977,18 +990,25 @@ class ServerToolApproval:
             return None, "cancelled"
         return choice, reason
 
-    def finish(self, choice: str | None, reason: str | None) -> None:
+    def finish(self, outcome: str, scope: str | None, reason: str | None) -> None:
+        choice = None
+        if reason is None:
+            # The protocol records a decision, independent of the local wake-up scope.
+            choice = {"allowed": scope, "denied": "deny"}.get(outcome)
+        superseded = reason in {"stopped", "superseded"} or (
+            reason is None and outcome in {"stopped", "superseded"}
+        )
         _emit_tool_approval_completion(
             self.tool, self.call_id, self._notify, choice,
-            timed_out=reason in {"expired", "script_timeout"},
-            superseded=reason in {"stopped", "superseded"},
+            timed_out=None if superseded else reason in {"expired", "script_timeout"},
+            superseded=superseded,
         )
 
 
 def server_tool_approval_denial(reason: str) -> ToolApprovalDenial:
     if reason == "no_surface":
         return _denial_result(None, status="approval_error")
-    if reason == "stopped":
+    if reason in {"stopped", "superseded"}:
         return ToolApprovalDenial(json.dumps({
             "status": "approval_skipped",
             "error": "This approval was superseded before the action ran.",
@@ -1138,11 +1158,13 @@ def _complete_tool_approval(
 def _emit_tool_approval_completion(
     function_name: str, tool_call_id: str,
     notify: Callable[[dict], None] | None, decision: str | None,
-    *, timed_out: bool, superseded: bool = False,
+    *, timed_out: bool | None, superseded: bool = False,
 ) -> None:
     if notify is None:
         return
-    interaction: dict[str, object] = {"timed_out": timed_out}
+    interaction: dict[str, object] = {}
+    if timed_out is not None:
+        interaction["timed_out"] = timed_out
     if decision is not None:
         interaction["answered"] = decision
     if superseded:

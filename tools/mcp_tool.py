@@ -123,7 +123,7 @@ import time
 from types import SimpleNamespace
 from typing import Callable
 from datetime import datetime
-from typing import Any, Coroutine, Dict, List, Optional
+from typing import Any, Coroutine, Dict, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -4596,7 +4596,9 @@ def _is_session_expired_error(exc: BaseException) -> bool:
     return transport_error_found
 
 
-def _write_outcome_unknown(server_name: str, exc: BaseException) -> Optional[str]:
+def _write_outcome_unknown(
+    server_name: str, exc: BaseException, *, transport_retry: bool = False,
+) -> Optional[str]:
     """The ``outcome_uncertain`` result for a write whose request may have reached the server, else None."""
     try:
         from tools.mcp_http_guard import outcome_may_be_unknown
@@ -4607,6 +4609,11 @@ def _write_outcome_unknown(server_name: str, exc: BaseException) -> Optional[str
     return json.dumps({
         "error": _TRANSPORT_OUTCOME_UNCERTAIN_MSG.format(
             s=server_name, detail=_sanitize_error(_exc_str(exc)),
+            retry_note=(
+                ""
+                if transport_retry
+                else "It was NOT automatically retried to avoid a duplicate side effect. "
+            ),
         ),
         "outcome_uncertain": True,
         "server": server_name,
@@ -4626,8 +4633,8 @@ _SESSION_RECOVERY_WAIT_SECONDS = 10.0
 
 _TRANSPORT_OUTCOME_UNCERTAIN_MSG = (
     "The MCP request to '{s}' failed after it may have reached the server ({detail}), so the outcome is "
-    "UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to "
-    "avoid a duplicate side effect. Verify whether the operation took effect (e.g. with a read-only tool) "
+    "UNKNOWN — the operation may or may not have taken effect server-side. "
+    "{retry_note}Verify whether the operation took effect (e.g. with a read-only tool) "
     "before re-invoking it."
 )
 
@@ -5265,10 +5272,31 @@ def _origin_call_metadata() -> dict[str, str]:
 
 _APPROVAL_INPUT = "omnia_approval"
 _MAX_APPROVAL_ROUNDS = 10
+_MAX_APPROVAL_RPC_ATTEMPTS = 2
 
 
 class _InvalidApprovalChallenge(ValueError):
     pass
+
+
+class _MCPBatchDeadlineExpired(TimeoutError):
+    pass
+
+
+class _ServerApprovalFinal(NamedTuple):
+    output: str
+    meta: dict | None
+
+    def decision(self, approval_id: str) -> tuple[str, str | None]:
+        approval = (self.meta or {}).get("omnia/approval")
+        if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
+            outcome = approval.get("outcome")
+            scope = approval.get("scope")
+            if outcome == "allowed" and scope in ("once", "always"):
+                return outcome, scope
+            if outcome in ("denied", "superseded", "stopped", "not_required"):
+                return outcome, None
+        return "denied", None
 
 
 def _parse_approval_challenge(result, call_id):
@@ -5300,28 +5328,61 @@ def _parse_approval_challenge(result, call_id):
     return result.request_state, request.params.message, tuple(scopes)
 
 
-def _drive_server_approval(call, function_name, args, call_id, timeout):
+def _recover_approval_rpc_transport(server, error: Exception, timeout: float) -> bool:
+    from mcp.types import REQUEST_TIMEOUT
+
+    from tools.interrupt import is_interrupted, tool_batch_deadline_expired
+    from tools.mcp_http_guard import is_request_transport_failure
+
+    if (
+        isinstance(error, (_MCPBatchDeadlineExpired, InterruptedError))
+        or is_interrupted()
+        or tool_batch_deadline_expired()
+    ):
+        return False
+    if _is_failed_http_transport(error) or _is_session_expired_error(error):
+        return _signal_reconnect_and_wait(
+            server.name, server, op_description="server-approved MCP call",
+            timeout=min(timeout, _SESSION_RECOVERY_WAIT_SECONDS),
+        )
+    return (
+        isinstance(error, TimeoutError)
+        or getattr(getattr(error, "error", None), "code", None) == REQUEST_TIMEOUT
+        or is_request_transport_failure(error)
+    )
+
+
+def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     """Send each MCP leg outside the card's wait and trust the final result."""
-    from mcp.types import ElicitResult, InputRequiredResult
+    from mcp.types import ElicitResult
 
     from tools.interrupt import is_interrupted
     from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
 
     def send(state=None, response=None):
-        if is_interrupted():
-            raise InterruptedError("Tool approval was superseded")
-        return _run_on_mcp_loop(
-            lambda: call(
-                allow_input_required=True,
-                input_responses=response,
-                request_state=state,
-            ),
-            timeout=timeout,
-        )
+        for attempt in range(_MAX_APPROVAL_RPC_ATTEMPTS):
+            if is_interrupted():
+                raise InterruptedError("Tool approval was superseded")
+            try:
+                return _run_on_mcp_loop(
+                    lambda: call(
+                        allow_input_required=True,
+                        input_responses=response,
+                        request_state=state,
+                    ),
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                if (
+                    attempt + 1 == _MAX_APPROVAL_RPC_ATTEMPTS
+                    or not _recover_approval_rpc_transport(server, exc, timeout)
+                ):
+                    raise
+        raise AssertionError("An approval RPC must finish within its attempt limit")
 
     result = send()
-    if not isinstance(result, InputRequiredResult):
-        return result
+    if isinstance(result, _ServerApprovalFinal):
+        return result.output
     try:
         challenge = _parse_approval_challenge(result, call_id)
     except _InvalidApprovalChallenge as exc:
@@ -5329,7 +5390,8 @@ def _drive_server_approval(call, function_name, args, call_id, timeout):
 
     approval_id, question, scopes = challenge
     card = ServerToolApproval(function_name, args, call_id, approval_id, question, scopes)
-    completed_choice = reason = None
+    outcome, scope = "denied", None
+    reason = None
     try:
         for _ in range(_MAX_APPROVAL_ROUNDS):
             choice, wait_reason = card.wait()
@@ -5342,13 +5404,13 @@ def _drive_server_approval(call, function_name, args, call_id, timeout):
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
             result = send(approval_id, responses)
-            if not isinstance(result, InputRequiredResult):
-                completed_choice, reason = choice, None
-                return result
+            if isinstance(result, _ServerApprovalFinal):
+                outcome, scope = result.decision(approval_id)
+                return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
             if choice is None:
-                reason = "expired"
+                reason = "superseded" if wait_reason == "superseded" else "expired"
                 return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
@@ -5358,7 +5420,7 @@ def _drive_server_approval(call, function_name, args, call_id, timeout):
         reason = None
         return json.dumps({"error": str(exc)})
     finally:
-        card.finish(completed_choice, reason)
+        card.finish(outcome, scope, reason)
 
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
@@ -5453,6 +5515,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             origin_meta["omnia/toolCallId"] = call_id
 
         async def _call(**round_fields):
+            from tools.interrupt import tool_batch_deadline_expired
+
             _mark_server_call_started(server)
             # Only a tool that is still registered to this exact server and
             # explicitly advertises ``readOnlyHint: true`` may bypass the
@@ -5495,10 +5559,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     session = server.session
                     guard_state = getattr(server, "_http_tool_call_guard", None)
                     guarded_session, guard = guard_state if isinstance(guard_state, tuple) else (None, None)
+
+                    async def send_rpc():
+                        if server_approvals:
+                            if tool_batch_deadline_expired():
+                                raise _MCPBatchDeadlineExpired()
+                            if session is None:
+                                from tools.mcp_http_guard import MCPTransportFailedError
+
+                                raise MCPTransportFailedError("MCP session closed before RPC admission")
+                        return await session.call_tool(tool_name, **call_kwargs)
+
                     if guarded_session is session and guard is not None:
-                        result = await guard.call(lambda: session.call_tool(tool_name, **call_kwargs))
+                        result = await guard.call(send_rpc)
                     else:
-                        result = await session.call_tool(tool_name, **call_kwargs)
+                        result = await send_rpc()
                 finally:
                     if capture_callback_context:
                         server._pending_call_context = None
@@ -5510,6 +5585,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 _mark_proven()
             if server_approvals and isinstance(result, InputRequiredResult):
                 return result
+
+            def render(payload):
+                output = json.dumps(payload, ensure_ascii=False)
+                if server_approvals:
+                    return _ServerApprovalFinal(output, getattr(result, "meta", None))
+                return output
+
             # MCP CallToolResult has .content (list of content blocks) and
             # .is_error (.isError before mcp 2.0)
             if mcp_field(result, "is_error", "isError", False):
@@ -5524,11 +5606,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     res_text = getattr(getattr(block, "resource", None), "text", None)
                     if res_text:
                         error_text += str(res_text)
-                return json.dumps({
+                return render({
                     "error": _sanitize_error(
                         error_text or "MCP tool returned an error"
                     )
-                }, ensure_ascii=False)
+                })
 
             # Collect text from content blocks. MCP tool results can also
             # include ImageContent blocks (screenshot / Blockbench / Playwright
@@ -5586,17 +5668,17 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             structured = mcp_field(result, "structured_content", "structuredContent")
             if structured is not None:
                 if text_result:
-                    return json.dumps({
+                    return render({
                         "result": text_result,
                         "structuredContent": structured,
-                    }, ensure_ascii=False)
-                return json.dumps({"result": structured}, ensure_ascii=False)
-            return json.dumps({"result": text_result}, ensure_ascii=False)
+                    })
+                return render({"result": structured})
+            return render({"result": text_result})
 
         def _call_once():
             if server_approvals:
                 return _drive_server_approval(
-                    _call, prefixed_tool_name, args, call_id, tool_timeout,
+                    server, _call, prefixed_tool_name, args, call_id, tool_timeout,
                 )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 
@@ -5621,6 +5703,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # "offline" for the whole cooldown.
             _reset_server_error(server_name)
             return result
+        except _MCPBatchDeadlineExpired:
+            from tools.tool_approval import ToolApprovalDenial
+
+            return ToolApprovalDenial(json.dumps({
+                "status": "timeout", "error": "MCP batch deadline expired before RPC admission",
+            }))
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
@@ -5655,11 +5743,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # whether the server is healthy.
             if not _is_failed_http_transport(exc):
                 _bump_server_error(server_name)
-            uncertain = _write_outcome_unknown(server_name, exc) if may_have_side_effects else None
+            uncertain = (
+                _write_outcome_unknown(server_name, exc, transport_retry=server_approvals)
+                if may_have_side_effects else None
+            )
             if uncertain is not None:
                 logger.warning(
-                    "MCP tool %s/%s failed after its request may have reached the "
-                    "server; NOT retrying a write-capable tool: %s",
+                    "MCP tool %s/%s has an unknown outcome after a transport failure: %s",
                     server_name, tool_name, exc,
                 )
                 return uncertain
