@@ -6962,9 +6962,22 @@ class SessionDB:
                 "function": {**function, "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
             }
 
+        def _redact_saved_approval_call(conn, row):
+            calls = _calls(row["tool_calls"])
+            redacted = [
+                _redact_approval_call(call) if call.get("id") == target_id else call
+                for call in calls
+            ]
+            if redacted != calls:
+                conn.execute(
+                    "UPDATE messages SET tool_calls = ? WHERE id = ?",
+                    (json.dumps(redacted), row["id"]),
+                )
+
         def _complete_approval_result(conn, rows, anchor, unresolved):
             assert isinstance(target_id, str)
             content = self._encode_content(step["content"])
+            approval_id = step["approval_id"]
             original = _find_call(rows)
             same_block = original is not None and rows[original[0]]["id"] == anchor["id"]
             if unresolved and not same_block:
@@ -6986,12 +6999,16 @@ class SessionDB:
                     if unresolved:
                         return "not_resumable", {"reason": "unresolved_calls"}
                     metadata = self._decode_display_metadata(active_result["display_metadata"]) or {}
-                    if active_result["content"] == content and "_omnio_approval_result_id" not in metadata:
-                        metadata["_omnio_approval_result_id"] = step["approval_id"]
-                        conn.execute(
-                            "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                            (self._encode_display_metadata(metadata), active_result["id"]),
-                        )
+                    saved_id = metadata.get("_omnio_approval_result_id")
+                    if active_result["content"] == content and saved_id in (None, approval_id):
+                        _redact_saved_approval_call(conn, original_row)
+                        if saved_id is None or metadata.get(_APPROVAL_PLACEHOLDER) is not False:
+                            metadata["_omnio_approval_result_id"] = approval_id
+                            metadata[_APPROVAL_PLACEHOLDER] = False
+                            conn.execute(
+                                "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                                (self._encode_display_metadata(metadata), active_result["id"]),
+                            )
                     return _with_notes(conn, anchor, {"closed": []})
                 siblings = [
                     call for call in _calls(original_row["tool_calls"])
@@ -7007,12 +7024,12 @@ class SessionDB:
             archived = next((row for row in archived_results if not _is_placeholder(row)), None)
             metadata = {
                 _APPROVAL_PLACEHOLDER: False,
-                "_omnio_approval_result_id": step["approval_id"],
+                "_omnio_approval_result_id": approval_id,
             }
             if archived is not None:
                 content = archived["content"]
                 metadata = self._decode_display_metadata(archived["display_metadata"]) or {}
-                metadata.setdefault("_omnio_approval_result_id", step["approval_id"])
+                metadata.setdefault("_omnio_approval_result_id", approval_id)
                 metadata.pop(_APPROVAL_RESULT_AFTER, None)
             position = (
                 {_APPROVAL_RESULT_AFTER: original_row["id"]}
@@ -7020,14 +7037,7 @@ class SessionDB:
             )
 
             if original_row is not None:
-                calls = [
-                    _redact_approval_call(call) if call.get("id") == target_id else call
-                    for call in _calls(original_row["tool_calls"])
-                ]
-                conn.execute(
-                    "UPDATE messages SET tool_calls = ? WHERE id = ?",
-                    (json.dumps(calls), original_row["id"]),
-                )
+                _redact_saved_approval_call(conn, original_row)
 
             closed = []
             for call in siblings:

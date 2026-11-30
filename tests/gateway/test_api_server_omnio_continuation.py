@@ -514,7 +514,7 @@ async def test_replacement_receives_the_stored_approval_pair(adapter, db, seeded
     db.append_message(SESSION, "user", "Write it")
     if seeded_pair:
         db.append_message(SESSION, "assistant", "", tool_calls=[
-            _call("write-1", close["tool"], json.dumps(close["arguments"])),
+            _call("write-1", close["tool"], json.dumps(close["arguments"], ensure_ascii=False)),
         ])
         db.append_message(SESSION, "tool", output, tool_call_id="write-1", tool_name=close["tool"])
     agent = _agent()
@@ -534,7 +534,10 @@ async def test_replacement_receives_the_stored_approval_pair(adapter, db, seeded
     assert history[2]["content"] == output
     if seeded_pair:
         expected = original_rows[-1]
-        expected["display_metadata"] = {"_omnio_approval_result_id": close["approval_id"]}
+        expected["display_metadata"] = {
+            "_omnio_approval_placeholder": False,
+            "_omnio_approval_result_id": close["approval_id"],
+        }
         assert db.get_messages(SESSION) == original_rows
 
 
@@ -637,7 +640,10 @@ async def test_seeded_earlier_approval_result_replay(adapter, db, seed_has_final
     close = _approval_result(_CONTINUATION_INTERRUPTED_RESULT)
     messages = [
         {"role": "user", "content": "Write it"},
-        {"role": "assistant", "content": "", "tool_calls": [_call("write-1", close["tool"])]},
+        {
+            "role": "assistant", "content": "",
+            "tool_calls": [_call("write-1", close["tool"], json.dumps(close["arguments"], ensure_ascii=False))],
+        },
         {
             "role": "tool", "tool_call_id": "write-1", "tool_name": close["tool"],
             "content": close["output"] if seed_has_final_result else "kept",
