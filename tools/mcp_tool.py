@@ -5267,57 +5267,98 @@ _APPROVAL_INPUT = "omnia_approval"
 _MAX_APPROVAL_ROUNDS = 10
 
 
-def _drive_server_approval(call, function_name, args, call_id, timeout):
-    """Send one MCP request at a time, parking the worker between requests."""
-    from mcp.types import ElicitRequest, ElicitResult, InputRequiredResult
-    from tools.interrupt import is_interrupted
-    from tools.tool_approval import ToolApprovalDenial, wait_for_server_tool_approval
+class _InvalidApprovalChallenge(ValueError):
+    pass
 
-    responses = None
-    approval_id = None
-    for round_number in range(_MAX_APPROVAL_ROUNDS + 1):
+
+def _parse_approval_challenge(result, call_id):
+    from mcp.types import ElicitRequest
+
+    requests = result.input_requests or {}
+    request = requests.get(_APPROVAL_INPUT)
+    if (
+        len(requests) != 1
+        or not isinstance(request, ElicitRequest)
+        or request.params.mode != "form"
+    ):
+        raise _InvalidApprovalChallenge("MCP tool returned an unsupported approval request")
+    approval = (request.params.meta or {}).get("omnia/approval")
+    if (
+        not isinstance(approval, dict)
+        or approval.get("toolCallId") != call_id
+        or not result.request_state
+        or approval.get("approvalId") != result.request_state
+    ):
+        raise _InvalidApprovalChallenge("MCP tool returned a mismatched approval request")
+    scopes = approval.get("scopes")
+    if (
+        not isinstance(scopes, list)
+        or any(scope not in ("once", "always") for scope in scopes)
+        or len(scopes) != len(set(scopes))
+    ):
+        raise _InvalidApprovalChallenge("MCP tool returned invalid approval scopes")
+    return result.request_state, request.params.message, tuple(scopes)
+
+
+def _drive_server_approval(call, function_name, args, call_id, timeout):
+    """Send each MCP leg outside the card's wait and trust the final result."""
+    from mcp.types import ElicitResult, InputRequiredResult
+
+    from tools.interrupt import is_interrupted
+    from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
+
+    def send(state=None, response=None):
         if is_interrupted():
             raise InterruptedError("Tool approval was superseded")
-        result = _run_on_mcp_loop(
+        return _run_on_mcp_loop(
             lambda: call(
                 allow_input_required=True,
-                input_responses=responses,
-                request_state=approval_id,
+                input_responses=response,
+                request_state=state,
             ),
             timeout=timeout,
         )
-        if not isinstance(result, InputRequiredResult):
-            return result
-        if round_number == _MAX_APPROVAL_ROUNDS:
-            return json.dumps({"error": "MCP tool exceeded the approval round limit"})
 
-        requests = result.input_requests or {}
-        request = requests.get(_APPROVAL_INPUT)
-        if (
-            len(requests) != 1
-            or not isinstance(request, ElicitRequest)
-            or request.params.mode != "form"
-        ):
-            return json.dumps({"error": "MCP tool returned an unsupported approval request"})
-        approval = (request.params.meta or {}).get("omnia/approval")
-        if (
-            not isinstance(approval, dict)
-            or approval.get("toolCallId") != call_id
-            or not result.request_state
-            or approval.get("approvalId") != result.request_state
-            or (approval_id is not None and approval_id != result.request_state)
-        ):
-            return json.dumps({"error": "MCP tool returned a mismatched approval request"})
+    result = send()
+    if not isinstance(result, InputRequiredResult):
+        return result
+    try:
+        challenge = _parse_approval_challenge(result, call_id)
+    except _InvalidApprovalChallenge as exc:
+        return json.dumps({"error": str(exc)})
 
-        approval_id = result.request_state
-        if responses is None:
-            action = wait_for_server_tool_approval(
-                function_name, args, call_id, approval_id, request.params.message,
-            )
-            if isinstance(action, ToolApprovalDenial):
-                return action
-            responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
-    raise AssertionError("MCP approval loop must terminate within its round limit")
+    approval_id, question, scopes = challenge
+    card = ServerToolApproval(function_name, args, call_id, approval_id, question, scopes)
+    completed_choice = reason = None
+    try:
+        for _ in range(_MAX_APPROVAL_ROUNDS):
+            choice, wait_reason = card.wait()
+            if wait_reason not in {None, "expired"}:
+                reason = wait_reason
+                return server_tool_approval_denial(wait_reason)
+            # An expired wait reconciles once without claiming any user answer.
+            responses = None
+            if choice is not None:
+                action = "decline" if choice == "deny" else "accept"
+                responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
+            result = send(approval_id, responses)
+            if not isinstance(result, InputRequiredResult):
+                completed_choice, reason = choice, None
+                return result
+            if _parse_approval_challenge(result, call_id) != challenge:
+                raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
+            if wait_reason == "expired":
+                reason = wait_reason
+                return server_tool_approval_denial(wait_reason)
+        return json.dumps({"error": "MCP tool exceeded the approval round limit"})
+    except InterruptedError:
+        reason = "superseded"
+        raise
+    except _InvalidApprovalChallenge as exc:
+        reason = None
+        return json.dumps({"error": str(exc)})
+    finally:
+        card.finish(completed_choice, reason)
 
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):

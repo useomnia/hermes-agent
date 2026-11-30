@@ -3,9 +3,12 @@
 import json
 import queue
 import threading
+import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,7 +35,7 @@ def _tool_result(text, *, error=False):
     }
 
 
-def _challenge(call_id):
+def _challenge(call_id, scopes=("once", "always")):
     return {
         "resultType": "input_required",
         "inputRequests": {
@@ -46,6 +49,7 @@ def _challenge(call_id):
                         "omnia/approval": {
                             "approvalId": APPROVAL_ID,
                             "toolCallId": call_id,
+                            "scopes": list(scopes),
                         }
                     },
                 },
@@ -60,7 +64,10 @@ def connectors(monkeypatch):
     if not hasattr(mcp_tool.ClientSession, "discover"):
         pytest.skip("server-enforced approval requires the pinned MCP 2.x SDK")
     monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 10)
-    server_state = SimpleNamespace(calls=[], repeats=0, response=None, legacy=False, rolled_back=False)
+    server_state = SimpleNamespace(
+        calls=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
+        response=None, reply_gate=None, legacy=False, rolled_back=False,
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -107,16 +114,20 @@ def connectors(monkeypatch):
                     result = _tool_result("ran")
                 elif server_state.response is not None:
                     result = server_state.response
-                elif "inputResponses" not in params or server_state.repeats:
-                    if "inputResponses" in params:
-                        server_state.repeats -= 1
-                    result = _challenge(params["_meta"]["omnia/toolCallId"])
                 else:
-                    action = params["inputResponses"]["omnia_approval"]["action"]
-                    result = (
-                        _tool_result("ran") if action == "accept"
-                        else _tool_result("The user denied this action.", error=True)
-                    )
+                    call_id = params["_meta"]["omnia/toolCallId"]
+                    # Only the server's record decides. The relay and the
+                    # advisory inputResponses never update this mapping.
+                    decision = server_state.decisions.get(call_id)
+                    if decision is None or "requestState" not in params:
+                        result = _challenge(call_id, server_state.scopes)
+                    else:
+                        if server_state.reply_gate is not None:
+                            server_state.reply_gate.wait(timeout=8)
+                        result = (
+                            _tool_result("The user denied this action.", error=True)
+                            if decision == "deny" else _tool_result("ran")
+                        )
             else:
                 raise AssertionError(f"Unexpected MCP method {method}")
             body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
@@ -125,6 +136,8 @@ def connectors(monkeypatch):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            if method == "tools/call" and params["name"] == "read":
+                server_state.read_arrived.set()
 
         def log_message(self, *_args):
             pass
@@ -165,24 +178,35 @@ def connectors(monkeypatch):
             thread.join(timeout=3)
 
 
-def _invoke(tool=WRITE_TOOL, call_id="write-call"):
-    from model_tools import handle_function_call
-
+@contextmanager
+def _approval_context():
     session = tool_approval.set_current_tool_approval_session_key(SESSION)
     surface = tool_approval.set_current_tool_approval_surface_key(SURFACE)
     origin = set_session_vars(origin_turn_id="turn", origin_conversation_id=SESSION)
     try:
-        return json.loads(handle_function_call(tool, ARGS, tool_call_id=call_id))
+        yield
     finally:
         clear_session_vars(origin)
         tool_approval.reset_current_tool_approval_surface_key(surface)
         tool_approval.reset_current_tool_approval_session_key(session)
 
 
-def _reply(scope):
+def _invoke(tool=WRITE_TOOL, call_id="write-call"):
+    from model_tools import handle_function_call
+
+    with _approval_context():
+        return json.loads(handle_function_call(tool, ARGS, tool_call_id=call_id))
+
+
+def _reply(scope, call_id="write-call"):
     return tool_approval.resolve_tool_approval(
-        SESSION, WRITE_TOOL, scope, "write-call", surface_key=SURFACE,
+        SESSION, WRITE_TOOL, scope, call_id, surface_key=SURFACE,
     )
+
+
+def _record_and_reply(state, scope, call_id="write-call"):
+    state.decisions[call_id] = scope
+    return _reply(scope, call_id)
 
 
 @pytest.mark.parametrize(
@@ -210,7 +234,7 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
         assert len(state.calls) == 1
         assert not _reply("session")
         assert not tool_approval.resolve_tool_approval(SESSION, WRITE_TOOL, scope, "write-call")
-        assert _reply(scope)
+        assert _record_and_reply(state, scope)
         assert call.result(timeout=3) == expected
 
     (first_path, first), (retry_path, retry) = state.calls
@@ -228,29 +252,74 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
     assert events.empty()
 
 
-@pytest.mark.parametrize("repeats", [1, 100])
-def test_repeated_rounds_keep_one_card_and_stop_at_limit(connectors, repeats):
+def _await_parked():
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if tool_approval._wait_registry.pending_count(SURFACE):
+            return
+        threading.Event().wait(0.01)
+    pytest.fail("The same approval did not park again")
+
+
+def test_pending_after_advisory_answer_reuses_one_card(connectors):
     state, start, events = connectors
-    state.repeats = repeats
     start()
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
         assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
         assert _reply("once")
-        result = call.result(timeout=4)
+        _await_parked()
+        # An advisory accept without a stored decision prompts no new RPC.
+        assert len(state.calls) == 2
+        assert not call.done()
+        assert events.empty()
+        assert _record_and_reply(state, "once")
+        assert call.result(timeout=3) == {"result": "ran"}
 
-    if repeats == 1:
-        assert result == {"result": "ran"}
-        assert len(state.calls) == 3
-    else:
-        assert result == {"error": "MCP tool exceeded the approval round limit"}
-        assert len(state.calls) == 11
     for _, retry in state.calls[1:]:
         assert retry["inputResponses"] == {"omnia_approval": {"action": "accept"}}
         assert retry["requestState"] == APPROVAL_ID
         assert retry["_meta"]["omnia/toolCallId"] == "write-call"
-    assert events.get(timeout=1)["completed"] is True
+    assert events.get(timeout=1)["interaction"]["answered"] == "once"
     assert events.empty()
+
+
+@pytest.mark.parametrize("decision", ["once", "deny"])
+def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
+    connectors, monkeypatch, decision,
+):
+    state, start, events = connectors
+    start()
+    monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 1)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        events.get(timeout=3)
+        state.decisions["write-call"] = decision
+        expected = (
+            {"result": "ran"} if decision == "once"
+            else {"error": "The user denied this action."}
+        )
+        assert call.result(timeout=3) == expected
+    (_, first), (_, reconcile) = state.calls
+    assert reconcile == {**first, "requestState": APPROVAL_ID}
+    assert events.get(timeout=1)["interaction"] == {"timed_out": False}
+    assert events.empty()
+
+
+@pytest.mark.parametrize("scopes", [(), ("once",), ("always",), ("always", "once")])
+def test_card_offers_only_scopes_supported_by_omnia(connectors, scopes):
+    state, start, events = connectors
+    state.scopes = scopes
+    start()
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        card = events.get(timeout=3)["interaction"]
+        assert card["approval"]["option_scopes"] == [*scopes, "deny"]
+        assert len(card["options"]) == len(scopes) + 1
+        for omitted in {"once", "always"} - set(scopes):
+            assert not _reply(omitted)
+        assert _record_and_reply(state, "deny")
+        assert call.result(timeout=3) == {"error": "The user denied this action."}
 
 
 def test_parallel_reads_complete_while_the_write_waits(connectors):
@@ -269,12 +338,12 @@ def test_parallel_reads_complete_while_the_write_waits(connectors):
             assert [params["name"] for _, params in state.calls] == ["write", "read", "read"]
             assert not write.done()
         finally:
-            _reply("once")
+            _record_and_reply(state, "once")
         assert write.result(timeout=3) == {"result": "ran"}
 
 
 def test_approval_outlives_rpc_timeout(connectors):
-    _, start, events = connectors
+    state, start, events = connectors
     start(timeout=2)
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
@@ -283,7 +352,7 @@ def test_approval_outlives_rpc_timeout(connectors):
             with pytest.raises(TimeoutError):
                 call.result(timeout=2.1)
         finally:
-            _reply("once")
+            _record_and_reply(state, "once")
         assert call.result(timeout=3) == {"result": "ran"}
 
 
@@ -294,7 +363,8 @@ def test_expired_approval_keeps_the_call_open(connectors, monkeypatch):
     assert _invoke()["status"] == "approval_no_response"
     assert events.get(timeout=1)["status"] == "running"
     assert events.get(timeout=1)["interaction"] == {"timed_out": True}
-    assert len(state.calls) == 1
+    (_, first), (_, reconcile) = state.calls
+    assert reconcile == {**first, "requestState": APPROVAL_ID}
     assert not _reply("once")
 
 
@@ -387,3 +457,158 @@ def test_other_embedded_input_does_not_open_the_connector_card(connectors):
     assert _invoke() == {"error": "MCP tool returned an unsupported approval request"}
     assert len(state.calls) == 1
     assert events.empty()
+
+
+@pytest.fixture
+def batch_agent(monkeypatch):
+    import run_agent
+
+    monkeypatch.setattr(
+        "agent.model_metadata.fetch_model_metadata", lambda *_args, **_kwargs: {},
+    )
+    monkeypatch.setattr(run_agent, "check_toolset_requirements", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(run_agent, "OpenAI", MagicMock())
+    monkeypatch.setattr(run_agent, "get_tool_definitions", lambda *_args, **_kwargs: [])
+    return run_agent.AIAgent(
+        api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",
+        quiet_mode=True, skip_context_files=True, skip_memory=True,
+    )
+
+
+def _invoke_batch(agent, calls):
+    tool_calls = [
+        SimpleNamespace(
+            id=call_id, type="function",
+            function=SimpleNamespace(name=tool, arguments=json.dumps(ARGS)),
+        )
+        for tool, call_id in calls
+    ]
+    messages = []
+    with _approval_context():
+        agent._execute_tool_calls(SimpleNamespace(tool_calls=tool_calls), messages, "task")
+    results = {}
+    for message in messages:
+        if message["role"] != "tool":
+            continue
+        content = message["content"]
+        try:
+            content = json.loads(content)
+        except json.JSONDecodeError:
+            pass
+        results[message["tool_call_id"]] = content
+    return results
+
+
+def test_batch_executor_excludes_approval_time_from_its_deadline(
+    connectors, batch_agent, monkeypatch,
+):
+    state, start, events = connectors
+    start()
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2")
+    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        batch = workers.submit(_invoke_batch, batch_agent, calls)
+        events.get(timeout=3)
+        try:
+            with pytest.raises(TimeoutError):
+                batch.result(timeout=2.1)
+        finally:
+            _record_and_reply(state, "once")
+        assert batch.result(timeout=4) == {
+            "write-call": {"result": "ran"}, "read-call": {"result": "ran"},
+        }
+
+
+def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
+    connectors, batch_agent, monkeypatch,
+):
+    state, start, events = connectors
+    state.reply_gate = threading.Event()
+    start(timeout=12)
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2")
+    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        batch = workers.submit(_invoke_batch, batch_agent, calls)
+        try:
+            events.get(timeout=3)
+            with pytest.raises(TimeoutError):
+                batch.result(timeout=2.1)
+            assert _record_and_reply(state, "once")
+            result = batch.result(timeout=3.5)
+        finally:
+            state.reply_gate.set()
+
+    assert result["read-call"] == {"result": "ran"}
+    write_result = str(result["write-call"])
+    assert "timed out after 2.0s" in write_result or "MCP call interrupted" in write_result
+    assert sum(params["name"] == "write" for _, params in state.calls) == 2
+
+
+def test_batch_executor_preserves_write_order_and_a_slot_for_reads(
+    connectors, batch_agent, monkeypatch,
+):
+    state, start, events = connectors
+    start()
+    monkeypatch.setattr("agent.tool_executor._MAX_TOOL_WORKERS", 3)
+    writes = [(WRITE_TOOL, f"write-{i}") for i in range(3)]
+    calls = [*writes, (READ_TOOL, "read-call")]
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        batch = workers.submit(_invoke_batch, batch_agent, calls)
+        try:
+            first = events.get(timeout=3)
+            assert first["toolCallId"] == "write-0"
+            assert state.read_arrived.wait(timeout=2), "parked writes starved the read"
+            for _, call_id in writes:
+                assert first["toolCallId"] == call_id
+                assert _record_and_reply(state, "once", call_id)
+                assert events.get(timeout=3)["completed"]
+                if call_id != writes[-1][1]:
+                    first = events.get(timeout=3)
+            assert batch.result(timeout=4) == {call_id: {"result": "ran"} for _, call_id in calls}
+        finally:
+            if not batch.done():
+                batch_agent.interrupt("test cleanup")
+                tool_approval.supersede_server_tool_approvals(SURFACE)
+    write_ids = [
+        params["_meta"]["omnia/toolCallId"] for _, params in state.calls
+        if params["name"] == "write"
+    ]
+    assert write_ids == ["write-0", "write-0", "write-1", "write-1", "write-2", "write-2"]
+
+
+
+@pytest.mark.parametrize("scopes", [None, ["session"], ["once", "once"]])
+def test_invalid_scope_declaration_cannot_open_an_approval(connectors, scopes):
+    state, start, events = connectors
+    start()
+    state.response = _challenge("write-call")
+    metadata = state.response["inputRequests"]["omnia_approval"]["params"]["_meta"]
+    metadata["omnia/approval"]["scopes"] = scopes
+    assert _invoke() == {"error": "MCP tool returned invalid approval scopes"}
+    assert len(state.calls) == 1
+    assert events.empty()
+
+
+def test_nested_approval_keeps_script_timeout_and_does_not_reconcile(connectors, monkeypatch):
+    from tools import code_execution_tool
+
+    state, start, events = connectors
+    start()
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setattr(
+        code_execution_tool, "_load_config", lambda: {"timeout": 2, "mode": "strict"},
+    )
+    monkeypatch.setattr(
+        "tools.approval.check_execute_code_guard", lambda *_a, **_kw: {"approved": True},
+    )
+    with _approval_context():
+        result = json.loads(code_execution_tool.execute_code(
+            f"from hermes_tools import {WRITE_TOOL}\nprint({WRITE_TOOL}())",
+            "test-task", [WRITE_TOOL],
+        ))
+
+    assert result["status"] == "timeout"
+    assert events.get(timeout=1)["status"] == "running"
+    assert events.get(timeout=1)["interaction"] == {"timed_out": True}
+    assert len(state.calls) == 1
+    assert not state.decisions

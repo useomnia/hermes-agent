@@ -40,7 +40,8 @@ import json
 import logging
 import os
 import threading
-from typing import Callable, Literal, Optional
+import time
+from typing import Callable, Optional
 
 from tools.approval import get_current_session_key
 from tools.blocking_wait import BlockingWaitEntry, BlockingWaitRegistry
@@ -127,7 +128,7 @@ _EXPIRED_APPROVALS_MAX = 256
 @dataclass(frozen=True)
 class _ApprovalWait:
     tool: str
-    server_enforced: bool
+    server_scopes: tuple[str, ...] | None = None
 
 
 # Mechanical surface/wait state stays isolated from the user-input gate by this
@@ -530,7 +531,6 @@ def await_tool_approval(
     tool_call_id: str = "",
     *,
     publish_completion: bool = False,
-    server_enforced: bool = False,
 ) -> Optional[str]:
     """Surface the approval card and block until the user resolves it.
 
@@ -556,20 +556,16 @@ def await_tool_approval(
         cb(interaction_event)
         notified_surface = cb
 
-    from tools.interrupt import ToolExecutionScope, current_execution_scope
+    from tools.interrupt import current_execution_scope
 
-    execution = (
-        ToolExecutionScope(threading.Event())
-        if server_enforced
-        else current_execution_scope()
-    )
+    execution = current_execution_scope()
     try:
         result, reason = _wait_registry.wait(
             session_key,
             tool_call_id,
             _approval_timeout(),
             "waiting for tool approval",
-            payload=_ApprovalWait(function_name, server_enforced),
+            payload=_ApprovalWait(function_name),
             on_parked=notify,
             cancelled=execution.is_cancelled if execution is not None else None,
         )
@@ -587,17 +583,14 @@ def await_tool_approval(
     if publish_completion:
         _complete_tool_approval(
             session_key, function_name, tool_call_id, notified_surface,
-            server_enforced=server_enforced,
         )
-    if server_enforced and reason in {"superseded", "cancelled"}:
-        return "superseded"
     return result
 
 
 def supersede_server_tool_approvals(surface_key: str) -> bool:
     """End parked server-owned approvals when the run stops or steers."""
     return _wait_registry.supersede_matching(
-        surface_key, lambda waiter: waiter is not None and waiter.server_enforced,
+        surface_key, lambda waiter: waiter is not None and waiter.server_scopes is not None,
     )
 
 
@@ -685,7 +678,7 @@ def resolve_tool_approval(
 
     if waiter is None and mcp_tool_uses_server_approvals(function_name):
         return False
-    if waiter is not None and waiter.server_enforced:
+    if waiter is not None and waiter.server_scopes is not None:
         if not surface_key or not tool_call_id:
             return False
         if scope == "skip":
@@ -693,11 +686,9 @@ def resolve_tool_approval(
                 resolved_surface_key, tool_call_id, None,
                 completion_reason="superseded",
             )
-        if scope not in {"once", "always", "deny"}:
+        if scope not in waiter.server_scopes:
             return False
-        return _wait_registry.resolve(
-            resolved_surface_key, tool_call_id, scope, on_release=commit_decision,
-        )
+        return _wait_registry.resolve(resolved_surface_key, tool_call_id, scope)
 
     if scope in {"session", "always"}:
         approval_tool = waiter.tool if waiter is not None else function_name
@@ -936,28 +927,65 @@ def _credit_cost_sentence(descriptor: dict, cost: dict) -> str:
     return "This call spends credits."
 
 
-def wait_for_server_tool_approval(
-    function_name: str, function_args: dict, tool_call_id: str,
-    approval_id: str, question: str,
-) -> Literal["accept", "decline"] | ToolApprovalDenial:
-    """Show an Omnia-recorded approval and return the advisory MCP action."""
-    surface_key = get_current_tool_approval_surface_key()
-    event = _tool_approval_event(
-        function_name, function_args, tool_call_id, surface_key, question,
-        ["Allow once", "Always allow", "Deny"], ["once", "always", "deny"],
-    )
-    event["interaction"]["approval"]["approval_id"] = approval_id
-    choice = await_tool_approval(
-        surface_key, function_name, event, tool_call_id,
-        publish_completion=True, server_enforced=True,
-    )
-    if choice in {"once", "always"}:
-        return "accept"
-    if choice == "deny":
-        return "decline"
-    if choice == _NO_SURFACE:
+class ServerToolApproval:
+    """One card that stays open until Omnia settles the call."""
+
+    def __init__(
+        self, function_name: str, function_args: dict, tool_call_id: str,
+        approval_id: str, question: str, scopes: tuple[str, ...],
+    ):
+        self.tool = function_name
+        self.call_id = tool_call_id
+        self.surface = get_current_tool_approval_surface_key()
+        self.scopes = (*scopes, "deny")
+        options = {"once": "Allow once", "always": "Always allow", "deny": "Deny"}
+        self.event = _tool_approval_event(
+            function_name, function_args, tool_call_id, self.surface, question,
+            [options[scope] for scope in self.scopes], self.scopes,
+        )
+        self.event["interaction"]["approval"]["approval_id"] = approval_id
+        self._notify: Callable[[dict], None] | None = None
+        self._expires_at = time.monotonic() + _approval_timeout()
+
+    def _present(self, notify: Callable[[dict], None] | None) -> None:
+        if notify is None:
+            raise RuntimeError("tool-approval surface has no notify callback")
+        if self._notify is None:
+            notify(self.event)
+            self._notify = notify
+
+    def wait(self) -> tuple[str | None, str | None]:
+        from tools.interrupt import ToolExecutionScope, pause_tool_batch_deadline
+
+        execution = ToolExecutionScope(threading.Event())
+        try:
+            with pause_tool_batch_deadline():
+                choice, reason = _wait_registry.wait(
+                    self.surface, self.call_id, self._expires_at - time.monotonic(),
+                    "waiting for tool approval",
+                    payload=_ApprovalWait(self.tool, self.scopes),
+                    on_parked=self._present, cancelled=execution.is_cancelled,
+                )
+        except Exception:
+            logger.warning("tool-approval notify failed", exc_info=True)
+            return None, "no_surface"
+        consume_tool_approval_completion_reason(self.surface, self.call_id)
+        if reason == "cancelled" and execution.termination_reason() == "timeout":
+            return None, "script_timeout"
+        return choice, reason
+
+    def finish(self, choice: str | None, reason: str | None) -> None:
+        _emit_tool_approval_completion(
+            self.tool, self.call_id, self._notify, choice,
+            timed_out=reason in {"expired", "script_timeout"},
+            superseded=reason in {"superseded", "cancelled"},
+        )
+
+
+def server_tool_approval_denial(reason: str) -> ToolApprovalDenial:
+    if reason == "no_surface":
         return _denial_result(None, status="approval_error")
-    if choice == "superseded":
+    if reason in {"superseded", "cancelled"}:
         return ToolApprovalDenial(json.dumps({
             "status": "approval_skipped",
             "error": "This approval was superseded before the action ran.",
@@ -967,7 +995,7 @@ def wait_for_server_tool_approval(
 
 def _tool_approval_event(
     function_name: str, function_args: Optional[dict], tool_call_id: str,
-    surface_key: str, question: str, options: list[str], option_scopes: list[str],
+    surface_key: str, question: str, options: list[str], option_scopes: list[str] | tuple[str, ...],
 ) -> dict:
     return {
         "tool": function_name,
@@ -1095,18 +1123,26 @@ def _complete_tool_approval(
     function_name: str,
     tool_call_id: str,
     notify: Callable[[dict], None] | None,
-    *,
-    server_enforced: bool = False,
 ) -> None:
     """Close the approval itself, including calls without a top-level tool item."""
     decision = consume_tool_approval_decision(surface_key, tool_call_id)
     reason = consume_tool_approval_completion_reason(surface_key, tool_call_id)
+    _emit_tool_approval_completion(
+        function_name, tool_call_id, notify, decision, timed_out=reason == "expired",
+    )
+
+
+def _emit_tool_approval_completion(
+    function_name: str, tool_call_id: str,
+    notify: Callable[[dict], None] | None, decision: str | None,
+    *, timed_out: bool, superseded: bool = False,
+) -> None:
     if notify is None:
         return
-    interaction: dict[str, object] = {"timed_out": reason == "expired"}
+    interaction: dict[str, object] = {"timed_out": timed_out}
     if decision is not None:
         interaction["answered"] = decision
-    if server_enforced and reason in {"superseded", "cancelled"}:
+    if superseded:
         interaction["disposition"] = "supersede"
     try:
         notify({
