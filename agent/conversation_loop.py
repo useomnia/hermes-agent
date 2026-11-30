@@ -1381,7 +1381,7 @@ def run_conversation(
     # Main conversation loop counters (pure locals consumed by the loop below).
     api_call_count = 0
     approval_context_callback = getattr(agent, "approval_context_callback", None)
-    first_model_request = True
+    reported_approval_ids: set[str] = set()
     final_response = None
     interrupted = False
     failed = False
@@ -1590,11 +1590,10 @@ def run_conversation(
                 # tool name or the saved call uses the tool search wrapper.
                 name = msg.get("tool_name")
                 source = name if isinstance(name, str) and name.startswith("mcp_") else "mcp__connectors"
-                api_msg["content"] = _maybe_wrap_untrusted(source, msg.get("content"))
+                api_msg["content"] = _maybe_wrap_untrusted(source, msg.get("content"), force=True)
 
             if (
                 callable(approval_context_callback)
-                and first_model_request
                 and msg.get("role") == "tool"
                 and isinstance(display_metadata, dict)
                 and display_metadata.get("_omnio_approval_placeholder") is not True
@@ -1822,7 +1821,7 @@ def run_conversation(
         # Selection and orphan repair may have removed tagged results. Keep
         # only surviving call IDs and strip the tag before building wire data.
         approval_results_by_call = {}
-        if callable(approval_context_callback) and first_model_request:
+        if callable(approval_context_callback):
             for message in api_messages:
                 approval_id = message.pop("_omnio_approval_result_id", None)
                 call_id = message.get("tool_call_id")
@@ -2413,7 +2412,6 @@ def run_conversation(
                         _use_streaming = False
 
                 def _perform_api_call(next_api_kwargs):
-                    nonlocal first_model_request
                     from agent.chat_completion_helpers import log_openrouter_request_reasoning
 
                     log_openrouter_request_reasoning(agent, next_api_kwargs, api_request_id)
@@ -2425,14 +2423,17 @@ def run_conversation(
                         )
                     if agent._interrupt_requested:
                         raise InterruptedError("Operation interrupted before model dispatch")
-                    if first_model_request:
-                        first_model_request = False
-                        if callable(approval_context_callback):
-                            approval_ids = _approval_ids_in_model_request(
-                                agent.api_mode, next_api_kwargs, approval_results_by_call,
-                            )
-                            if approval_ids:
-                                approval_context_callback(approval_ids)
+                    if callable(approval_context_callback):
+                        approval_ids = _approval_ids_in_model_request(
+                            agent.api_mode, next_api_kwargs, approval_results_by_call,
+                        )
+                        new_approval_ids = [
+                            approval_id for approval_id in approval_ids
+                            if approval_id not in reported_approval_ids
+                        ]
+                        if new_approval_ids:
+                            reported_approval_ids.update(new_approval_ids)
+                            approval_context_callback(new_approval_ids)
                     # Calling the transport is the submission boundary, even if it
                     # returns no response. A later Stop must not replay this input.
                     agent._unsubmitted_steers = []

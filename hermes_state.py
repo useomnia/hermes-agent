@@ -6947,8 +6947,24 @@ class SessionDB:
                 None,
             )
 
+        def _redact_approval_call(call):
+            from tools.tool_search import TOOL_CALL_NAME
+
+            function = call.get("function")
+            if not isinstance(function, dict):
+                function = {}
+            name = function.get("name") or step["tool"]
+            arguments = step["arguments"]
+            if name == TOOL_CALL_NAME:
+                arguments = {"name": step["tool"], "arguments": arguments}
+            return {
+                **call,
+                "function": {**function, "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }
+
         def _complete_approval_result(conn, rows, anchor, unresolved):
             assert isinstance(target_id, str)
+            content = self._encode_content(step["content"])
             original = _find_call(rows)
             same_block = original is not None and rows[original[0]]["id"] == anchor["id"]
             if unresolved and not same_block:
@@ -6969,6 +6985,13 @@ class SessionDB:
                 if active_result is not None and not _is_placeholder(active_result):
                     if unresolved:
                         return "not_resumable", {"reason": "unresolved_calls"}
+                    metadata = self._decode_display_metadata(active_result["display_metadata"]) or {}
+                    if active_result["content"] == content and "_omnio_approval_result_id" not in metadata:
+                        metadata["_omnio_approval_result_id"] = step["approval_id"]
+                        conn.execute(
+                            "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                            (self._encode_display_metadata(metadata), active_result["id"]),
+                        )
                     return _with_notes(conn, anchor, {"closed": []})
                 siblings = [
                     call for call in _calls(original_row["tool_calls"])
@@ -6982,7 +7005,6 @@ class SessionDB:
                 (session_id, target_id),
             ).fetchall()
             archived = next((row for row in archived_results if not _is_placeholder(row)), None)
-            content = self._encode_content(step["content"])
             metadata = {
                 _APPROVAL_PLACEHOLDER: False,
                 "_omnio_approval_result_id": step["approval_id"],
@@ -6996,6 +7018,16 @@ class SessionDB:
                 {_APPROVAL_RESULT_AFTER: original_row["id"]}
                 if original_row is not None and not same_block else {}
             )
+
+            if original_row is not None:
+                calls = [
+                    _redact_approval_call(call) if call.get("id") == target_id else call
+                    for call in _calls(original_row["tool_calls"])
+                ]
+                conn.execute(
+                    "UPDATE messages SET tool_calls = ? WHERE id = ?",
+                    (json.dumps(calls), original_row["id"]),
+                )
 
             closed = []
             for call in siblings:
@@ -7030,7 +7062,8 @@ class SessionDB:
                     ).fetchall()
                     archived_call = _find_call(archived_assistants)
                     if archived_call is not None:
-                        _, saved_call = archived_call
+                        _, prior_call = archived_call
+                        saved_call = _redact_approval_call(prior_call)
                 inserted, tool_calls_total = self._insert_message_rows(conn, session_id, [
                     {"role": "assistant", "content": "", "tool_calls": [saved_call]},
                     {

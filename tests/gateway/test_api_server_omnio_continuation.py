@@ -497,7 +497,9 @@ async def test_stored_approval_result_reaches_the_agent_once(adapter, db, output
             agent.run_conversation.assert_called_once()
 
     history = kwargs["conversation_history"]
-    assert history[-2]["tool_calls"] == [original_call]
+    assert history[-2]["tool_calls"] == [_call("write-1", "tool_call", json.dumps({
+        "name": close["tool"], "arguments": close["arguments"],
+    }, ensure_ascii=False))]
     assert history[-1]["tool_call_id"] == "write-1"
     assert history[-1]["content"] == output
     rows = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
@@ -531,6 +533,8 @@ async def test_replacement_receives_the_stored_approval_pair(adapter, db, seeded
     assert json.loads(call["function"]["arguments"]) == close["arguments"]
     assert history[2]["content"] == output
     if seeded_pair:
+        expected = original_rows[-1]
+        expected["display_metadata"] = {"_omnio_approval_result_id": close["approval_id"]}
         assert db.get_messages(SESSION) == original_rows
 
 
@@ -558,7 +562,10 @@ def test_replayed_approval_close_keeps_the_existing_output(db):
 ])
 async def test_stored_result_repairs_an_earlier_turn(adapter, db, placeholder):
     close = _approval_result('{"result":"recovered write"}')
-    call = _call("write-1", close["tool"])
+    # The saved call predates redaction and keeps the Tool Search envelope.
+    call = _call("write-1", "tool_call", json.dumps({
+        "name": close["tool"], "arguments": {"title": "private value"},
+    }))
     db.append_message(SESSION, "user", "Write it")
     db.append_message(SESSION, "assistant", "", tool_calls=[call])
     if placeholder == "interrupted":
@@ -607,12 +614,14 @@ async def test_stored_result_repairs_an_earlier_turn(adapter, db, placeholder):
             agent.run_conversation.assert_called_once()
 
     assert [row["role"] for row in history] == ["user", "assistant", "tool", "user", "assistant"]
-    assert history[1]["tool_calls"] == [call]
+    assert history[1]["tool_calls"] == [_call("write-1", "tool_call", json.dumps({
+        "name": close["tool"], "arguments": close["arguments"],
+    }, ensure_ascii=False))]
     assert history[2]["tool_call_id"] == "write-1"
     assert history[2]["content"] == close["output"]
     assert "api_content" not in history[2]
     after = db.get_messages(SESSION)
-    assert after[:2] == before[:2]
+    assert after[:2] == [before[0], {**before[1], "tool_calls": history[1]["tool_calls"]}]
     assert after[-2:] == before[-2:]
     if placeholder != "missing":
         assert after[2]["id"] == before[2]["id"]
@@ -632,7 +641,10 @@ async def test_seeded_earlier_approval_result_replay(adapter, db, seed_has_final
         {
             "role": "tool", "tool_call_id": "write-1", "tool_name": close["tool"],
             "content": close["output"] if seed_has_final_result else "kept",
-            "display_metadata": {"_omnio_approval_placeholder": not seed_has_final_result},
+            "display_metadata": (
+                {"_omnio_approval_placeholder": False, "_omnio_approval_result_id": close["approval_id"]}
+                if seed_has_final_result else {"_omnio_approval_placeholder": True}
+            ),
         },
         {"role": "user", "content": "Later question"},
         {"role": "assistant", "content": "Later answer"},
@@ -667,10 +679,12 @@ async def test_seeded_earlier_approval_result_replay(adapter, db, seed_has_final
 @pytest.mark.asyncio
 async def test_approval_result_restores_the_original_pair_after_rewind(adapter, db):
     user_id = db.append_message(SESSION, "user", "Write it")
-    original_call = _call("write-1", "tool_call", '{"name":"mcp__connectors__write"}')
+    original_call = _call("write-1", "tool_call", json.dumps({
+        "name": "mcp__connectors__write", "arguments": {"title": "private value"},
+    }))
     db.append_message(SESSION, "assistant", "", tool_calls=[original_call])
     output = ' {"result":"record saved"}\n'
-    close = _approval_result(output)
+    close = _approval_result(output, arguments={"title": "[redacted]"})
     db.append_message(
         SESSION, "tool", output, tool_call_id="write-1",
         display_metadata={"_omnio_approval_placeholder": False},
@@ -684,13 +698,15 @@ async def test_approval_result_restores_the_original_pair_after_rewind(adapter, 
         with patch.object(adapter, "_create_agent", return_value=agent):
             response = await client.post(
                 "/v1/runs", headers=AUTH,
-                json=_continue({**close, "output": "different", "arguments": {"title": "different"}}),
+                json=_continue({**close, "output": "different"}),
             )
             assert response.status == 202, await response.text()
             history = (await _wait_for_run(agent))["conversation_history"]
 
     assert [row["role"] for row in history] == ["user", "assistant", "tool"]
-    assert history[1]["tool_calls"] == [original_call]
+    assert history[1]["tool_calls"] == [_call("write-1", "tool_call", json.dumps({
+        "name": close["tool"], "arguments": close["arguments"],
+    }))]
     assert history[2]["tool_call_id"] == "write-1"
     assert history[2]["content"] == output
     assert [row for row in db.get_messages(SESSION, include_inactive=True) if not row["active"]] == archived

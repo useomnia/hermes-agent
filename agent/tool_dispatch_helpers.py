@@ -709,7 +709,7 @@ def _neutralize_delimiters(content: str) -> str:
     return _DELIMITER_TOKEN_RE.sub("untrusted-tool-result", content)
 
 
-def _maybe_wrap_untrusted(name: str, content: Any) -> Any:
+def _maybe_wrap_untrusted(name: str, content: Any, *, force: bool = False) -> Any:
     """Wrap content from high-risk tools in untrusted-data delimiters.
 
     Handles plain string content and multimodal content lists
@@ -724,7 +724,7 @@ def _maybe_wrap_untrusted(name: str, content: Any) -> Any:
     Returns ``content`` unchanged when:
     - the tool is not in the high-risk set
     - the content is neither a string nor a list (dict, None, …)
-    - (string) the content is too short to be worth wrapping
+    - (string) the content is below the length threshold and framing is not forced
 
     Wrapped string content is always neutralized (any embedded delimiter token
     is defanged) and wrapped in exactly one well-formed block. There is no
@@ -735,7 +735,7 @@ def _maybe_wrap_untrusted(name: str, content: Any) -> Any:
     if not _is_untrusted_tool(name):
         return content
     if isinstance(content, str):
-        if len(content) < _UNTRUSTED_WRAP_MIN_CHARS:
+        if not force and len(content) < _UNTRUSTED_WRAP_MIN_CHARS:
             return content
         safe_content = _neutralize_delimiters(content)
         return (
@@ -749,7 +749,7 @@ def _maybe_wrap_untrusted(name: str, content: Any) -> Any:
         )
     if isinstance(content, list):
         return [
-            {**item, "text": _maybe_wrap_untrusted(name, item["text"])}
+            {**item, "text": _maybe_wrap_untrusted(name, item["text"], force=force)}
             if isinstance(item, dict)
             and item.get("type") == "text"
             and isinstance(item.get("text"), str)
