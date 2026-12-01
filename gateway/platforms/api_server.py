@@ -4765,6 +4765,9 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         source_id = request.match_info["session_id"]
+        pause_error = await self._approval_pause_session_error(source_id)
+        if pause_error is not None:
+            return pause_error
         source, err = await self._get_existing_session_or_404(source_id)
         if err:
             return err

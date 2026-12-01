@@ -1133,6 +1133,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
             app.router.add_delete("/api/sessions/{session_id}/messages", adapter._handle_delete_session_messages)
             app.router.add_delete("/api/sessions/{session_id}", adapter._handle_delete_session)
             app.router.add_get("/api/sessions/{session_id}/messages", adapter._handle_session_messages)
+            app.router.add_post("/api/sessions/{session_id}/fork", adapter._handle_fork_session)
             app.router.add_post("/v1/omnio/tool-approval", adapter._handle_omnio_tool_approval)
             return await clients.enter_async_context(TestClient(TestServer(app)))
 
@@ -1334,6 +1335,10 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 for path in (f"/api/sessions/{sid}/messages?from={first_user}", f"/api/sessions/{sid}"):
                     refused = await client.delete(path, headers=auth)
                     assert refused.status == 409, await refused.text()
+                forked = await client.post(f"/api/sessions/{sid}/fork", headers=auth, json={})
+                assert forked.status == 409, await forked.text()
+                with pytest.raises(PausedApprovalConflict):
+                    db.replace_messages("untrusted-copy", rows)
                 public = await client.get(f"/api/sessions/{sid}/messages", headers=auth)
                 assert public.status == 200
                 assert "_omnio_paused_batch" not in await public.text()

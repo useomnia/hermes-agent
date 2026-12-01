@@ -7487,6 +7487,17 @@ class SessionDB:
 
         active_clause = " AND active = 1" if active_only else ""
 
+        from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA
+
+        for message in messages:
+            display = message.get("display_metadata")
+            if isinstance(display, str):
+                display = self._decode_display_metadata(display)
+            if isinstance(display, dict) and (
+                {PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA} & display.keys()
+            ):
+                raise PausedApprovalConflict("Install approval history through the private checkpoint")
+
         seed_fingerprint = None
         if approval_pause is not None:
             from gateway.run_idempotency import request_fingerprint
