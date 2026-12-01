@@ -1015,6 +1015,7 @@ def _request_tool_pairs(kwargs, api_mode):
      (1, False, False, "child-claim-reply-lost"), (1, False, False, "post-claim-crash"),
      (1, False, False, "delayed-child-claim-after-stop"),
      (None, False, False, "pause-ack-timeout"), (None, False, False, "pause-ack-timeout-during-transform"),
+     (None, False, False, "pause-ack-stop-during-transform"),
      (None, False, False, "initial-challenge-lost"), (1, False, False, "stop-before-first-model")],
 )
 async def test_gateway_pauses_and_resumes_server_approval(
@@ -1035,6 +1036,8 @@ async def test_gateway_pauses_and_resumes_server_approval(
     state, start, _ = connectors
     start()
     pause_ack_timeout = scenario.startswith("pause-ack-timeout")
+    ack_stop_during_transform = scenario == "pause-ack-stop-during-transform"
+    hold_ack_transform = scenario.endswith("during-transform")
     if pause_ack_timeout:
         monkeypatch.setattr("gateway.platforms.api_server._APPROVAL_PAUSE_ACK_TIMEOUT_SECONDS", 1.0)
     if scenario == "initial-challenge-lost":
@@ -1385,13 +1388,19 @@ async def test_gateway_pauses_and_resumes_server_approval(
                             )
                             assert queued.status == 409, await queued.text()
                             assert (await queued.json())["error"]["code"] == "run_pausing"
-                    if pause_ack_timeout:
-                        if scenario == "pause-ack-timeout-during-transform":
+                    if pause_ack_timeout or ack_stop_during_transform:
+                        if hold_ack_transform:
                             pending_ack = asyncio.create_task(client.post(
                                 f"/v1/runs/{run_id}/approval-pause/ack", headers=auth,
                                 json={**approval, "outcome": "decided", "output": output},
                             ))
                             assert await asyncio.to_thread(ack_transform_started.wait, 5)
+                        if ack_stop_during_transform:
+                            stopped = await asyncio.wait_for(client.post(
+                                f"/v1/turns/{identity['turn_id']}/stop", headers=auth,
+                                json={"session_id": identity["session_id"]},
+                            ), 2)
+                            assert (await stopped.json())["run_id"] == run_id
                         continue
                     ack = {**approval, "outcome": "paused"}
                     if scenario == "live-approval-deadline":
@@ -1427,7 +1436,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
             monkeypatch.setenv("OMNIA_API_TOKEN", "sandbox-omnia-token")
             clients.callback(release_claim_reply.set)
             clients.callback(release_ack_transform.set)
-            if scenario == "pause-ack-timeout-during-transform":
+            if hold_ack_transform:
                 from gateway.platforms import api_server
 
                 transform = api_server.transform_approval_output
@@ -1642,11 +1651,12 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert [row["content"] for row in db.get_messages(identity["session_id"])
                         if row["tool_call_id"] == "paused-call"] == [result]
                 return
-            if pause_ack_timeout:
+            if pause_ack_timeout or ack_stop_during_transform:
                 assert events[-1]["type"] == "response.incomplete"
-                assert events[-1]["response"]["incomplete_details"]["reason"] == "pause_unacknowledged"
+                expected_reason = "cancelled" if ack_stop_during_transform else "pause_unacknowledged"
+                assert events[-1]["response"]["incomplete_details"]["reason"] == expected_reason
                 status = await client.get(f"/v1/runs/{run_id}", headers=auth)
-                assert (await status.json())["status"] == "paused"
+                assert (await status.json())["status"] == ("cancelled" if ack_stop_during_transform else "paused")
                 checkpoint = await client.get(f"{session_path}/approval-pause", headers=auth)
                 assert checkpoint.status == 200
                 approval, = (await checkpoint.json())["approvals"]

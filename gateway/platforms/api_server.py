@@ -11390,8 +11390,7 @@ class APIServerAdapter(BasePlatformAdapter):
         status = self._run_statuses.get(run_id)
         if status is None or status.get("owner_profile") != self._effective_request_profile():
             return web.json_response(_openai_error("Run not found", code="run_not_found"), status=404)
-        async with self._run_admission_lock:
-            return await self._accept_approval_pause_ack(run_id, status, ack, digest)
+        return await self._accept_approval_pause_ack(run_id, status, ack, digest)
 
     async def _accept_approval_pause_ack(self, run_id, status, ack, digest):
         key = (ack["call_id"], ack["approval_id"])
@@ -11414,7 +11413,9 @@ class APIServerAdapter(BasePlatformAdapter):
             canonical_output = await asyncio.to_thread(
                 transform_approval_output, db, status["session_id"], turn_id, resolution,
             )
-        async with waiting[2]:
+        async with self._run_admission_lock, waiting[2]:
+            if self._approval_pause_acks.get(run_id, {}).get(key) == digest:
+                return web.json_response({"status": "accepted"})
             if waiting[1].done():
                 return _approval_pause_ack_conflict()
             if resolution is not None and not await asyncio.to_thread(
