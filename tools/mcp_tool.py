@@ -5389,7 +5389,8 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     """Send each MCP leg outside the card's wait and trust the final result."""
     from mcp.types import ElicitResult
 
-    from tools.interrupt import interruption_reason, is_interrupted
+    from tools.interrupt import current_execution_scope, interruption_reason, is_interrupted
+    from tools.tool_pause import ToolApprovalPause, approval_pause_run
     from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
 
     def send(state=None, response=None):
@@ -5431,6 +5432,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     card = ServerToolApproval(function_name, args, call_id, approval_id, question, scopes)
     outcome, scope = "denied", None
     reason = None
+    paused = False
     try:
         for _ in range(_MAX_APPROVAL_ROUNDS):
             choice, wait_reason = card.wait()
@@ -5452,6 +5454,14 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 reason = "expired"
                 if wait_reason == "superseded" or card.has_pending_steer():
                     reason = "superseded"
+                elif (
+                    wait_reason == "expired"
+                    and approval_pause_run.get() is not None
+                    and current_execution_scope() is None
+                    and not is_interrupted()
+                ):
+                    paused = True
+                    return ToolApprovalPause(approval_id, call_id)
                 return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
@@ -5462,7 +5472,8 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
         reason = None
         return json.dumps({"error": str(exc)})
     finally:
-        card.finish(outcome, scope, reason)
+        if not paused:
+            card.finish(outcome, scope, reason)
 
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):

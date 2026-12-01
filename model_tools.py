@@ -1490,6 +1490,10 @@ def handle_function_call(
                     reset_current_observability_context(_approval_tokens)
                 except Exception:
                     pass
+        from tools.tool_pause import ToolApprovalPause
+
+        if isinstance(result, ToolApprovalPause):
+            return result
         duration_ms = int((time.monotonic() - _dispatch_start) * 1000)
 
         _emit_post_tool_call_hook(

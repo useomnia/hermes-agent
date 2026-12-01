@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 from agent.tool_dispatch_helpers import make_tool_result_message
 from agent.tool_result_classification import tool_may_have_side_effect
 from agent.turn_context import drop_stale_api_content
+from tools.tool_pause import paused_batch_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ def strip_interrupted_tool_tails(
     assistant(tool_calls) + tool-result block that contains an interrupted tool
     result, while preserving successful tool-call sequences intact.
     """
-    if not agent_history:
+    if not agent_history or paused_batch_checkpoint(agent_history):
         return agent_history
 
     cleaned: List[Dict[str, Any]] = []
@@ -141,7 +142,7 @@ def strip_dangling_tool_call_tail(
     results — a completed assistant→tool pair (any tool answers present) is
     left untouched so genuine mid-progress tool loops still resume.
     """
-    if not agent_history:
+    if not agent_history or paused_batch_checkpoint(agent_history):
         return agent_history
 
     last = agent_history[-1]
@@ -291,7 +292,7 @@ def strip_stale_dangerous_confirmations(
     confirmation that the assistant has not yet responded to in a way
     the resume logic recognises.
     """
-    if not agent_history:
+    if not agent_history or paused_batch_checkpoint(agent_history):
         return agent_history
 
     cleaned: List[Dict[str, Any]] = []

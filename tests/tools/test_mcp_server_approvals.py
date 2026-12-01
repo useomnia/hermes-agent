@@ -912,3 +912,219 @@ def test_rpc_admission_checks_deadline_after_acquiring_gate(connectors, monkeypa
         assert call.result(timeout=3)["status"] == "timeout"
 
     assert len(state.calls) == int(after_card)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("position", "live", "ordered"),
+    [(0, False, False), (1, False, False), (2, False, False), (None, False, False),
+     (0, True, False), (1, True, False), (2, True, False), (None, True, False),
+     (1, False, True)],
+)
+async def test_gateway_pauses_and_warm_resumes_server_approval(
+    connectors, monkeypatch, tmp_path, position, live, ordered,
+):
+    from contextlib import closing
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    import run_agent
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter
+    from gateway.run_idempotency import RunIdempotencyStore
+    from hermes_state import SessionDB
+    from hermes_constants import get_hermes_home
+
+    state, start, _ = connectors
+    start()
+    if not live:
+        monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+    monkeypatch.setattr(run_agent, "OpenAI", MagicMock())
+    monkeypatch.setattr("agent.model_metadata.fetch_model_metadata", lambda *a, **k: {})
+    monkeypatch.setattr(run_agent, "check_toolset_requirements", lambda *a, **k: {})
+    (get_hermes_home() / "config.yaml").write_text('tools:\n  tool_search:\n    enabled: "off"\n')
+
+    calls = [(READ_TOOL, "read-1"), (READ_TOOL, "read-2")] if position is not None else []
+    calls.insert(position or 0, (WRITE_TOOL, "paused-call"))
+    if ordered:
+        calls.append((WRITE_TOOL, "deferred-write"))
+    model_calls = [
+        SimpleNamespace(
+            id=call_id, type="function",
+            function=SimpleNamespace(name=name, arguments=json.dumps({"label": call_id})),
+        )
+        for name, call_id in calls
+    ]
+    requests = []
+    builds = []
+    agents = []
+
+    def provider_request(kwargs, *_args, **_kwargs):
+        requests.append(kwargs)
+        first = len(requests) == 1
+        message = SimpleNamespace(content=None if first else "Finished", tool_calls=model_calls if first else None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if first else "stop")],
+            model="test/model", usage=None,
+        )
+
+    with closing(SessionDB(db_path=tmp_path / "session.db")) as db:
+        adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
+        adapter._session_db = db
+        adapter._run_idempotency.close()
+        adapter._run_idempotency = RunIdempotencyStore(tmp_path / "runs.db")
+
+        def create_agent(**options):
+            for key in ("route", "response_format", "requested_model", "model_options", "prefill_before_current_user"):
+                options.pop(key)
+            agent = run_agent.AIAgent(
+                **options, session_db=db, api_key="test-key", base_url="https://example.invalid/v1",
+                provider="openai-compat", api_mode="chat_completions", model="test/model",
+                quiet_mode=True, skip_context_files=True, skip_memory=True, platform="api_server",
+                enabled_toolsets=["mcp-connectors"],
+            )
+            agent._session_json_enabled = True
+            agent.compression_enabled = False
+            agent._interruptible_api_call = provider_request
+            agent._interruptible_streaming_api_call = provider_request
+            build = agent._build_api_kwargs
+
+            def build_request(messages):
+                builds.append(messages)
+                return build(messages)
+
+            agent._build_api_kwargs = build_request
+            agents.append(agent)
+            return agent
+
+        monkeypatch.setattr(adapter, "_create_agent", create_agent)
+        app = web.Application()
+        app.router.add_get("/v1/capabilities", adapter._handle_capabilities)
+        app.router.add_put("/api/sessions/{session_id}/messages", adapter._handle_replace_session_messages)
+        app.router.add_post("/v1/runs", adapter._handle_runs)
+        app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+        app.router.add_post("/v1/omnio/tool-approval", adapter._handle_omnio_tool_approval)
+        auth = {"Authorization": "Bearer test-key"}
+        identity = {"session_id": "warm-pause-session", "turn_id": "pause-turn", "conversation_id": "conv"}
+
+        def frames(body):
+            return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {")]
+
+        async def submit(client, **request):
+            return await client.post("/v1/runs", headers=auth, json={**identity, **request})
+
+        async with TestClient(TestServer(app)) as client:
+            capabilities = await client.get("/v1/capabilities", headers=auth)
+            assert (await capabilities.json())["approval_pause_api_version"] == 1
+            response = await submit(client, input="Run these calls", approval_pause=True, execution_generation=0)
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
+            if live:
+                async with asyncio.timeout(5):
+                    async for line in stream.content:
+                        if b'"response.omnio.interaction"' in line:
+                            state.decisions["paused-call"] = "once"
+                            decision = await client.post(
+                                "/v1/omnio/tool-approval",
+                                headers={**auth, "X-Hermes-Session-Id": identity["session_id"]},
+                                json={"tool": WRITE_TOOL, "scope": "once", "toolCallId": "paused-call", "runId": run_id},
+                            )
+                            assert decision.status == 200, await decision.text()
+                            break
+            events = frames(await asyncio.wait_for(stream.text(), 7))
+            if live:
+                assert events[-1]["type"] == "response.completed", events[-1]
+                assert len(requests) == 2
+                assert state.executions == ["paused-call"]
+                return
+
+            assert events[-1]["type"] == "response.paused", events[-1]
+            assert events[-1]["approvals"] == [{"call_id": "paused-call", "approval_id": APPROVAL_ID}]
+            assert all(
+                event.get("item", {}).get("call_id") != "paused-call"
+                for event in events if event["type"] == "response.output_item.done"
+            )
+            assert len(requests) == len(builds) == 1
+            sibling_ids = {call_id for name, call_id in calls if name == READ_TOOL}
+
+            def tool_ids(rows):
+                return {row["tool_call_id"] for row in rows if row["role"] == "tool"}
+
+            assert tool_ids(db.get_messages(identity["session_id"])) == sibling_ids
+            assert tool_ids(agents[0]._session_messages) == sibling_ids
+            snapshot = agents[0].logs_dir / "session_warm-pause-session.json"
+            assert tool_ids(json.loads(snapshot.read_text())["messages"]) == sibling_ids
+            assert state.executions == []
+            before = list(state.calls)
+            refusal = await submit(client, input="new user message", turn_id="next-turn")
+            assert refusal.status == 409, await refusal.text()
+            legacy_close = await submit(client, continuation={"close": {"kind": "interrupted"}}, turn_id="new-turn")
+            assert legacy_close.status == 409, await legacy_close.text()
+            seed = await client.put(
+                f"/api/sessions/{identity['session_id']}/messages", headers=auth, json={"messages": []},
+            )
+            assert seed.status == 409, await seed.text()
+
+            payload = {"approval_id": APPROVAL_ID, "call_id": "paused-call", "output": '{"result":"authoritative"}'}
+            stale = await submit(client, approval_resume=payload, execution_generation=2)
+            assert stale.status == 409, await stale.text()
+            no_auth = await client.post("/v1/runs", json={
+                **identity, "approval_resume": payload, "execution_generation": 1,
+            })
+            assert no_auth.status == 401, await no_auth.text()
+            wrong_call = await submit(client, approval_resume={**payload, "call_id": "read-1"}, execution_generation=1)
+            assert wrong_call.status == 409, await wrong_call.text()
+            response, duplicate = await asyncio.gather(*[
+                submit(client, approval_resume=payload, execution_generation=1) for _ in range(2)
+            ])
+            assert response.status == duplicate.status == 202
+            resumed_id = (await response.json())["run_id"]
+            assert (await duplicate.json())["run_id"] == resumed_id
+            assert resumed_id != run_id
+            resumed = await client.get(f"/v1/runs/{resumed_id}/events", headers=auth)
+            resume_events = frames(await asyncio.wait_for(resumed.text(), 7))
+            if ordered:
+                assert resume_events[-1]["type"] == "response.paused", resume_events[-1]
+                assert resume_events[-1]["approvals"] == [
+                    {"call_id": "deferred-write", "approval_id": "approval-deferred-write"},
+                ]
+                assert len(requests) == len(builds) == 1
+                assert [params["_meta"]["omnia/toolCallId"] for _, params in state.calls[len(before):]] == [
+                    "deferred-write", "deferred-write",
+                ]
+                before = list(state.calls)
+                resolved = await submit(
+                    client, approval_resume={
+                        "approval_id": "approval-deferred-write", "call_id": "deferred-write", "output": "second real result",
+                    }, execution_generation=2,
+                )
+                assert resolved.status == 202, await resolved.text()
+                second_id = (await resolved.json())["run_id"]
+                second = await client.get(f"/v1/runs/{second_id}/events", headers=auth)
+                resume_events = frames(await asyncio.wait_for(second.text(), 7))
+                sibling_ids.add("deferred-write")
+            assert resume_events[-1]["type"] == "response.completed", resume_events[-1]
+            retry = await submit(client, approval_resume=payload, execution_generation=1)
+            assert retry.status == 202, await retry.text()
+            assert (await retry.json())["run_id"] == resumed_id
+            conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, execution_generation=1)
+            assert conflict.status == 409, await conflict.text()
+            assert state.calls == before
+            assert len(requests) == len(builds) == 2
+            durable = db.get_messages(identity["session_id"])
+            assert [row["content"] for row in durable if row["role"] == "user"] == ["Run these calls"]
+            assert [row["content"] for row in durable if row["tool_call_id"] == "paused-call"] == [payload["output"]]
+            assert [
+                row["content"] for row in json.loads(snapshot.read_text())["messages"]
+                if row.get("tool_call_id") == "paused-call"
+            ] == [payload["output"]]
+            request_messages = requests[-1]["messages"]
+            assert tool_ids(request_messages) == sibling_ids | {"paused-call"}
+            assert [row["content"] for row in request_messages if row.get("tool_call_id") == "paused-call"] == [payload["output"]]
+            assert [
+                call["id"]
+                for row in request_messages if row["role"] == "assistant"
+                for call in row.get("tool_calls", [])
+            ] == [call_id for _, call_id in calls]

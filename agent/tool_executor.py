@@ -55,6 +55,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.tool_approval import ToolApprovalDenial
+from tools.tool_pause import ToolApprovalPause
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -361,7 +362,7 @@ def _run_agent_tool_execution_middleware(
     return result, observed_args
 
 
-def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> tuple[ToolApprovalPause, ...] | None:
     """Execute multiple tool calls concurrently using a thread pool.
 
     Results are collected in the original tool-call order and appended to
@@ -614,8 +615,15 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     agent._current_tool = tool_names_str
     agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
 
+    approval_parked = threading.Event()
+    ordered_pause = threading.Event()
+    deferred_indices = set()
+
     def _run_tool(index, tool_call, function_name, function_args, middleware_trace):
         """Worker function executed in a thread."""
+        if index in ordered_writes and ordered_pause.is_set():
+            deferred_indices.add(index)
+            return
         # Register this worker tid so the agent can fan out an interrupt
         # to it — see AIAgent.interrupt().  Must happen first thing, and
         # must be paired with discard + clear in the finally block.
@@ -678,6 +686,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("_invoke_tool raised for %s: %s", function_name, tool_error, exc_info=True)
             duration = time.time() - start
+            if isinstance(result, ToolApprovalPause):
+                results[index] = (function_name, function_args, result, duration, False, False, middleware_trace)
+                approval_parked.set()
+                if index in ordered_writes:
+                    ordered_pause.set()
+                return
             is_error, _ = _detect_tool_failure(function_name, result)
             if is_error:
                 logger.info("tool %s failed (%.2fs): %s", function_name, duration, result[:200])
@@ -801,7 +815,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 while True:
                     if progress is not None:
                         progress.clear()
-                    remaining = deadline.remaining() if deadline is not None else None
+                    remaining = (
+                        deadline.remaining()
+                        if deadline is not None and not approval_parked.is_set()
+                        else None
+                    )
                     wait_timeout = 5.0 if remaining is None else min(5.0, remaining)
                     if progress is None:
                         _, not_done = concurrent.futures.wait(futures, timeout=wait_timeout)
@@ -814,7 +832,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     if not not_done:
                         break
 
-                    if deadline is not None and deadline.remaining() == 0:
+                    if deadline is not None and not approval_parked.is_set() and deadline.remaining() == 0:
                         abandon_executor = True
                         timed_out_indices = {
                             future_to_index[f]
@@ -855,7 +873,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     # to abort, but tools without interrupt checks (web_search,
                     # read_file) will run to completion. Cancel any futures
                     # that haven't started yet so we don't block on them.
-                    if agent._interrupt_requested:
+                    if agent._interrupt_requested and not approval_parked.is_set():
                         abandon_executor = True
                         if not _interrupt_logged:
                             _interrupt_logged = True
@@ -902,9 +920,15 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             total_dur = sum(r[3] for r in results if r is not None)
             spinner.stop(f"⚡ {completed}/{num_tools} tools completed in {total_dur:.1f}s total")
 
+    pauses = []
     # ── Post-execution: display per-tool results ─────────────────────
     for i, (tc, name, args, middleware_trace, block_result, blocked_by_guardrail) in enumerate(parsed_calls):
         r = results[i]
+        if i in deferred_indices:
+            continue
+        if r is not None and isinstance(r[2], ToolApprovalPause):
+            pauses.append(r[2])
+            continue
         blocked = False
         is_error = True
         # A worker can finish and write results[i] in the window between the
@@ -1093,6 +1117,10 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             stage=f"tool result {name}",
         )
 
+    if pauses:
+        agent._current_tool = None
+        return tuple(pauses)
+
     # ── Per-turn aggregate budget enforcement ─────────────────────────
     num_tools = len(parsed_calls)
     if finalize and num_tools > 0:
@@ -1108,7 +1136,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
 
 
-def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> tuple[ToolApprovalPause, ...] | None:
     """Execute tool calls sequentially (original behavior). Used for single calls or interactive tools.
 
     ``finalize=False`` skips the end-of-batch aggregate budget enforcement
@@ -1622,7 +1650,11 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             finally:
                 tool_duration = time.time() - tool_start_time
-                cute_msg = _get_cute_tool_message_impl(function_name, function_args, tool_duration, result=_spinner_result)
+                cute_msg = (
+                    f"{function_name} awaiting approval"
+                    if isinstance(_spinner_result, ToolApprovalPause)
+                    else _get_cute_tool_message_impl(function_name, function_args, tool_duration, result=_spinner_result)
+                )
                 if spinner:
                     spinner.stop(cute_msg)
                 elif agent._should_emit_quiet_tool_messages():
@@ -1662,6 +1694,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
+        if isinstance(function_result, ToolApprovalPause):
+            agent._current_tool = None
+            return (function_result,)
         if isinstance(function_result, ToolApprovalDenial):
             effect_disposition = "none"
 
@@ -1847,7 +1882,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
 
 
-def execute_tool_calls_segmented(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, segments=None) -> None:
+def execute_tool_calls_segmented(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, segments=None) -> tuple[ToolApprovalPause, ...] | None:
     """Execute a mixed tool-call batch as ordered parallel/sequential segments.
 
     ``segments`` is the ``(kind, calls)`` plan from
@@ -1883,15 +1918,17 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
         kind, calls = segments[0]
         segment_message = SimpleNamespace(tool_calls=list(calls))
         if kind == "parallel":
-            execute_tool_calls_concurrent(
+            pauses = execute_tool_calls_concurrent(
                 agent, segment_message, messages, effective_task_id, api_call_count,
                 finalize=False,
             )
         else:
-            execute_tool_calls_sequential(
+            pauses = execute_tool_calls_sequential(
                 agent, segment_message, messages, effective_task_id, api_call_count,
                 finalize=False,
             )
+        if pauses:
+            return pauses
         pending = pending[len(calls):]
         # Ordered tools may change the session cwd. Plan the remaining calls
         # only after those effects finish, using that session's own record.
