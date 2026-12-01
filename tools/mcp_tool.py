@@ -5361,11 +5361,22 @@ def _parse_approval_challenge(result, call_id):
     return result.request_state, request.params.message, tuple(scopes)
 
 
-def _recover_approval_rpc_transport(server, error: Exception, timeout: float) -> bool:
+def _is_approval_rpc_transport_failure(error: Exception) -> bool:
     from mcp.types import REQUEST_TIMEOUT
 
-    from tools.interrupt import is_interrupted, tool_batch_deadline_expired
     from tools.mcp_http_guard import is_request_transport_failure
+
+    return (
+        _is_failed_http_transport(error)
+        or _is_session_expired_error(error)
+        or isinstance(error, TimeoutError)
+        or getattr(getattr(error, "error", None), "code", None) == REQUEST_TIMEOUT
+        or is_request_transport_failure(error)
+    )
+
+
+def _recover_approval_rpc_transport(server, error: Exception, timeout: float) -> bool:
+    from tools.interrupt import is_interrupted, tool_batch_deadline_expired
 
     if (
         isinstance(error, (_MCPBatchDeadlineExpired, InterruptedError))
@@ -5378,11 +5389,7 @@ def _recover_approval_rpc_transport(server, error: Exception, timeout: float) ->
             server.name, server, op_description="server-approved MCP call",
             timeout=min(timeout, _SESSION_RECOVERY_WAIT_SECONDS),
         )
-    return (
-        isinstance(error, TimeoutError)
-        or getattr(getattr(error, "error", None), "code", None) == REQUEST_TIMEOUT
-        or is_request_transport_failure(error)
-    )
+    return _is_approval_rpc_transport_failure(error)
 
 
 def _drive_server_approval(server, call, function_name, args, call_id, timeout):
@@ -5390,7 +5397,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     from mcp.types import ElicitResult
 
     from tools.interrupt import interruption_reason, is_interrupted
-    from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
+    from tools.tool_approval import ServerApprovalPending, ServerToolApproval, server_tool_approval_denial
 
     def send(state=None, response=None):
         leg = _ApprovalRPCLeg()
@@ -5442,7 +5449,30 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
-            result = send(approval_id, responses)
+            try:
+                result = send(approval_id, responses)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                timed_out = isinstance(exc, _MCPBatchDeadlineExpired)
+                if not timed_out and is_interrupted():
+                    raise InterruptedError("MCP call interrupted") from exc
+                if not _is_approval_rpc_transport_failure(exc):
+                    raise
+                reason = "outcome_unknown"
+                if not timed_out and not _is_failed_http_transport(exc):
+                    _bump_server_error(server.name)
+                note = (
+                    "The approval request timed out before its result was recorded."
+                    if timed_out else "The approval request ended before its result was recorded."
+                )
+                return ServerApprovalPending(json.dumps({
+                    "status": "timeout" if timed_out else "approval_pending",
+                    "note": (
+                        f"{note} The outcome is unknown. If the action runs, its result will arrive later. "
+                        "Do not repeat the call."
+                    ),
+                }))
             if isinstance(result, _ServerApprovalFinal):
                 outcome, scope = result.decision(approval_id)
                 return result.output
@@ -5731,6 +5761,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 )
             return _run_on_mcp_loop(_call, timeout=remaining)
 
+        from tools.tool_approval import ServerApprovalPending
+
         try:
             result = _call_once()
             # The RPC round-trip completed, so the server is reachable —
@@ -5740,7 +5772,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # sniffing the payload for an "error" key conflated the two
             # and let a few bad-argument calls take a healthy server
             # "offline" for the whole cooldown.
-            _reset_server_error(server_name)
+            if not isinstance(result, ServerApprovalPending):
+                _reset_server_error(server_name)
             return result
         except _MCPBatchDeadlineExpired as exc:
             from tools.tool_approval import ToolApprovalDenial

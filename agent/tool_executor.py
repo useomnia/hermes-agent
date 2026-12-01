@@ -54,7 +54,7 @@ from tools.tool_result_storage import (
     maybe_persist_tool_result,
     enforce_turn_budget,
 )
-from tools.tool_approval import ToolApprovalDenial
+from tools.tool_approval import ServerApprovalPending, ToolApprovalDenial
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -911,6 +911,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # deadline snapshot (timed_out_indices, taken from not_done) and this
         # loop. Prefer that real result over a fabricated timeout message — the
         # tool genuinely succeeded, just slightly late.
+        approval_pending = False
         effect_disposition = None
         if i in timed_out_indices and r is None:
             suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
@@ -964,11 +965,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tool_duration = 0.0
         else:
             function_name, function_args, function_result, tool_duration, is_error, blocked, middleware_trace = r
+            approval_pending = isinstance(function_result, ServerApprovalPending)
             if blocked:
                 effect_disposition = "none"
             elif isinstance(function_result, ToolApprovalDenial):
                 effect_disposition = "none"
-            elif isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
+            elif approval_pending or isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
                 effect_disposition = "unknown"
 
             if not blocked:
@@ -1068,6 +1070,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tc.id,
             effect_disposition=effect_disposition,
         )
+        if approval_pending:
+            tool_message["display_metadata"] = {"_omnio_approval_placeholder": True}
         _mark_omnio_timeout_tool_result(agent, tool_message, tc.id)
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")
@@ -1662,8 +1666,11 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
+        approval_pending = isinstance(function_result, ServerApprovalPending)
         if isinstance(function_result, ToolApprovalDenial):
             effect_disposition = "none"
+        elif approval_pending:
+            effect_disposition = "unknown"
 
         if isinstance(function_result, str):
             result_preview = function_result if agent.verbose_logging else (
@@ -1781,6 +1788,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             tool_call.id,
             effect_disposition=effect_disposition,
         )
+        if approval_pending:
+            tool_message["display_metadata"] = {"_omnio_approval_placeholder": True}
         _mark_omnio_timeout_tool_result(agent, tool_message, tool_call.id)
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")

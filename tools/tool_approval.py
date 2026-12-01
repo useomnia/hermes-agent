@@ -100,6 +100,11 @@ class ToolApprovalDenial(str):
     effect_disposition = "none"
 
 
+
+class ServerApprovalPending(str):
+    """A trusted placeholder for a known approval awaiting its final result."""
+
+
 _lock = threading.Lock()
 # session_key -> tool names approved for the whole conversation.
 _session_approved: dict[str, set[str]] = {}

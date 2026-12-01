@@ -17,6 +17,7 @@ import pytest
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.session_context import clear_session_vars, set_session_vars
+from hermes_state import SessionDB
 from tools import mcp_tool, tool_approval
 
 SESSION = "conversation"
@@ -78,6 +79,7 @@ def connectors(monkeypatch):
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
+        approval_legs_to_drop=0, replay_stored_reply=False,
     )
     admission_lock = threading.Lock()
 
@@ -124,6 +126,10 @@ def connectors(monkeypatch):
                     return
                 if server_state.legacy or params["name"] == "read":
                     result = _tool_result("ran", outcome="not_required", approval_id=None)
+                elif "requestState" in params and server_state.approval_legs_to_drop:
+                    server_state.approval_legs_to_drop -= 1
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 elif server_state.response is not None:
                     result = server_state.response
                 else:
@@ -160,9 +166,10 @@ def connectors(monkeypatch):
                         if not already_started and server_state.reply_gate is not None:
                             server_state.awaiting_admitted_reply.set()
                             server_state.reply_gate.wait(timeout=8)
+                        reply_unavailable = already_started and not server_state.replay_stored_reply
                         result = _tool_result(
-                            ALREADY_STARTED if already_started else "ran",
-                            error=already_started,
+                            ALREADY_STARTED if reply_unavailable else "ran",
+                            error=reply_unavailable,
                             outcome=None if server_state.omit_outcome else "allowed",
                             scope=decision, approval_id=approval_id,
                         )
@@ -623,7 +630,7 @@ def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
             assert _record_and_reply(state, "once")
             assert state.awaiting_admitted_reply.wait(timeout=2)
             result = batch.result(timeout=3.5)
-            assert events.get(timeout=1)["interaction"] == {"answered": "deny", "timed_out": False}
+            assert events.get(timeout=1)["interaction"] == {"timed_out": False}
             assert events.empty()
         finally:
             state.reply_gate.set()
@@ -634,6 +641,7 @@ def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
     assert "timed out" in write_result and "outcome is unknown" in write_result
     write_message = next(msg for msg in messages if msg.get("tool_call_id") == "write-call")
     assert write_message["effect_disposition"] == "unknown"
+    assert write_message["display_metadata"]["_omnio_approval_placeholder"] is True
     assert state.executions == ["write-call"]
     assert sum(params["name"] == "write" for _, params in state.calls) == 2
 
@@ -780,6 +788,107 @@ def test_transport_resend_is_bounded(connectors):
     assert len(state.calls) == 2
     assert state.calls[0] == state.calls[1]
     assert events.empty()
+
+
+
+@pytest.mark.parametrize("outcome", ["once", "deny", "unanswered", "stored_reply", "reconnect_refused"])
+def test_known_approval_transport_failure_keeps_result_replaceable(
+    connectors, batch_agent, tmp_path, monkeypatch, outcome,
+):
+    from gateway.platforms.api_server import _CONTINUATION_INTERRUPTED_RESULT, _parse_continuation
+
+    state, start, events = connectors
+    if outcome == "unanswered":
+        monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+    start()
+    if outcome == "stored_reply":
+        state.drop_replies["retry"] = 1
+        state.replay_stored_reply = True
+    elif outcome == "reconnect_refused":
+        run_on_loop = mcp_tool._run_on_mcp_loop
+
+        def fail_reply(call, **kwargs):
+            if state.decisions.get("write-call"):
+                from tools.mcp_http_guard import MCPTransportFailedError
+
+                raise MCPTransportFailedError("connectors")
+            return run_on_loop(call, **kwargs)
+
+        monkeypatch.setattr(mcp_tool, "_run_on_mcp_loop", fail_reply)
+        monkeypatch.setattr(mcp_tool, "_signal_reconnect_and_wait", lambda *args, **kwargs: False)
+    else:
+        state.approval_legs_to_drop = 2
+
+    call = {
+        "id": "write-call", "type": "function",
+        "function": {"name": WRITE_TOOL, "arguments": json.dumps(ARGS)},
+    }
+    messages = [
+        {"role": "user", "content": "Write an example"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+    ]
+    db = SessionDB(db_path=tmp_path / "approval.db")
+    try:
+        db.create_session(SESSION, source="api_server")
+        batch_agent.session_id = SESSION
+        batch_agent._session_db = db
+        batch_agent._session_db_created = True
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            future = workers.submit(_invoke_batch, batch_agent, [(WRITE_TOOL, "write-call")], messages)
+            assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+            if outcome != "unanswered":
+                assert _record_and_reply(state, "deny" if outcome == "deny" else "once")
+            result = future.result(timeout=3)["write-call"]
+
+        [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+        assert saved["tool_call_id"] == "write-call"
+        if outcome == "stored_reply":
+            assert result == {"result": "ran"}
+            assert saved["display_metadata"] is None
+            assert events.get(timeout=1)["interaction"]["answered"] == "once"
+            assert state.executions == ["write-call"]
+            assert state.calls[1] == state.calls[2]
+            return
+
+        assert '"status": "approval_pending"' in str(result)
+        assert "The outcome is unknown" in str(result)
+        assert saved["display_metadata"]["_omnio_approval_placeholder"] is True
+        assert saved["effect_disposition"] == "unknown"
+        assert events.get(timeout=1)["interaction"] == {"timed_out": False}
+        assert events.empty()
+        assert state.executions == []
+        if outcome == "reconnect_refused":
+            assert len(state.calls) == 1
+        else:
+            assert len(state.calls) == 3
+            assert state.calls[1] == state.calls[2]
+
+        def close(step=None):
+            return db.close_continuation_tail(
+                SESSION, _parse_continuation({"close": step}),
+                interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
+                is_interaction_tool=lambda _: False,
+            )
+
+        if outcome == "unanswered":
+            assert "inputResponses" not in state.calls[-1][1]
+            db.append_message(SESSION, "user", "Ask about something else")
+            assert close() == ("ok", {"tail": "user", "closed": []})
+            assert db.get_messages(SESSION)[-2] == saved
+            return
+
+        output = "The user denied this action." if outcome == "deny" else "The write ran."
+        status, info = close({
+            "kind": "approval_result", "approval_id": APPROVAL_ID, "tool_call_id": "write-call",
+            "tool": "write", "arguments": ARGS, "output": output,
+        })
+        assert status == "ok" and info["closed"] == ["write-call"]
+        [completed] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+        assert completed["id"] == saved["id"]
+        assert completed["content"] == output
+        assert completed["display_metadata"]["_omnio_approval_placeholder"] is False
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
