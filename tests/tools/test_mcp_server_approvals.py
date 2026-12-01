@@ -960,6 +960,10 @@ def _request_tool_pairs(kwargs, api_mode):
      (1, False, False, "ack-stop"), (1, False, False, "writers"),
      (None, False, False, "event-cap"), (1, False, False, "claimed-restart"),
      (None, False, False, "legacy-expiry"), (1, False, False, "transport-retry"),
+     (None, False, False, "dispatch-refused"), (None, False, False, "dispatch-timeout"),
+     (None, False, False, "dispatch-5xx"), (None, False, False, "dispatch-unfenced"),
+     (None, False, False, "dispatch-ambiguous"), (None, False, False, "dispatch-redirect"),
+     (1, False, False, "omnia-stop-before-child-claim"), (None, False, False, "dispatch-local-stop"),
      (1, False, False, "transformed"), (1, False, False, "cold-transformed"),
      (1, True, False, "live-transformed"), (1, True, False, "live-unavailable")],
 )
@@ -1023,6 +1027,14 @@ async def test_gateway_pauses_and_resumes_server_approval(
     requests = []
     builds = []
     agents = []
+    dispatches = []
+    expects_dispatch = scenario != "legacy-expiry"
+    authorized_turns = set()
+    stopped_turns = set()
+    claim_received = asyncio.Event()
+    release_claim_reply = asyncio.Event()
+    if scenario == "dispatch-timeout":
+        monkeypatch.setattr("gateway.platforms.api_server._OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS", 0.25)
 
     resume_mode = "chat_completions"
     if scenario.endswith("anthropic"):
@@ -1078,7 +1090,44 @@ async def test_gateway_pauses_and_resumes_server_approval(
         )
 
     with ExitStack() as resources:
+        async def claim_dispatch(request):
+            turn_id = request.match_info["turn_id"]
+            body = await request.json()
+            assert request.headers["Authorization"] == "Bearer sandbox-omnia-token"
+            assert body == {"stage": "claim", "run_id": body["run_id"]}
+            reserved = await adapter._run_reservation_io(None, "get", turn_id)
+            assert reserved.run_id == body["run_id"] and reserved.status == "running"
+            dispatches.append((turn_id, body["run_id"]))
+            if turn_id == identity["turn_id"]:
+                assert not agents and not builds and not requests and not state.calls
+            if scenario == "dispatch-5xx":
+                return web.Response(status=503)
+            if scenario == "dispatch-unfenced":
+                return web.json_response({"data": {"authorized": True}})
+            if scenario == "dispatch-ambiguous":
+                return web.json_response({"data": {"authorized": 1, "dispatch_fenced": True}})
+            if scenario == "dispatch-redirect":
+                return web.Response(status=307, headers={"Location": request.path})
+            authorized = (
+                scenario != "dispatch-refused"
+                and turn_id not in stopped_turns
+                and turn_id not in authorized_turns
+            )
+            if authorized:
+                authorized_turns.add(turn_id)
+            claim_received.set()
+            if scenario in {"dispatch-timeout", "dispatch-local-stop"}:
+                await release_claim_reply.wait()
+            return web.json_response({"data": {"authorized": authorized, "dispatch_fenced": True}})
+
+        async def stop_at_omnia(request):
+            stopped_turns.add(request.match_info["turn_id"])
+            return web.Response(status=204)
+
         def create_agent(**options):
+            if expects_dispatch:
+                assert len(dispatches) > len(agents)
+                assert dispatches[-1][0] in authorized_turns
             for key in ("route", "response_format", "requested_model", "model_options", "prefill_before_current_user"):
                 options.pop(key)
             mode = resume_mode if requests else "chat_completions"
@@ -1173,9 +1222,17 @@ async def test_gateway_pauses_and_resumes_server_approval(
             return frames(b"".join(lines).decode())
 
         async with AsyncExitStack() as clients:
+            omnia_app = web.Application()
+            omnia_app.router.add_post("/api/agents/omnio/turns/{turn_id}/execution", claim_dispatch)
+            omnia_app.router.add_post("/test/turns/{turn_id}/stop", stop_at_omnia)
+            omnia = await clients.enter_async_context(TestClient(TestServer(omnia_app)))
+            monkeypatch.setenv("OMNIA_BASE_URL", str(omnia.make_url("/")))
+            monkeypatch.setenv("OMNIA_API_TOKEN", "sandbox-omnia-token")
+            clients.callback(release_claim_reply.set)
             client = await open_gateway(clients, "warm")
+            assert (await client.get("/v1/capabilities")).status == 401
             capabilities = await client.get("/v1/capabilities", headers=auth)
-            assert (await capabilities.json())["approval_pause_api_version"] == 1
+            assert (await capabilities.json())["approval_pause_api_version"] == 2
             if overflow:
                 # The prior turns enter through the normal seed endpoint. The paused
                 # assistant batch and sibling results are generated by the model.
@@ -1189,10 +1246,52 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 )
                 assert seeded.status == 200, await seeded.text()
             start_args = {} if scenario == "legacy-expiry" else {"approval_pause": True}
+            if scenario == "dispatch-unfenced":
+                start_args["response_format"] = {"type": "json_object"}
+                preflight = MagicMock(wraps=adapter._structured_output_error)
+                monkeypatch.setattr(adapter, "_structured_output_error", preflight)
             response = await submit(client, input="Run these calls", **start_args)
             assert response.status == 202, await response.text()
             run_id = (await response.json())["run_id"]
+            if scenario == "dispatch-local-stop":
+                try:
+                    await asyncio.wait_for(claim_received.wait(), 5)
+                    assert identity["turn_id"] in authorized_turns
+                    stopped = await client.post(
+                        f"/v1/turns/{identity['turn_id']}/stop", headers=auth,
+                        json={"session_id": identity["session_id"]},
+                    )
+                    assert stopped.status == 200 and (await stopped.json())["run_id"] == run_id
+                finally:
+                    release_claim_reply.set()
             stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
+            if scenario == "dispatch-local-stop":
+                events = frames(await asyncio.wait_for(stream.text(), 7))
+                assert events[-1]["type"] == "response.incomplete", events
+                status = await client.get(f"/v1/runs/{run_id}", headers=auth)
+                assert (await status.json())["status"] == "cancelled"
+                assert dispatches == [(identity["turn_id"], run_id)]
+                assert not agents and not requests and not state.calls
+                return
+            if scenario.startswith("dispatch-"):
+                events = frames(await asyncio.wait_for(stream.text(), 7))
+                assert events[-1]["type"] == "response.failed", events
+                assert events[-1]["response"]["error"]["code"] == "approval_dispatch_not_authorized"
+                if scenario == "dispatch-timeout":
+                    assert identity["turn_id"] in authorized_turns
+                    release_claim_reply.set()
+                for restart in (False, True):
+                    if restart:
+                        client = await open_gateway(clients, "warm")
+                    retry = await submit(client, input="Run these calls", **start_args)
+                    assert retry.status == 202, await retry.text()
+                    assert await retry.json() == {"run_id": run_id, "status": "failed", "idempotent": True}
+                assert dispatches == [(identity["turn_id"], run_id)]
+                assert not agents and not builds and not requests and not state.calls
+                assert not db.get_messages(identity["session_id"])
+                if scenario == "dispatch-unfenced":
+                    preflight.assert_not_called()
+                return
             if live:
                 async with asyncio.timeout(5):
                     async for line in stream.content:
@@ -1266,6 +1365,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
                     assert saved == result
                 return
 
+            assert dispatches == ([] if scenario == "legacy-expiry" else [(identity["turn_id"], run_id)])
             if scenario == "legacy-expiry":
                 assert events[-1]["type"] == "response.incomplete", events
                 assert not any(event["type"].startswith("response.approval_pause") for event in events)
@@ -1385,12 +1485,14 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert seeded.status == 200
                 stale_child = await submit(client, approval_resume=payload, **child)
                 assert stale_child.status == 409
+                expects_dispatch = False
                 fresh = await submit(client, input="Next question", turn_id="next-turn")
                 assert fresh.status == 202
                 fresh_id = (await fresh.json())["run_id"]
                 stream = await client.get(f"/v1/runs/{fresh_id}/events", headers=auth)
                 assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.completed"
                 assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"] == output
+                assert dispatches == [(identity["turn_id"], run_id)]
                 assert state.calls == before
                 return
 
@@ -1456,6 +1558,36 @@ async def test_gateway_pauses_and_resumes_server_approval(
             assert no_auth.status == 401, await no_auth.text()
             wrong_call = await submit(client, approval_resume={**payload, "call_id": "read-1"}, **child)
             assert wrong_call.status == 409, await wrong_call.text()
+            if scenario == "omnia-stop-before-child-claim":
+                worker_at_claim = asyncio.Event()
+                release_worker = asyncio.Event()
+                reservation_io = adapter._run_reservation_io
+
+                async def hold_before_dispatch(profile, method, *args, **kwargs):
+                    if method == "claim_queued_run":
+                        worker_at_claim.set()
+                        await release_worker.wait()
+                    return await reservation_io(profile, method, *args, **kwargs)
+
+                monkeypatch.setattr(adapter, "_run_reservation_io", hold_before_dispatch)
+                response = await submit(client, approval_resume=payload, **child)
+                assert response.status == 202, await response.text()
+                child_id = (await response.json())["run_id"]
+                try:
+                    await asyncio.wait_for(worker_at_claim.wait(), 5)
+                    stopped = await omnia.post(f"/test/turns/{child['turn_id']}/stop")
+                    assert stopped.status == 204
+                finally:
+                    release_worker.set()
+                stream = await client.get(f"/v1/runs/{child_id}/events", headers=auth)
+                failed = frames(await asyncio.wait_for(stream.text(), 7))[-1]
+                assert failed["type"] == "response.failed"
+                assert failed["response"]["error"]["code"] == "approval_dispatch_not_authorized"
+                assert dispatches == [(identity["turn_id"], run_id), (child["turn_id"], child_id)]
+                assert len(agents) == len(requests) == len(builds) == 1
+                assert state.calls == before
+                return
+
             if scenario == "claimed-restart":
                 reservation_io = adapter._run_reservation_io
 
@@ -1608,12 +1740,18 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 second_id = (await resolved.json())["run_id"]
                 second = await client.get(f"/v1/runs/{second_id}/events", headers=auth)
                 resume_events = frames(await asyncio.wait_for(second.text(), 7))
+                assert dispatches == [
+                    (identity["turn_id"], run_id), (child["turn_id"], resumed_id),
+                    ("grandchild-turn", second_id),
+                ]
                 sibling_ids.add("deferred-write")
             assert resume_events[-1]["type"] == "response.completed", resume_events[-1]
             if scenario != "cold-steer-chain":
                 retry = await submit(client, approval_resume=payload, **child)
                 assert retry.status == 202, await retry.text()
                 assert (await retry.json())["run_id"] == resumed_id
+                assert dispatches[:2] == [(identity["turn_id"], run_id), (child["turn_id"], resumed_id)]
+                assert dispatches.count((child["turn_id"], resumed_id)) == 1
                 conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, **child)
                 assert conflict.status == 409, await conflict.text()
             assert state.calls == before

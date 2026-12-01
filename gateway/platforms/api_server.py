@@ -62,7 +62,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
@@ -141,6 +141,7 @@ logger = logging.getLogger(__name__)
 
 _OMNIO_DURABLE_APPROVALS_DISABLED_ENV = "OMNIO_TOOL_APPROVAL_DURABLE_DISABLED"
 _OMNIO_APPROVALS_FETCH_TIMEOUT_SECONDS = 5.0
+_OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS = 5.0
 _OMNIO_APPROVALS_AGENT_WAIT_TIMEOUT_SECONDS = (
     _OMNIO_APPROVALS_FETCH_TIMEOUT_SECONDS + 1.0
 )
@@ -342,6 +343,42 @@ async def _request_turn_finalize_annotations(
         )
         return []
     return [annotation for annotation in annotations if isinstance(annotation, dict)]
+
+
+async def _claim_omnio_dispatch(turn_id: str, run_id: str) -> bool:
+    """Ask Omnia once whether this reserved run may start."""
+    base_url = os.environ.get("OMNIA_BASE_URL", "").strip().rstrip("/")
+    api_token = os.environ.get("OMNIA_API_TOKEN", "").strip()
+    if not base_url or not api_token:
+        logger.warning("Omnio dispatch claim is not configured for run=%s", run_id)
+        return False
+
+    headers = {"Authorization": f"Bearer {api_token}"}
+    bypass = os.environ.get("VERCEL_AUTOMATION_BYPASS_SECRET", "").strip()
+    if bypass:
+        headers["x-vercel-protection-bypass"] = bypass
+    url = f"{base_url}/api/agents/omnio/turns/{quote(turn_id, safe='')}/execution"
+    timeout = aiohttp.ClientTimeout(total=_OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                url, headers=headers, json={"stage": "claim", "run_id": run_id},
+                allow_redirects=False,
+            ) as response:
+                if not 200 <= response.status < 300:
+                    logger.info("Omnio dispatch claim returned status=%s for run=%s", response.status, run_id)
+                    return False
+                payload = await response.json()
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logger.info("Omnio dispatch claim failed for run=%s (%s)", run_id, type(exc).__name__)
+        return False
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return (
+        isinstance(data, dict)
+        and data.get("authorized") is True
+        and data.get("dispatch_fenced") is True
+    )
 
 
 async def _notify_memory_updated(hook_url: str, payload: Dict[str, Any]) -> None:
@@ -3807,7 +3844,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "turn_event_log_api_version": TURN_EVENT_LOG_API_VERSION,
             # No-user continuation on /v1/runs (``input: null`` + ``continuation``).
             "turn_continuation_api_version": TURN_CONTINUATION_API_VERSION,
-            "approval_pause_api_version": 1 if self._api_key else None,
+            "approval_pause_api_version": 2 if self._api_key else None,
             "auth": {
                 "type": "bearer",
                 "required": bool(self._api_key),
@@ -8966,23 +9003,24 @@ class APIServerAdapter(BasePlatformAdapter):
                     ),
                     status=400,
                 )
-            continuation_overrides = _request_agent_overrides(
-                body, virtual_model=self._model_name
-            )
-            if self._selected_run_api_mode(
-                session_id=explicit_session_id,
-                gateway_session_key=gateway_session_key,
-                requested_model=continuation_overrides.get("requested_model"),
-                requested_provider=continuation_overrides.get("requested_provider"),
-                route=self._resolve_route(body.get("model")),
-            ) == "codex_app_server":
-                return web.json_response(
-                    _openai_error(
-                        "codex_app_server cannot consume continuation history",
-                        code="invalid_continuation",
-                    ),
-                    status=400,
+            if not has_resume:
+                continuation_overrides = _request_agent_overrides(
+                    body, virtual_model=self._model_name
                 )
+                if self._selected_run_api_mode(
+                    session_id=explicit_session_id,
+                    gateway_session_key=gateway_session_key,
+                    requested_model=continuation_overrides.get("requested_model"),
+                    requested_provider=continuation_overrides.get("requested_provider"),
+                    route=self._resolve_route(body.get("model")),
+                ) == "codex_app_server":
+                    return web.json_response(
+                        _openai_error(
+                            "codex_app_server cannot consume continuation history",
+                            code="invalid_continuation",
+                        ),
+                        status=400,
+                    )
             request_profile = self._effective_request_profile()
             # A retried continuation whose Turn is already reserved replays
             # that run; its tail may have moved on since, so it must not be
@@ -9106,17 +9144,18 @@ class APIServerAdapter(BasePlatformAdapter):
         )
         if selection_error:
             return web.json_response(_openai_error(selection_error), status=400)
-        unsupported = self._structured_output_error(
-            response_format,
-            param="text.format" if text_declares_format else "response_format",
-            session_id=session_id,
-            gateway_session_key=gateway_session_key,
-            requested_model=agent_overrides.get("requested_model"),
-            requested_provider=agent_overrides.get("requested_provider"),
-            route=route,
-        )
-        if unsupported is not None:
-            return unsupported
+        if not pause_enabled:
+            unsupported = self._structured_output_error(
+                response_format,
+                param="text.format" if text_declares_format else "response_format",
+                session_id=session_id,
+                gateway_session_key=gateway_session_key,
+                requested_model=agent_overrides.get("requested_model"),
+                requested_provider=agent_overrides.get("requested_provider"),
+                route=route,
+            )
+            if unsupported is not None:
+                return unsupported
 
         run_id = f"run_{uuid.uuid4().hex}"
         # Do not include turn_id itself in the fingerprint. The caller's
@@ -9749,18 +9788,47 @@ class APIServerAdapter(BasePlatformAdapter):
             "lock": asyncio.Lock(),
         }
 
+        async def _fail_before_execution(message: str, code: str) -> None:
+            await self._close_run_steering(run_id)
+            self._set_run_status(
+                run_id, "failed", error=message, failure_reason=code,
+                last_event="run.failed", completed_at=time.time(),
+            )
+            emitter.response_failed(message, code=code)
+            _legacy_terminal("run.failed", error=message)
+
         # Background task outlives the HTTP response (and thus the middleware
         # profile scope). Capture now and re-enter inside the task/executor.
         async def _run_and_close():
             result: Any = None
             agent: Any = None
             try:
-                admitted_status = self._run_statuses[run_id] if has_resume else self._set_run_status(run_id, "running")
+                def stopping() -> bool:
+                    return (
+                        run_id in self._stopping_run_ids
+                        or self._run_statuses[run_id]["status"] in {"cancelled", "stopping"}
+                    )
+
+                dispatch_authorized = True
+                if pause_run is not None and not stopping():
+                    # Persist the single attempt before spending the remote claim.
+                    # A lost reply or process must never allow a second attempt.
+                    claimed = await self._run_reservation_io(
+                        request_profile, "claim_queued_run", turn_id=turn_id, run_id=run_id,
+                    )
+                    if not stopping():
+                        if not claimed:
+                            emitter.response_started()
+                            emitter.response_failed(
+                                "Run dispatch is already owned", code="dispatch_claim_conflict",
+                            )
+                            return
+                        dispatch_authorized = await _claim_omnio_dispatch(turn_id, run_id)
+
+                if dispatch_authorized and not stopping():
+                    self._set_run_status(run_id, "running")
                 emitter.response_started()
-                if (
-                    run_id in self._stopping_run_ids
-                    or admitted_status.get("status") in {"cancelled", "stopping"}
-                ):
+                if stopping():
                     missed_steer = await self._close_run_steering(run_id)
                     if missed_steer:
                         emitter.omnio_event(
@@ -9776,6 +9844,12 @@ class APIServerAdapter(BasePlatformAdapter):
                     emitter.response_incomplete()
                     _legacy_terminal("run.cancelled")
                     return
+                if not dispatch_authorized:
+                    await _fail_before_execution(
+                        "Omnia did not authorize this run to start", "approval_dispatch_not_authorized",
+                    )
+                    return
+
                 # Off the loop, unlike the rest of this coroutine. ``_create_agent``
                 # joins background MCP discovery, which can block for as long as a
                 # slow MCP server takes to enumerate; this body runs as a bare task
@@ -9892,6 +9966,19 @@ class APIServerAdapter(BasePlatformAdapter):
                     emitter.response_incomplete()
                     _legacy_terminal("run.cancelled")
                     return
+
+                if pause_run is not None:
+                    # Runtime-dependent checks can resolve provider credentials.
+                    api_mode = getattr(agent, "api_mode", None)
+                    if has_resume and api_mode == "codex_app_server":
+                        await _fail_before_execution(
+                            "codex_app_server cannot consume continuation history", "invalid_continuation",
+                        )
+                        return
+                    unsupported_reason = _structured_output_unsupported_reason(response_format, api_mode)
+                    if unsupported_reason:
+                        await _fail_before_execution(unsupported_reason, "unsupported_response_format")
+                        return
 
                 def _approval_notify(approval_data: Dict[str, Any]) -> None:
                     event = dict(approval_data or {})
@@ -10097,26 +10184,6 @@ class APIServerAdapter(BasePlatformAdapter):
                             "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
                         }
                         return r, u
-
-                if has_resume:
-                    # A queued reservation survived a crash before this claim.
-                    # After the durable claim a retry must never dispatch again.
-                    claimed = await self._run_reservation_io(
-                        request_profile, "claim_queued_run", turn_id=turn_id, run_id=run_id,
-                    )
-                    if run_id in self._stopping_run_ids:
-                        self._set_run_status(
-                            run_id, "cancelled", last_event="run.cancelled", completed_at=time.time(),
-                        )
-                        emitter.response_incomplete()
-                        _legacy_terminal("run.cancelled")
-                        return
-                    if not claimed:
-                        emitter.response_failed(
-                            "Resume dispatch is already owned", code="resume_dispatch_claim_conflict",
-                        )
-                        return
-                    self._set_run_status(run_id, "running")
 
                 execution_history = conversation_history
                 run_pause = pause_run
