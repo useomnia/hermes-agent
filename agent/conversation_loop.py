@@ -1115,6 +1115,66 @@ def _notify_context_engine_turn_complete(
         )
 
 
+def _finish_approval_pause(agent, messages, history, run, pauses, api_call_count):
+    from tools.tool_pause import PAUSED_BATCH_METADATA, tool_batch_tail
+
+    approvals = {pause.call_id: pause.approval_id for pause in pauses}
+    anchor, results = tool_batch_tail(messages)
+    answered = {result["tool_call_id"] for result in results}
+    agent._paused_tool_call_ids = {call["id"] for call in anchor["tool_calls"]} - answered
+    agent._flush_messages_to_session_db(messages, history)
+    checkpoint = agent._session_db.record_approval_pause(
+        agent.session_id, run.turn_id, run.generation, approvals,
+    )
+    anchor.setdefault("display_metadata", {})[PAUSED_BATCH_METADATA] = checkpoint
+    agent._session_messages = messages
+    agent._save_session_log(messages)
+    return {
+        "final_response": "",
+        "messages": messages,
+        "api_calls": api_call_count,
+        "approval_pauses": approvals,
+    }
+
+
+def _resume_approval_batch(agent, messages, checkpoint, effective_task_id):
+    from types import SimpleNamespace
+    from tools.tool_pause import ToolApprovalPause, tool_batch_tail
+
+    remaining = tuple(
+        ToolApprovalPause(approval_id, call_id)
+        for call_id, approval_id in checkpoint["approvals"].items()
+        if call_id != checkpoint["resolved_call_id"]
+    )
+    if remaining:
+        return remaining
+    anchor, _ = tool_batch_tail(messages)
+    deferred = set(checkpoint["deferred"])
+    calls = [
+        SimpleNamespace(id=call["id"], function=SimpleNamespace(**call["function"]))
+        for call in anchor["tool_calls"]
+        if call["id"] in deferred
+    ]
+    if calls:
+        return agent._execute_tool_calls(
+            SimpleNamespace(tool_calls=calls), messages, effective_task_id,
+        )
+    return None
+
+
+def _require_complete_approval_batch(messages, expected_ids):
+    from collections import Counter
+    from tools.tool_pause import tool_batch_tail
+
+    anchor, results = tool_batch_tail(messages)
+    if (
+        anchor is None
+        or [call["id"] for call in anchor["tool_calls"]] != expected_ids
+        or Counter(row.get("tool_call_id") for row in results) != Counter(expected_ids)
+    ):
+        raise ValueError("Approval resume requires its complete tool batch")
+
+
 def run_conversation(
     agent,
     user_message: Any,
@@ -1148,6 +1208,23 @@ def run_conversation(
     Returns:
         Dict: Complete conversation result with final response and message history
     """
+    from tools.tool_pause import PAUSED_BATCH_METADATA, approval_pause_run, tool_batch_tail
+
+    pause_run = approval_pause_run.get()
+    saved_batch, _ = tool_batch_tail(conversation_history or [])
+    checkpoint = ((saved_batch or {}).get("display_metadata") or {}).get(PAUSED_BATCH_METADATA)
+    protect_resume = bool(pause_run and pause_run.resumed)
+    if protect_resume:
+        if (
+            not continuation or not checkpoint or not checkpoint.get("resumed")
+            or checkpoint["turn_id"] != pause_run.turn_id
+            or checkpoint["generation"] + 1 != pause_run.generation
+        ):
+            raise ValueError("Approval resume has no verified session checkpoint")
+        protected_ids = [call["id"] for call in saved_batch["tool_calls"]]
+    elif checkpoint:
+        raise ValueError("Session has a paused approval. Resume the approval first.")
+
     if moa_config is None and not continuation:
         try:
             from hermes_cli.moa_config import decode_moa_turn
@@ -1201,6 +1278,7 @@ def run_conversation(
         # user message, so no byte-stable api_content sidecar can be stamped.
         moa_active=bool(moa_config),
         continuation=continuation,
+        protect_resume=protect_resume,
     )
     user_message = _ctx.user_message
     original_user_message = _ctx.original_user_message
@@ -1222,7 +1300,13 @@ def run_conversation(
     # continuation's closing step: a call that may already have run must never
     # be re-executed blindly.
     _continuation_boundary_tool_call_ids = set()
-    if continuation and messages:
+    if protect_resume:
+        pauses = _resume_approval_batch(agent, messages, checkpoint, effective_task_id)
+        if pauses:
+            return _finish_approval_pause(agent, messages, conversation_history, pause_run, pauses, 0)
+        _require_complete_approval_batch(messages, protected_ids)
+
+    if continuation and messages and not protect_resume:
         _assistant_idx = next(
             (
                 _idx
@@ -1401,8 +1485,9 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
+    pauses = None
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
-        _redirect_text = agent._drain_pending_redirect()
+        _redirect_text = None if protect_resume else agent._drain_pending_redirect()
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)
             if isinstance(original_user_message, str):
@@ -1473,7 +1558,8 @@ def run_conversation(
             agent._iters_since_skill += 1
         
         # A steer arriving between batches uses the same append-only user row.
-        agent._apply_pending_steer_to_tool_results(messages, len(messages))
+        if not protect_resume:
+            agent._apply_pending_steer_to_tool_results(messages, len(messages))
 
         # Prepare messages for API call
         # If we have an ephemeral system prompt, prepend it to the messages
@@ -1481,7 +1567,7 @@ def run_conversation(
         # However, providers like Moonshot AI require a separate 'reasoning_content' field
         # on assistant messages with tool_calls. We handle both cases here.
         request_logger = getattr(agent, "logger", None) or logging.getLogger(__name__)
-        repaired_tool_calls = agent._sanitize_tool_call_arguments(
+        repaired_tool_calls = 0 if protect_resume else agent._sanitize_tool_call_arguments(
             messages,
             logger=request_logger,
             session_id=agent.session_id,
@@ -1504,7 +1590,7 @@ def run_conversation(
         # flush cursor (_last_flushed_db_idx) when repair compacts the list,
         # so the turn-end flush doesn't skip the assistant/tool chain (#44837).
         from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
-        repaired_seq = repair_message_sequence_with_cursor(
+        repaired_seq = 0 if protect_resume else repair_message_sequence_with_cursor(
             agent, messages, merge_adjacent_users=not preserve_user_turns,
         )
         if repaired_seq > 0:
@@ -1724,7 +1810,7 @@ def run_conversation(
             if 0 <= current_turn_user_idx < len(messages)
             else None
         )
-        api_messages = _apply_context_engine_selection(
+        api_messages = api_messages if protect_resume else _apply_context_engine_selection(
             agent,
             api_messages,
             messages,
@@ -1736,6 +1822,8 @@ def run_conversation(
         # results before sending to the API.  Runs unconditionally — not
         # gated on context_compressor — so orphans from session loading or
         # manual message manipulation are always caught.
+        if protect_resume:
+            _require_complete_approval_batch(api_messages, protected_ids)
         api_messages = agent._sanitize_api_messages(api_messages)
 
         # Drop thinking-only assistant turns (reasoning but no visible
@@ -1937,7 +2025,8 @@ def run_conversation(
             _compressor, "get_active_compression_failure_cooldown", lambda: None
         )()
         if (
-            agent.compression_enabled
+            not protect_resume
+            and agent.compression_enabled
             and len(messages) > 1
             and compression_attempts < max_compression_attempts
             and not _preflight_compression_blocked
@@ -5578,6 +5667,7 @@ def run_conversation(
             if agent.api_mode == "anthropic_messages":
                 _normalize_kwargs["strip_tool_prefix"] = agent._is_anthropic_oauth
             normalized = _transport.normalize_response(response, **_normalize_kwargs)
+            protect_resume = False
             assistant_message = normalized
             finish_reason = normalized.finish_reason
             
@@ -6224,7 +6314,11 @@ def run_conversation(
                     except Exception:
                         pass
 
-                agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+                pauses = agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+                if pauses:
+                    return _finish_approval_pause(
+                        agent, messages, conversation_history, pause_run, pauses, api_call_count,
+                    )
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
@@ -7033,6 +7127,8 @@ def run_conversation(
                 break
             
         except Exception as e:
+            if pauses or protect_resume:
+                raise
             # Phase-aware error classification. The huge outer try/except spans
             # both the actual API request and all local post-processing of the
             # returned assistant message. Deterministic local bugs (e.g.

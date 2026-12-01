@@ -687,6 +687,10 @@ class ToolRegistry:
                 result = _run_async(entry.handler(args, **kwargs))
             else:
                 result = entry.handler(args, **kwargs)
+            from tools.tool_pause import ToolApprovalPause
+
+            if isinstance(result, ToolApprovalPause):
+                return result
             return self._normalize_handler_result(name, result)
         except Exception as e:
             logger.exception("Tool %s dispatch error: %s", name, e)

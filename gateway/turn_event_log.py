@@ -966,6 +966,20 @@ class TurnEventEmitter:
         )
         self.store.mark_terminal(self.run_id, "failed", failure_reason=code)
 
+    def response_paused(self, generation: int, approvals: Dict[str, str]) -> None:
+        """End this execution's stream while keeping its logical Turn open."""
+        self._emit(
+            "response.paused",
+            force_terminal=True,
+            response=self._response("paused"),
+            execution_generation=generation,
+            approvals=[
+                {"call_id": call_id, "approval_id": approval_id}
+                for call_id, approval_id in approvals.items()
+            ],
+        )
+        self.store.mark_terminal(self.run_id, "paused")
+
     def response_incomplete(self) -> None:
         """Map a user/API stop to Responses ``incomplete`` with cancellation."""
         self._emit(
