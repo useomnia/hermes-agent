@@ -15,6 +15,7 @@ class ToolApprovalPause:
 class ApprovalPauseRun:
     turn_id: str
     predecessor_turn_id: str | None = None
+    approved_call: ToolApprovalPause | None = None
 
     @property
     def resumed(self) -> bool:
@@ -68,28 +69,6 @@ def tool_batch_tail(messages):
     if not isinstance(anchor, dict) or anchor.get("role") != "assistant" or not anchor.get("tool_calls"):
         return None, []
     return anchor, messages[index + 1:]
-
-
-def without_checkpoint_tool_pairs(messages, checkpoint_messages):
-    """Keep the authoritative checkpoint's calls and discard projected duplicates."""
-    protected = {call["id"] for call in checkpoint_messages[0]["tool_calls"]}
-    prefix = []
-    for row in messages:
-        result_id = row.get("tool_call_id")
-        if row.get("role") == "tool" and isinstance(result_id, str) and result_id in protected:
-            continue
-        calls = row.get("tool_calls")
-        if row.get("role") == "assistant" and isinstance(calls, list):
-            kept = [
-                call for call in calls
-                if not isinstance(call, dict) or not isinstance(call.get("id"), str) or call["id"] not in protected
-            ]
-            if len(kept) != len(calls):
-                if not kept:
-                    continue
-                row = {**row, "tool_calls": kept}
-        prefix.append(row)
-    return prefix
 
 
 @contextmanager

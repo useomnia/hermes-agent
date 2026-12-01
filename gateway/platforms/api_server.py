@@ -94,13 +94,11 @@ except ImportError:
 
 from tools.tool_pause import (
     ApprovalPauseRun,
-    RESUME_STEERS_METADATA,
     bind_approval_pause_run,
-    without_checkpoint_tool_pairs,
 )
 from gateway.approval_pause import (
-    contains_pause_metadata, parse_approval_checkpoint, parse_approval_resume,
-    parse_approval_resume_steer, parse_pause_ack, transform_approval_output, transform_seeded_approval_outputs,
+    contains_pause_metadata, parse_open_approval, parse_approval_resume,
+    parse_approval_resume_steer, parse_deferred_call_ids, parse_pause_ack, transform_approval_output,
 )
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -144,6 +142,7 @@ logger = logging.getLogger(__name__)
 _OMNIO_DURABLE_APPROVALS_DISABLED_ENV = "OMNIO_TOOL_APPROVAL_DURABLE_DISABLED"
 _OMNIO_APPROVALS_FETCH_TIMEOUT_SECONDS = 5.0
 _OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS = 5.0
+_APPROVAL_PAUSE_ACK_TIMEOUT_SECONDS = 30.0
 _OMNIO_APPROVALS_AGENT_WAIT_TIMEOUT_SECONDS = (
     _OMNIO_APPROVALS_FETCH_TIMEOUT_SECONDS + 1.0
 )
@@ -347,40 +346,54 @@ async def _request_turn_finalize_annotations(
     return [annotation for annotation in annotations if isinstance(annotation, dict)]
 
 
-async def _claim_omnio_dispatch(turn_id: str, run_id: str) -> bool:
-    """Ask Omnia once whether this reserved run may start."""
+async def _request_omnio_turn(turn_id: str, *, run_id: str | None = None):
+    """Claim a run once, or read the current state of a claimed Turn."""
     base_url = os.environ.get("OMNIA_BASE_URL", "").strip().rstrip("/")
     api_token = os.environ.get("OMNIA_API_TOKEN", "").strip()
     if not base_url or not api_token:
-        logger.warning("Omnio dispatch claim is not configured for run=%s", run_id)
-        return False
+        logger.warning("Omnio dispatch authorization is not configured")
+        return None
 
     headers = {"Authorization": f"Bearer {api_token}"}
     bypass = os.environ.get("VERCEL_AUTOMATION_BYPASS_SECRET", "").strip()
     if bypass:
         headers["x-vercel-protection-bypass"] = bypass
-    url = f"{base_url}/api/agents/omnio/turns/{quote(turn_id, safe='')}/execution"
+    url = f"{base_url}/api/agents/omnio/turns/{quote(turn_id, safe='')}"
     timeout = aiohttp.ClientTimeout(total=_OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS)
+    method = "GET"
+    options = {}
+    if run_id is not None:
+        method = "POST"
+        url += "/execution"
+        options["json"] = {"stage": "claim", "run_id": run_id}
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                url, headers=headers, json={"stage": "claim", "run_id": run_id},
-                allow_redirects=False,
-            ) as response:
+            async with session.request(method, url, headers=headers, allow_redirects=False, **options) as response:
                 if not 200 <= response.status < 300:
-                    logger.info("Omnio dispatch claim returned status=%s for run=%s", response.status, run_id)
-                    return False
+                    logger.info("Omnio Turn %s returned status=%s", method, response.status)
+                    return None
                 payload = await response.json()
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-        logger.info("Omnio dispatch claim failed for run=%s (%s)", run_id, type(exc).__name__)
-        return False
+        logger.info("Omnio Turn %s failed (%s)", method, type(exc).__name__)
+        return None
 
     data = payload.get("data") if isinstance(payload, dict) else None
-    return (
-        isinstance(data, dict)
-        and data.get("authorized") is True
-        and data.get("dispatch_fenced") is True
-    )
+    return data if isinstance(data, dict) else None
+
+
+async def _claim_omnio_dispatch(turn_id: str, run_id: str) -> bool:
+    data = await _request_omnio_turn(turn_id, run_id=run_id)
+    return bool(data and data.get("authorized") is True and data.get("dispatch_fenced") is True)
+
+
+async def _claimed_omnio_turn_state(turn_id: str, run_id: str) -> str:
+    data = await _request_omnio_turn(turn_id)
+    turn = data.get("turn") if data else None
+    if not isinstance(turn, dict) or turn.get("id") != turn_id or turn.get("harnessRunId") != run_id:
+        return "unavailable"
+    if turn.get("status") == "cancelling" or turn.get("failureReason") == "cancelled":
+        return "cancelled"
+    return "active" if turn.get("status") == "active" else "unavailable"
 
 
 async def _notify_memory_updated(hook_url: str, payload: Dict[str, Any]) -> None:
@@ -1893,7 +1906,7 @@ class APIServerAdapter(BasePlatformAdapter):
         # Each run serializes steering with its own lifecycle lock so a slow
         # native steer cannot delay unrelated runs.
         self._run_lifecycles: Dict[str, Dict[str, Any]] = {}
-        self._approval_pause_waiters: dict[str, tuple[dict[str, str], asyncio.Future]] = {}
+        self._approval_pause_waiters: dict[str, tuple[dict[str, str], asyncio.Future, asyncio.Lock]] = {}
         self._approval_pause_acks: dict[str, dict[tuple[str, str], str]] = {}
 
         # Stop is cooperative: the executor thread may outlive the HTTP request.
@@ -3846,7 +3859,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "turn_event_log_api_version": TURN_EVENT_LOG_API_VERSION,
             # No-user continuation on /v1/runs (``input: null`` + ``continuation``).
             "turn_continuation_api_version": TURN_CONTINUATION_API_VERSION,
-            "approval_pause_api_version": 2 if self._api_key else None,
+            "approval_pause_api_version": 3 if self._api_key else None,
             "auth": {
                 "type": "bearer",
                 "required": bool(self._api_key),
@@ -4311,20 +4324,39 @@ class APIServerAdapter(BasePlatformAdapter):
             for status in self._run_statuses.values()
         )
 
-    async def _await_approval_pause_ack(self, run_id, emitter, approvals):
-        if run_id in self._stopping_run_ids:
-            return {"outcome": "closed"}
+    async def _await_approval_pause_ack(self, run_id, emitter, approvals, deferred_call_ids):
+        lifecycle = self._run_lifecycles[run_id]
         decision = asyncio.get_running_loop().create_future()
-        self._approval_pause_waiters[run_id] = (approvals, decision)
+        commit_lock = asyncio.Lock()
+        async with lifecycle["lock"]:
+            if run_id in self._stopping_run_ids:
+                return {"outcome": "closed"}
+            lifecycle["pausing"] = True
+            self._approval_pause_waiters[run_id] = (approvals, decision, commit_lock)
+            # A second unresolved attempt in this execution cannot consume its
+            # first acknowledgement again. Leave the call open for settlement.
+            prior = self._approval_pause_acks.get(run_id, {})
+            if any((call_id, approval_id) in prior for call_id, approval_id in approvals.items()):
+                self._approval_pause_waiters.pop(run_id, None)
+                return {"outcome": "unacknowledged"}
+            event = emitter.approval_pause_requested(approvals, deferred_call_ids)
         try:
-            event = emitter.approval_pause_requested(approvals)
             if event is None and not decision.done():
                 return {"outcome": "closed"}
-            return await decision
+            try:
+                return await asyncio.wait_for(asyncio.shield(decision), _APPROVAL_PAUSE_ACK_TIMEOUT_SECONDS)
+            except TimeoutError:
+                # An acknowledgement that won the write fence can finish its
+                # local commit before the timeout becomes terminal.
+                async with commit_lock:
+                    if decision.done():
+                        return decision.result()
+                    decision.cancel()
+                    return {"outcome": "unacknowledged"}
         finally:
             self._approval_pause_waiters.pop(run_id, None)
 
-    async def _check_approval_resume(self, session_id, predecessor_turn_id, resume, steer):
+    async def _check_approval_resume(self, session_id, predecessor_turn_id, resume, steer, deferred_call_ids):
         db = await self._ensure_session_db_async()
         if db is None:
             return web.json_response(
@@ -4333,22 +4365,20 @@ class APIServerAdapter(BasePlatformAdapter):
         from hermes_state import PausedApprovalConflict
 
         try:
-            checkpoint = await asyncio.to_thread(db.get_approval_pause_checkpoint, session_id)
+            call = await asyncio.to_thread(
+                db.get_approval_pause_call, session_id, predecessor_turn_id, resume, steer, deferred_call_ids,
+            )
         except PausedApprovalConflict:
-            checkpoint = None
-        identity = {key: resume[key] for key in ("call_id", "approval_id")}
-        if checkpoint and checkpoint["turn_id"] == predecessor_turn_id and identity in checkpoint["approvals"]:
-            metadata = checkpoint["messages"][0].get("display_metadata") or {}
-            steers = metadata.get(RESUME_STEERS_METADATA, {})
-            if steer is None or steers.get(steer["id"], steer["text"]) == steer["text"]:
-                return None
+            call = None
+        if call is not None:
+            return None
         return web.json_response(
             _openai_error("Approval resume conflicts with the session tail", code="approval_resume_conflict"),
             status=409,
         )
 
     async def _commit_approval_resume(
-        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, steer,
+        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, steer, deferred_call_ids, *, run_id,
     ) -> bool:
         db = await self._ensure_session_db_async()
         if db is None:
@@ -4356,10 +4386,13 @@ class APIServerAdapter(BasePlatformAdapter):
         canonical_output = await asyncio.to_thread(
             transform_approval_output, db, session_id, predecessor_turn_id, resume,
         )
-        return await asyncio.to_thread(
-            db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
-            steer=steer, canonical_output=canonical_output,
-        )
+        async with self._run_admission_lock:
+            if run_id in self._stopping_run_ids:
+                return False
+            return await asyncio.to_thread(
+                db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
+                steer=steer, deferred_call_ids=deferred_call_ids, canonical_output=canonical_output,
+            )
 
     async def _approval_pause_session_error(self, session_id):
         db = await self._ensure_session_db_async()
@@ -4614,9 +4647,7 @@ class APIServerAdapter(BasePlatformAdapter):
         from hermes_state import PausedApprovalConflict
 
         try:
-            checkpoint = await asyncio.to_thread(
-                db.get_approval_pause_checkpoint, session_id, include_resumed=True,
-            )
+            checkpoint = await asyncio.to_thread(db.get_approval_pause_identity, session_id)
         except PausedApprovalConflict:
             return _paused_approval_response()
         if checkpoint is None:
@@ -4703,24 +4734,16 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
 
-        if contains_pause_metadata(messages):
+        if contains_pause_metadata(messages) or {"approval_pause", "open_approval"}.intersection(body):
             return web.json_response(
-                _openai_error("Use the approval_pause field for a paused seed", code="invalid_approval_checkpoint"),
-                status=400,
+                _openai_error("Session seeds must use reconstructed history", code="invalid_messages"), status=400,
             )
-        checkpoint = None
-        if "approval_pause" in body:
-            if not self._api_key:
-                return web.json_response(_openai_error("Approval checkpoints require authentication"), status=403)
-            try:
-                checkpoint = parse_approval_checkpoint(body["approval_pause"])
-                if contains_pause_metadata(checkpoint["messages"], allow_pending_steers=True):
-                    raise ValueError("Checkpoint cannot contain internal pause metadata")
-                messages = without_checkpoint_tool_pairs(messages, checkpoint["messages"])
-            except ValueError as exc:
-                return web.json_response(
-                    _openai_error(str(exc), code="invalid_approval_checkpoint"), status=400,
-                )
+        try:
+            open_approval = parse_open_approval(messages)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="invalid_open_approval"), status=400)
+        if open_approval is not None and not self._api_key:
+            return web.json_response(_openai_error("Open approval seeds require authentication"), status=403)
 
         db = await self._ensure_session_db_async()
         if db is None:
@@ -4738,26 +4761,23 @@ class APIServerAdapter(BasePlatformAdapter):
 
         try:
             seed_fingerprint = None
-            if checkpoint is not None:
-                seed_fingerprint = request_fingerprint({"prefix": messages, "pause": checkpoint})
-            if self._api_key:
-                messages = await asyncio.to_thread(transform_seeded_approval_outputs, messages)
-            if checkpoint is None:
+            if open_approval is not None:
+                seed_fingerprint = request_fingerprint({"messages": messages, "open_approval": open_approval})
+            if open_approval is None:
                 await asyncio.to_thread(db.replace_messages, session_id, messages)
             else:
                 await asyncio.to_thread(
                     db.replace_messages, session_id, messages,
-                    approval_pause=checkpoint, approval_seed_fingerprint=seed_fingerprint,
+                    open_approval=open_approval, approval_seed_fingerprint=seed_fingerprint,
                 )
         except PausedApprovalConflict:
             return _paused_approval_response()
         except (ValueError, TypeError, OverflowError):
-            code = "invalid_approval_checkpoint" if checkpoint is not None else "invalid_messages"
-            return web.json_response(_openai_error("Invalid session seed rows", code=code), status=400)
+            return web.json_response(_openai_error("Invalid session seed rows", code="invalid_messages"), status=400)
         return web.json_response({
             "object": "hermes.session.messages",
             "session_id": session_id,
-            "count": len(messages) + (len(checkpoint["messages"]) if checkpoint else 0),
+            "count": len(messages),
         })
 
     async def _handle_delete_session_messages(self, request: "web.Request") -> "web.Response":
@@ -8059,6 +8079,8 @@ class APIServerAdapter(BasePlatformAdapter):
         async with lifecycle["lock"]:
             if self._run_lifecycles.get(run_id) is not lifecycle or not lifecycle["accepting"]:
                 return "not_found"
+            if lifecycle.get("pausing"):
+                return "pausing"
             task = self._active_run_tasks.get(run_id)
             if task is None or task.done() or run_id in self._stopping_run_ids:
                 return "not_found"
@@ -8141,11 +8163,15 @@ class APIServerAdapter(BasePlatformAdapter):
             return accepted
         lifecycle = self._run_lifecycles.get(run_id)
         if lifecycle is None:
+            if self._run_statuses.get(run_id, {}).get("status") == "paused":
+                return "pausing"
             return "not_found"
         async with lifecycle["lock"]:
             accepted = await self._accepted_steer_outcome(run_id, steer_id)
             if accepted is not None:
                 return accepted
+            if lifecycle.get("pausing"):
+                return "pausing"
             paired_id = steer_id if self._run_statuses.get(run_id, {}).get("approval_pause") else None
             outcome = await self._steer_live_run(run_id, lifecycle, text, mode, steer_id=paired_id)
             if steer_id is not None and outcome in {"redirected", "queued"}:
@@ -8797,6 +8823,7 @@ class APIServerAdapter(BasePlatformAdapter):
         predecessor_turn_id = body.get("predecessor_turn_id")
         pause_enabled = body.get("approval_pause") is True or has_resume
         resume_steer = None
+        deferred_call_ids = None
         if "approval_resume_steer" in body:
             try:
                 if not has_resume:
@@ -8808,7 +8835,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
         if has_resume:
             try:
-                resume = parse_approval_resume(resume)
+                resume = parse_approval_resume(resume, allow_dispatch=True)
+                deferred_call_ids = parse_deferred_call_ids(body.get("deferred_call_ids"))
                 if (
                     "continuation" in body or raw_input is not None
                     or not isinstance(predecessor_turn_id, str)
@@ -9239,7 +9267,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=409,
                 )
             if has_resume and (already_reserved is None or recover_queued_resume):
-                error = await self._check_approval_resume(session_id, predecessor_turn_id, resume, resume_steer)
+                error = await self._check_approval_resume(
+                    session_id, predecessor_turn_id, resume, resume_steer, deferred_call_ids,
+                )
                 if error is not None:
                     return error
             try:
@@ -9843,6 +9873,12 @@ class APIServerAdapter(BasePlatformAdapter):
                         or self._run_statuses[run_id]["status"] in {"cancelled", "stopping"}
                     )
 
+                async def check_claimed_turn() -> bool:
+                    state = await _claimed_omnio_turn_state(turn_id, run_id)
+                    if state == "cancelled":
+                        self._interrupt_run(run_id, "Omnia recorded Turn Stop")
+                    return state == "active" and not stopping()
+
                 dispatch_authorized = True
                 if pause_run is not None and not stopping():
                     # Persist the single attempt before spending the remote claim.
@@ -9858,11 +9894,14 @@ class APIServerAdapter(BasePlatformAdapter):
                             )
                             return
                         dispatch_authorized = await _claim_omnio_dispatch(turn_id, run_id)
+                        if dispatch_authorized and not stopping():
+                            dispatch_authorized = await check_claimed_turn()
 
                 resume_conflict = False
                 if has_resume and dispatch_authorized and not stopping():
                     resumed = await self._commit_approval_resume(
-                        session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint, resume_steer,
+                        session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint,
+                        resume_steer, deferred_call_ids, run_id=run_id,
                     )
                     if resumed:
                         conversation_history = await self._conversation_history_for_session(session_id)
@@ -10234,10 +10273,20 @@ class APIServerAdapter(BasePlatformAdapter):
                         }
                         return r, u
 
+                if pause_run is not None and not stopping():
+                    if not await check_claimed_turn() and not stopping():
+                        await _fail_before_execution(
+                            "Omnia did not authorize this run to start", "approval_dispatch_not_authorized",
+                        )
+                        return
+
                 execution_history = conversation_history
                 run_pause = pause_run
                 no_user = continuation
                 while True:
+                    if pause_run is not None and stopping():
+                        result = {"interrupted": True}
+                        break
                     result, usage = await self._run_in_executor_tracked(
                         lambda: _run_sync(execution_history, run_pause, no_user),
                     )
@@ -10248,14 +10297,34 @@ class APIServerAdapter(BasePlatformAdapter):
                     _close_text_item()
                     _close_reasoning_item()
                     parked_for_owner = True
-                    ack = await self._await_approval_pause_ack(run_id, emitter, approvals)
+                    for call in result["approval_replay_calls"]:
+                        call_id, function = call["id"], call["function"]
+                        if call_id not in started_tool_calls:
+                            _emit_tool_start(call_id, function["name"], {}, False)
+                        try:
+                            arguments = json.loads(function["arguments"])
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(arguments, dict):
+                            emitter.omnio_event(
+                                "response.omnio.pending_call",
+                                tool_call_id=call_id,
+                                tool=function["name"],
+                                arguments=arguments,
+                                approval_pause=True,
+                            )
+                    ack = await self._await_approval_pause_ack(run_id, emitter, approvals, result["deferred_call_ids"])
                     if ack["outcome"] == "closed" or run_id in self._stopping_run_ids:
                         result = {**result, "approval_pauses": {}, "interrupted": True}
                         break
-                    if ack["outcome"] == "paused":
+                    if ack["outcome"] in {"paused", "unacknowledged"}:
                         break
+                    lifecycle = self._run_lifecycles[run_id]
+                    async with lifecycle["lock"]:
+                        lifecycle["pausing"] = False
                     parked_for_owner = False
-                    _emit_tool_end(ack["call_id"], "")
+                    if "output" in ack:
+                        _emit_tool_end(ack["call_id"], "")
                     agent._paused_tool_call_ids = set()
                     execution_history = await self._conversation_history_for_session(session_id)
                     run_pause = ApprovalPauseRun(turn_id, turn_id)
@@ -10320,16 +10389,21 @@ class APIServerAdapter(BasePlatformAdapter):
                         )
 
                 approval_pauses = result.get("approval_pauses", {}) if isinstance(result, dict) else {}
-                if approval_pauses:
+                if approval_pauses and not stopping():
                     _close_open_tool_calls(agent)
                     _close_text_item()
                     _close_reasoning_item()
                     await _drain_annotation_tasks()
+                    unacknowledged = ack["outcome"] == "unacknowledged"
                     self._set_run_status(
                         run_id, "paused", approvals=approval_pauses,
                         last_event="run.paused", completed_at=time.time(),
+                        **({"failure_reason": "pause_unacknowledged"} if unacknowledged else {}),
                     )
-                    emitter.response_paused(approval_pauses)
+                    if unacknowledged:
+                        emitter.approval_pause_unacknowledged(approval_pauses)
+                    else:
+                        emitter.response_paused(approval_pauses)
                     _legacy_terminal("run.paused", approvals=approval_pauses)
                     return
 
@@ -11330,8 +11404,9 @@ class APIServerAdapter(BasePlatformAdapter):
             or waiting[0].get(ack["call_id"]) != ack["approval_id"]
         ):
             return _approval_pause_ack_conflict()
+        resolution = None
         if ack["outcome"] == "decided":
-            resolution = {key: ack[key] for key in ("approval_id", "call_id", "output")}
+            resolution = {key: value for key, value in ack.items() if key != "outcome"}
             db = await self._ensure_session_db_async()
             turn_id = status["turn_id"]
             if db is None:
@@ -11339,14 +11414,17 @@ class APIServerAdapter(BasePlatformAdapter):
             canonical_output = await asyncio.to_thread(
                 transform_approval_output, db, status["session_id"], turn_id, resolution,
             )
-            if not await asyncio.to_thread(
+        async with waiting[2]:
+            if waiting[1].done():
+                return _approval_pause_ack_conflict()
+            if resolution is not None and not await asyncio.to_thread(
                 db.complete_approval_pause, status["session_id"], turn_id, turn_id,
                 resolution, digest, continue_parent=True, canonical_output=canonical_output,
             ):
                 return _approval_pause_ack_conflict()
-        self._approval_pause_acks.setdefault(run_id, {})[key] = digest
-        if not waiting[1].done():
-            waiting[1].set_result(ack)
+            self._approval_pause_acks.setdefault(run_id, {})[key] = digest
+            if not waiting[1].done():
+                waiting[1].set_result(ack)
         return web.json_response({"status": "accepted"})
 
     @_admit_api_control_request
@@ -11477,7 +11555,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     ),
                     status=409,
                 )
-            if noted == "not_found" or not text:
+            if noted in {"not_found", "pausing"} or not text:
                 return self._steer_outcome_response(run_id, noted)
         outcome = await self._steer_run_off_loop(run_id, text, mode, steer_id=steer_id)
         return self._steer_outcome_response(run_id, outcome)
@@ -11536,6 +11614,11 @@ class APIServerAdapter(BasePlatformAdapter):
     def _steer_outcome_response(run_id: str, outcome: str) -> "web.Response":
         if outcome in {"redirected", "queued"}:
             return web.json_response({"status": outcome})
+        if outcome == "pausing":
+            return web.json_response(
+                _openai_error("Run is pausing. Retry steering through Omnia.", code="run_pausing"),
+                status=409,
+            )
         if outcome == "not_found":
             return web.json_response(
                 _openai_error(f"Run not found: {run_id}", code="run_not_found"),

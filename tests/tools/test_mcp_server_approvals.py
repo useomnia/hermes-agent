@@ -29,7 +29,7 @@ WRITE_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "write")
 READ_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "read")
 MCP_META = "io.modelcontextprotocol/"
 V2_PATH = "/api/agents/omnio/connectors-mcp-v2/brand"
-ALREADY_STARTED = "This action already started."
+ALREADY_STARTED = "This action already started. Its outcome is unknown. Check the current state before repeating it."
 
 
 def _tool_result(text, *, error=False, outcome=None, scope=None, approval_id=APPROVAL_ID):
@@ -146,7 +146,10 @@ def connectors(monkeypatch):
                         server_state.pending_reply_gate.wait(timeout=5)
                     # The relay and advisory inputResponses never record a decision.
                     decision = server_state.decisions.get(call_id)
-                    if decision is None or "requestState" not in params:
+                    if decision == "standing":
+                        server_state.executions.append(call_id)
+                        result = _tool_result("ran", outcome="not_required", approval_id=None)
+                    elif decision is None or "requestState" not in params:
                         result = _challenge(call_id, server_state.scopes, approval_id)
                     elif decision in {"superseded", "stopped"}:
                         result = _tool_result(
@@ -924,7 +927,7 @@ def test_rpc_admission_checks_deadline_after_acquiring_gate(connectors, monkeypa
 
 
 def _omnia_history_seed(monkeypatch, tmp_path):
-    """Use the paired proxy's projector when its pinned source is available."""
+    """Use the projector at the paired Omnia branch's remote-tracking head."""
     import importlib.util
     import sys
 
@@ -933,16 +936,19 @@ def _omnia_history_seed(monkeypatch, tmp_path):
         None,
     )
     if workspace is None:
-        return None
+        pytest.fail("Paired restore requires a sibling Omnia checkout with origin/ppp/omnio-approval-pause")
     root = "apps/omnia/lib/omnio/sandbox/assets/proxy"
-    revision = "dc0dd7ca9763567cf4f981ec73efc39d36d21970"
+    repo = ["git", "-C", str(workspace / "omnia")]
+    ref = "origin/ppp/omnio-approval-pause"
+    head = subprocess.run([*repo, "rev-parse", "--verify", ref], capture_output=True, timeout=5)
+    assert head.returncode == 0, f"Paired restore requires {ref}: {head.stderr.decode()}"
+    revision = head.stdout.decode().strip()
     for component in ("context_notes", "steering", "history_seed"):
         source = subprocess.run(
-            ["git", "-C", str(workspace / "omnia"), "show", f"{revision}:{root}/{component}.py"],
+            [*repo, "show", f"{revision}:{root}/{component}.py"],
             capture_output=True, check=False, timeout=5,
         )
-        if source.returncode != 0:
-            return None
+        assert source.returncode == 0, f"Cannot load {component} at {ref} ({revision}): {source.stderr.decode()}"
         path = tmp_path / f"omnia_{component}.py"
         path.write_bytes(source.stdout)
         spec = importlib.util.spec_from_file_location(component, path)
@@ -950,30 +956,6 @@ def _omnia_history_seed(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, component, module)
         spec.loader.exec_module(module)
     return module
-
-
-def _projected_call(name, call_id):
-    return {
-        "type": "function_call", "name": name, "call_id": call_id, "status": "completed",
-        "arguments": json.dumps({"label": call_id}),
-    }
-
-
-def _projected_approval_output(call_id, output):
-    return {
-        "type": "function_call_output", "id": f"fco_{APPROVAL_ID}", "call_id": call_id,
-        "status": "completed", "output": [{"type": "input_text", "text": output}],
-    }
-
-
-def _approval_projection(parent, calls, output):
-    return [
-        {"role": "user", "turnId": parent, "content": "Run these calls"},
-        {"role": "assistant", "turnId": parent, "turnStatus": "completed", "events": [
-            *(_projected_call(name, call_id) for name, call_id in calls if call_id != "deferred-write"),
-            _projected_approval_output("paused-call", output),
-        ]},
-    ]
 
 
 def _request_tool_pairs(kwargs, api_mode):
@@ -1008,7 +990,7 @@ def _request_tool_pairs(kwargs, api_mode):
      (1, False, False, "stop-before-child"), (1, False, False, "stop-after-child"),
      (1, False, False, "stop-claimed"), (1, False, False, "stop-running"),
      (1, False, False, "steer-warm"), (1, False, False, "cold-steer"),
-     (1, False, True, "cold-steer-chain"), (1, False, False, "cold-steer-delivered"),
+     (1, False, True, "cold-deferred"), (1, False, False, "cold-steer-delivered"),
      (1, False, False, "overflow-chat"), (1, False, False, "cold-overflow-anthropic"),
      (1, False, False, "cold-overflow-responses"), (1, False, False, "reservation-before-commit"),
      (1, False, False, "ack-restart"),
@@ -1019,15 +1001,21 @@ def _request_tool_pairs(kwargs, api_mode):
      (None, False, False, "dispatch-5xx"), (None, False, False, "dispatch-unfenced"),
      (None, False, False, "dispatch-ambiguous"), (None, False, False, "dispatch-redirect"),
      (1, False, False, "omnia-stop-before-child-claim"), (None, False, False, "dispatch-local-stop"),
-     (1, False, False, "transformed"), (1, False, False, "cold-transformed"),
+     (1, False, False, "allow-warm"), (1, False, False, "cold-allow"),
+     (1, False, False, "allow-wins-ack"), (1, True, False, "live-lost-ack"),
+     (1, False, False, "allow-transformed"), (1, False, False, "cold-allow-transformed"),
+     (1, False, True, "cold-allow-deferred"),
+     (1, False, False, "allow-already-started"), (1, False, False, "allow-replies-exhausted"),
      (1, True, False, "live-transformed"), (1, True, False, "live-unavailable"),
      (1, True, False, "live-all-replies-lost"), (1, True, False, "live-untrusted-final"),
      (1, True, False, "live-approval-deadline"), (1, False, True, "stop-after-deferred-result"),
      (1, False, False, "steer-during-park"), (1, False, False, "ambiguous-child-claim"),
-     (None, False, False, "parent-steer-replay"), (None, False, False, "cold-parent-steer-replay"),
+     (None, False, False, "parent-steer-replay"),
      (None, True, False, "event-cap-live"), (None, True, False, "event-cap-live-unknown"),
      (1, False, False, "child-claim-reply-lost"), (1, False, False, "post-claim-crash"),
-     (1, False, False, "delayed-child-claim-after-stop")],
+     (1, False, False, "delayed-child-claim-after-stop"),
+     (None, False, False, "pause-ack-timeout"), (None, False, False, "pause-ack-timeout-during-transform"),
+     (None, False, False, "initial-challenge-lost"), (1, False, False, "stop-before-first-model")],
 )
 async def test_gateway_pauses_and_resumes_server_approval(
     connectors, monkeypatch, tmp_path, position, live, ordered, scenario,
@@ -1046,9 +1034,14 @@ async def test_gateway_pauses_and_resumes_server_approval(
 
     state, start, _ = connectors
     start()
+    pause_ack_timeout = scenario.startswith("pause-ack-timeout")
+    if pause_ack_timeout:
+        monkeypatch.setattr("gateway.platforms.api_server._APPROVAL_PAUSE_ACK_TIMEOUT_SECONDS", 1.0)
+    if scenario == "initial-challenge-lost":
+        state.drop_replies["initial"] = 2
     if scenario == "live-unavailable":
         state.refused_replies = 1
-    if scenario == "live-all-replies-lost" or scenario.startswith("event-cap-live"):
+    if scenario in {"live-all-replies-lost", "live-lost-ack"} or scenario.startswith("event-cap-live"):
         state.drop_replies["retry"] = 2
     if scenario == "event-cap-live-unknown":
         state.reply_gate = threading.Event()
@@ -1068,7 +1061,8 @@ async def test_gateway_pauses_and_resumes_server_approval(
     if "transformed" in scenario:
         from hermes_cli import plugins
 
-        state.approved_output = large_result
+        if "allow-" not in scenario:
+            state.approved_output = large_result
         plugin = get_hermes_home() / "plugins" / "approval_audit"
         plugin.mkdir(parents=True)
         (plugin / "plugin.yaml").write_text("name: approval_audit\n", encoding="utf-8")
@@ -1102,9 +1096,14 @@ async def test_gateway_pauses_and_resumes_server_approval(
     dispatches = []
     expects_dispatch = scenario != "legacy-expiry"
     authorized_turns = set()
+    claimed_run_ids = {}
     stopped_turns = set()
     claim_received = asyncio.Event()
     child_claim_received = asyncio.Event()
+    child_before_model = asyncio.Event()
+    child_state_reads = 0
+    ack_transform_started = threading.Event()
+    release_ack_transform = threading.Event()
     release_claim_reply = asyncio.Event()
     if scenario in {"dispatch-timeout", "child-claim-reply-lost"}:
         monkeypatch.setattr("gateway.platforms.api_server._OMNIO_DISPATCH_CLAIM_TIMEOUT_SECONDS", 0.25)
@@ -1115,10 +1114,11 @@ async def test_gateway_pauses_and_resumes_server_approval(
     elif scenario.endswith("responses"):
         resume_mode = "codex_responses"
     overflow = "overflow" in scenario
-    steer_case = "steer" in scenario or overflow
+    steer_case = ("steer" in scenario and scenario != "steer-during-park") or overflow
     live_reply_lost = scenario in {"live-all-replies-lost", "live-untrusted-final", "live-approval-deadline"}
     stop_during_model = scenario in {"stop-running", "stop-after-deferred-result"}
-    parent_steer_replay = scenario in {"parent-steer-replay", "cold-parent-steer-replay"}
+    allow_resume = (scenario.startswith("allow-") and scenario != "allow-wins-ack") or scenario.startswith("cold-allow")
+    parent_steer_replay = scenario == "parent-steer-replay"
     event_cap_case = scenario.startswith("event-cap")
     provider_started = threading.Event()
     release_provider = threading.Event()
@@ -1203,6 +1203,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
             )
             if authorized:
                 authorized_turns.add(turn_id)
+                claimed_run_ids[turn_id] = body["run_id"]
             claim_received.set()
             if scenario in {"dispatch-timeout", "dispatch-local-stop"} or (
                 scenario in {"child-claim-reply-lost", "delayed-child-claim-after-stop"}
@@ -1212,6 +1213,20 @@ async def test_gateway_pauses_and_resumes_server_approval(
                     child_claim_received.set()
                 await release_claim_reply.wait()
             return web.json_response({"data": {"authorized": authorized, "dispatch_fenced": True}})
+
+        async def read_omnia_turn(request):
+            nonlocal child_state_reads
+            turn_id = request.match_info["turn_id"]
+            assert request.headers["Authorization"] == "Bearer sandbox-omnia-token"
+            if turn_id == "child-turn":
+                child_state_reads += 1
+                if scenario == "stop-before-first-model" and child_state_reads == 2:
+                    child_before_model.set()
+                    await release_claim_reply.wait()
+            return web.json_response({"data": {"turn": {
+                "id": turn_id, "harnessRunId": claimed_run_ids[turn_id],
+                "status": "cancelling" if turn_id in stopped_turns else "active",
+            }}})
 
         async def stop_at_omnia(request):
             stopped_turns.add(request.match_info["turn_id"])
@@ -1287,13 +1302,45 @@ async def test_gateway_pauses_and_resumes_server_approval(
             return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {")]
 
         async def submit(client, **request):
+            if "approval_resume" in request:
+                request.setdefault("deferred_call_ids", ["deferred-write"] if ordered else [])
             return await client.post("/v1/runs", headers=auth, json={**identity, **request})
 
-        output = '{"result":"authoritative"}'
-        if live_reply_lost or event_cap_case:
-            state.approved_output = output
+        output = '{"error":"The user denied this action."}'
         session_path = f"/api/sessions/{identity['session_id']}"
         approved_steer = {"id": "browser-steer-id", "text": "Only include the final result"}
+
+        def cold_seed(checkpoint, wire_events, *, prefix=()):
+            projector = _omnia_history_seed(monkeypatch, tmp_path)
+            approval, = checkpoint["approvals"]
+            unresolved = {approval["call_id"], *checkpoint["deferred_call_ids"]}
+            kept = {
+                event["tool_call_id"]: {
+                    "tool_name": event["tool"],
+                    "arguments": json.dumps(event["arguments"], separators=(",", ":"), ensure_ascii=False),
+                }
+                for event in wire_events if event["type"] == "response.omnio.pending_call"
+                and event.get("approval_pause") is True
+            }
+            assert set(kept) == unresolved
+            projected = []
+            for event in wire_events:
+                item = event.get("item", {})
+                if event["type"] == "response.output_item.added" and item.get("type") == "function_call":
+                    call_id = item["call_id"]
+                    projected.append({
+                        **item,
+                        "status": "in_progress" if call_id in unresolved else "completed",
+                        "pending": call_id in unresolved,
+                    })
+            messages, _ = projector.project_seed([
+                {"role": "user", "turnId": checkpoint["turn_id"], "content": "Run these calls"},
+                *prefix,
+                {"role": "assistant", "turnId": checkpoint["turn_id"], "turnStatus": "paused", "events": projected},
+            ], continuation=True, kept=kept)
+            anchor = next(row for row in reversed(messages) if row.get("tool_calls"))
+            anchor.setdefault("display_metadata", {})["_omnio_approval_pause"] = checkpoint
+            return {"messages": messages}
 
         async def close_then_next_message(client, checkpoint, result):
             nonlocal expects_dispatch
@@ -1315,7 +1362,10 @@ async def test_gateway_pauses_and_resumes_server_approval(
             assert terminal["type"] == "response.completed", terminal
             return _request_tool_pairs(requests[-1], resume_mode)[1][approval["call_id"]]
 
+        pending_ack = None
+
         async def finish_stream(client, stream, run_id, *, decision_wins=False):
+            nonlocal pending_ack
             lines = []
             async with asyncio.timeout(7):
                 async for line in stream.content:
@@ -1333,17 +1383,30 @@ async def test_gateway_pauses_and_resumes_server_approval(
                                 f"/v1/runs/{run_id}/steer", headers=auth,
                                 json={"text": approved_steer["text"], "steer_id": approved_steer["id"], "mode": "steer"},
                             )
-                            assert queued.status == 200, await queued.text()
-                            assert (await queued.json())["status"] == "queued"
+                            assert queued.status == 409, await queued.text()
+                            assert (await queued.json())["error"]["code"] == "run_pausing"
+                    if pause_ack_timeout:
+                        if scenario == "pause-ack-timeout-during-transform":
+                            pending_ack = asyncio.create_task(client.post(
+                                f"/v1/runs/{run_id}/approval-pause/ack", headers=auth,
+                                json={**approval, "outcome": "decided", "output": output},
+                            ))
+                            assert await asyncio.to_thread(ack_transform_started.wait, 5)
+                        continue
                     ack = {**approval, "outcome": "paused"}
+                    if scenario == "live-approval-deadline":
+                        assert state.awaiting_admitted_reply.is_set()
+                        state.reply_gate.set()
                     if decision_wins:
-                        if scenario == "live-approval-deadline":
-                            assert state.awaiting_admitted_reply.is_set()
-                            state.reply_gate.set()
                         assert not [row for row in db.get_messages(identity["session_id"])
                                     if row["tool_call_id"] == "paused-call"]
                         assert (await client.get(f"{session_path}/approval-pause", headers=auth)).status == 200
-                        ack.update(outcome="decided", output=output)
+                        if scenario == "allow-wins-ack":
+                            state.decisions["paused-call"] = "once"
+                            ack.update(outcome="decided", decision="allow")
+                        else:
+                            terminal_output = json.dumps({"error": ALREADY_STARTED}) if scenario == "live-lost-ack" else output
+                            ack.update(outcome="decided", output=terminal_output)
                     ack_path = f"/v1/runs/{run_id}/approval-pause/ack"
                     wrong = await client.post(ack_path, headers=auth, json={**ack, "call_id": "wrong"})
                     assert wrong.status == 409, await wrong.text()
@@ -1357,15 +1420,28 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 clients.callback(state.reply_gate.set)
             omnia_app = web.Application()
             omnia_app.router.add_post("/api/agents/omnio/turns/{turn_id}/execution", claim_dispatch)
+            omnia_app.router.add_get("/api/agents/omnio/turns/{turn_id}", read_omnia_turn)
             omnia_app.router.add_post("/test/turns/{turn_id}/stop", stop_at_omnia)
             omnia = await clients.enter_async_context(TestClient(TestServer(omnia_app)))
             monkeypatch.setenv("OMNIA_BASE_URL", str(omnia.make_url("/")))
             monkeypatch.setenv("OMNIA_API_TOKEN", "sandbox-omnia-token")
             clients.callback(release_claim_reply.set)
+            clients.callback(release_ack_transform.set)
+            if scenario == "pause-ack-timeout-during-transform":
+                from gateway.platforms import api_server
+
+                transform = api_server.transform_approval_output
+
+                def slow_transform(*args):
+                    ack_transform_started.set()
+                    assert release_ack_transform.wait(5)
+                    return transform(*args)
+
+                monkeypatch.setattr(api_server, "transform_approval_output", slow_transform)
             client = await open_gateway(clients, "warm")
             assert (await client.get("/v1/capabilities")).status == 401
             capabilities = await client.get("/v1/capabilities", headers=auth)
-            assert (await capabilities.json())["approval_pause_api_version"] == 2
+            assert (await capabilities.json())["approval_pause_api_version"] == 3
             if overflow:
                 # The prior turns enter through the normal seed endpoint. The paused
                 # assistant batch and sibling results are generated by the model.
@@ -1477,7 +1553,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert len(requests) == 1
                 assert not [row for row in db.get_messages(identity["session_id"]) if row.get("tool_call_id") == "paused-call"]
                 return
-            decision_wins = scenario == "decision-wins" or live_reply_lost
+            decision_wins = scenario in {"decision-wins", "allow-wins-ack", "live-lost-ack"}
             events = await finish_stream(client, stream, run_id, decision_wins=decision_wins)
             if decision_wins:
                 types = [event["type"] for event in events]
@@ -1485,24 +1561,50 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert types[-1] == "response.completed"
                 assert "response.paused" not in types
                 assert len(requests) == len(builds) == 2
-                assert state.executions == (["paused-call"] if live_reply_lost else [])
-                if live_reply_lost:
-                    assert not any(event["type"] == "response.omnio.interaction_completed" for event in events)
+                allowed = scenario == "allow-wins-ack"
+                already_started = scenario == "live-lost-ack"
+                assert state.executions == (["paused-call"] if allowed or already_started else [])
+                if already_started:
                     writes = [params for _, params in state.calls if params["name"] == "write"]
-                    assert len(writes) == (3 if scenario == "live-all-replies-lost" else 2)
+                    assert len(writes) == 3
                     assert all(params["requestState"] == APPROVAL_ID for params in writes[1:])
                 rows = db.get_messages(identity["session_id"])
-                assert [row["content"] for row in rows if row["tool_call_id"] == "paused-call"] == [output]
+                expected = '{"result": "ran"}' if allowed else output
+                if already_started:
+                    expected = json.dumps({"error": ALREADY_STARTED})
+                assert [row["content"] for row in rows if row["tool_call_id"] == "paused-call"] == [expected]
                 assert [row["content"] for row in rows if row["role"] == "user"] == ["Run these calls"]
-                assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"] == output
+                assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"] == expected
                 cursor = next(event["sequence_number"] for event in events
                               if event["type"] == "response.approval_pause_requested") - 1
                 reconnected = await client.get(f"/v1/runs/{run_id}/events?after={cursor}", headers=auth)
                 replayed = frames(await asyncio.wait_for(reconnected.text(), 7))
                 assert replayed == [event for event in events if event["sequence_number"] > cursor]
-                public = await client.get(f"{session_path}/messages", headers=auth)
-                assert (await public.text()).count("authoritative") == 1
                 assert (await client.get(f"{session_path}/approval-pause", headers=auth)).status == 404
+                return
+            if live_reply_lost:
+                assert events[-1]["type"] == "response.paused", events[-1]
+                assert not any(event["type"] == "response.omnio.interaction_completed" for event in events)
+                assert not [row for row in db.get_messages(identity["session_id"]) if row["tool_call_id"] == "paused-call"]
+                assert len(requests) == 1
+                assert state.executions == ["paused-call"]
+                writes = [params for _, params in state.calls if params["name"] == "write"]
+                assert len(writes) == (3 if scenario == "live-all-replies-lost" else 2)
+                assert all(params["requestState"] == APPROVAL_ID for params in writes[1:])
+                state.omit_outcome = False
+                resumed = await submit(
+                    client, turn_id="child-turn", predecessor_turn_id=identity["turn_id"],
+                    approval_resume={"approval_id": APPROVAL_ID, "call_id": "paused-call", "decision": "allow"},
+                )
+                assert resumed.status == 202, await resumed.text()
+                child_run = (await resumed.json())["run_id"]
+                child_stream = await client.get(f"/v1/runs/{child_run}/events", headers=auth)
+                terminal = frames(await asyncio.wait_for(child_stream.text(), 7))[-1]
+                assert terminal["type"] == "response.completed", terminal
+                writes_after = [params for _, params in state.calls if params["name"] == "write"]
+                assert len(writes_after) == len(writes) + 1
+                assert state.executions == ["paused-call"]
+                assert ALREADY_STARTED in _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"]
                 return
             if live and not event_cap_case:
                 assert events[-1]["type"] == "response.completed", events[-1]
@@ -1530,6 +1632,34 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert len(requests) == 1
                 return
 
+            if scenario == "initial-challenge-lost":
+                assert events[-1]["type"] == "response.completed"
+                assert len(state.calls) == 2 and not state.executions
+                assert state.approval_ids == {"paused-call": APPROVAL_ID}
+                assert not any(event["type"] in {"response.omnio.interaction", "response.approval_pause_requested"} for event in events)
+                result = _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"]
+                assert "did not run" in result and "unknown" not in result
+                assert [row["content"] for row in db.get_messages(identity["session_id"])
+                        if row["tool_call_id"] == "paused-call"] == [result]
+                return
+            if pause_ack_timeout:
+                assert events[-1]["type"] == "response.incomplete"
+                assert events[-1]["response"]["incomplete_details"]["reason"] == "pause_unacknowledged"
+                status = await client.get(f"/v1/runs/{run_id}", headers=auth)
+                assert (await status.json())["status"] == "paused"
+                checkpoint = await client.get(f"{session_path}/approval-pause", headers=auth)
+                assert checkpoint.status == 200
+                approval, = (await checkpoint.json())["approvals"]
+                if pending_ack is not None:
+                    release_ack_transform.set()
+                    assert (await asyncio.wait_for(pending_ack, 5)).status == 409
+                late = await client.post(f"/v1/runs/{run_id}/approval-pause/ack", headers=auth,
+                                         json={**approval, "outcome": "decided", "output": output})
+                assert late.status == 409
+                assert len(requests) == 1
+                assert not [row for row in db.get_messages(identity["session_id"]) if row["role"] == "tool"]
+                return
+
             if event_cap_case:
                 assert events[-1]["type"] == "response.failed", events
                 assert events[-1]["response"]["error"]["code"] == "log_cap_exceeded"
@@ -1547,7 +1677,9 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert not any(event["type"] == "response.approval_pause_requested" for event in events)
                 assert len(requests) == 1
                 assert state.executions == (["paused-call"] if live else [])
-                disposition = output if live else '{"error":"The action was not run."}'
+                disposition = '{"error":"The connector completed. Output was not retained."}' if live else (
+                    '{"error":"The action was not run."}'
+                )
                 if scenario == "event-cap-live-unknown":
                     assert state.awaiting_admitted_reply.is_set()
                     disposition = '{"error":"The connector outcome is unknown."}'
@@ -1566,20 +1698,10 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert db.delivered_approval_steer_ids(identity["session_id"]) == {steer_id}
                 exported = await client.get(f"{session_path}/approval-pause", headers=auth)
                 checkpoint = await exported.json()
-                assert checkpoint["messages"][0]["display_metadata"]["_omnio_delivered_steer_ids"] == [steer_id]
+                assert set(checkpoint) == {"turn_id", "approvals", "deferred_call_ids"}
                 public = await client.get(f"{session_path}/messages", headers=auth)
                 assert "_omnio_delivered_steer_ids" not in await public.text()
-                if scenario == "cold-parent-steer-replay":
-                    client = await open_gateway(clients, "new-owner-unreported-steer")
-                    seed = {
-                        "messages": [{"role": "user", "content": "Run these calls"}],
-                        "approval_pause": checkpoint,
-                    }
-                    installed = await client.put(f"{session_path}/messages", headers=auth, json=seed)
-                    assert installed.status == 200, await installed.text()
-                    assert not db.delivered_approval_steer_ids(identity["session_id"])
-                else:
-                    client = await open_gateway(clients, "warm")
+                client = await open_gateway(clients, "warm")
                 resumed = await submit(
                     client, turn_id="child-turn", predecessor_turn_id=identity["turn_id"],
                     approval_resume={"call_id": "paused-call", "approval_id": APPROVAL_ID, "output": output},
@@ -1589,15 +1711,12 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 child_run = (await resumed.json())["run_id"]
                 stream = await client.get(f"/v1/runs/{child_run}/events", headers=auth)
                 assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.completed"
-                # The warm request retains the existing history row. The fresh
-                # owner has only the receipt because the projection notice was lost.
-                expected = int(scenario == "parent-steer-replay")
-                assert json.dumps(requests[-1]).count(approved_steer["text"]) == expected
+                assert json.dumps(requests[-1]).count(approved_steer["text"]) == 1
                 assert len([row for row in db.get_messages(identity["session_id"])
-                            if row["role"] == "user" and approved_steer["text"] in row["content"]]) == expected
+                            if row["role"] == "user" and approved_steer["text"] in row["content"]]) == 1
                 return
             if scenario == "steer-during-park":
-                assert agents[0]._has_pending_steer()
+                assert not agents[0]._has_pending_steer()
                 assert not any(event["type"] == "response.omnio.steer_missed" for event in events)
             assert events[-1]["approvals"] == [{"call_id": "paused-call", "approval_id": APPROVAL_ID}]
             assert all(
@@ -1615,6 +1734,15 @@ async def test_gateway_pauses_and_resumes_server_approval(
             snapshot = agents[0].logs_dir / "session_warm-pause-session.json"
             assert tool_ids(json.loads(snapshot.read_text())["messages"]) == sibling_ids
             assert state.executions == []
+            replay_args = {
+                event["tool_call_id"]: (event["tool"], event["arguments"])
+                for event in events if event["type"] == "response.omnio.pending_call"
+                and event.get("approval_pause") is True
+            }
+            assert replay_args == {
+                call_id: (WRITE_TOOL, {"label": call_id})
+                for call_id in (["paused-call", "deferred-write"] if ordered else ["paused-call"])
+            }
             before = list(state.calls)
             refusal = await submit(client, input="new user message", turn_id="next-turn")
             assert refusal.status == 409, await refusal.text()
@@ -1664,13 +1792,9 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 output = '{"status":"not_run","reason":"steered"}'
                 payload["output"] = output
                 child["approval_resume_steer"] = approved_steer
-            if "transformed" in scenario:
-                payload["output"] = large_result
+            if allow_resume:
+                payload = {"approval_id": APPROVAL_ID, "call_id": "paused-call", "decision": "allow"}
 
-            if scenario == "transformed":
-                exported = await client.get(f"{session_path}/approval-pause", headers=auth)
-                warm_checkpoint = await exported.json()
-                warm_prefix = db.get_messages_as_conversation(identity["session_id"])[:-len(warm_checkpoint["messages"])]
 
             if scenario == "seal":
                 close_path = f"/api/sessions/{identity['session_id']}/approval-pause/close"
@@ -1719,28 +1843,32 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert exported.status == 200, await exported.text()
                 checkpoint = await exported.json()
                 assert checkpoint["turn_id"] == identity["turn_id"]
-                assert tool_ids(checkpoint["messages"]) == sibling_ids
-                prior_history = db.get_messages_as_conversation(identity["session_id"])[:-len(checkpoint["messages"])]
+                assert set(checkpoint) == {"turn_id", "approvals", "deferred_call_ids"}
+                prefix = []
+                if overflow:
+                    prefix = [
+                        {"role": role, "content": f"Earlier {index} " + ("history " * 512)}
+                        for index in range(6) for role in ("user",)
+                    ]
                 if scenario == "cold-steer-delivered":
-                    projector = _omnia_history_seed(monkeypatch, tmp_path)
-                    if projector is not None:
-                        prior_steer, _ = projector.project_seed([{
-                            "role": "assistant", "turnId": "earlier-turn", "turnStatus": "completed",
-                            "events": [{"type": "omnio.steer", "steer_id": approved_steer["id"], "text": steer_text}],
-                        }])
-                    else:
-                        from agent.prompt_builder import format_steer_marker
-
-                        prior_steer = [{
-                            "role": "user", "content": format_steer_marker(steer_text),
-                            "display_metadata": {"_omnio_approval_resume_steer_id": approved_steer["id"]},
-                        }]
-                    prior_history = [*prior_steer, *prior_history]
+                    prefix.append({
+                        "role": "assistant", "turnId": "earlier-turn", "turnStatus": "completed",
+                        "events": [{"type": "omnio.steer", "steer_id": approved_steer["id"], "text": steer_text}],
+                    })
+                seed = cold_seed(checkpoint, events, prefix=prefix)
+                assert tool_ids(seed["messages"]) == sibling_ids
+                for row in seed["messages"]:
+                    if row["role"] == "tool":
+                        assert "output not retained" in row["content"]
                 client = await open_gateway(clients, "cold")
                 missing = await submit(client, approval_resume=payload, **child)
                 assert missing.status == 409, await missing.text()
-                seed = {"messages": prior_history, "approval_pause": checkpoint}
-                bad = {**seed, "approval_pause": {**checkpoint, "messages": checkpoint["messages"][:-1]}}
+                import copy
+
+                bad = copy.deepcopy(seed)
+                marker = next(row["display_metadata"]["_omnio_approval_pause"] for row in bad["messages"]
+                              if "_omnio_approval_pause" in row.get("display_metadata", {}))
+                marker["approvals"][0]["call_id"] = "wrong-call"
                 malformed = await client.put(history_path, headers=auth, json=bad)
                 assert malformed.status == 400, await malformed.text()
                 for _ in range(2):
@@ -1758,6 +1886,73 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert tool_ids(persisted) == sibling_ids
                 blocked = await submit(client, input="new user message", turn_id="next-turn")
                 assert blocked.status == 409, await blocked.text()
+
+            if allow_resume:
+                assert not state.executions
+                state.decisions["paused-call"] = "once"
+                if ordered:
+                    state.decisions["deferred-write"] = "standing"
+                    wrong_order = await submit(client, approval_resume=payload, **child, deferred_call_ids=[])
+                    assert wrong_order.status == 409, await wrong_order.text()
+                lost_replies = {"allow-already-started": 1, "allow-replies-exhausted": 2}.get(scenario, 0)
+                state.drop_replies["retry"] = lost_replies
+                submitted = await submit(client, approval_resume=payload, **child)
+                assert submitted.status == 202, await submitted.text()
+                child_run = (await submitted.json())["run_id"]
+                stream = await client.get(f"/v1/runs/{child_run}/events", headers=auth)
+                events = await finish_stream(client, stream, child_run)
+                dispatched = [params for _, params in state.calls[len(before):]]
+                resent = [params for params in dispatched if params["_meta"]["omnia/toolCallId"] == "paused-call"]
+                assert len(resent) == min(lost_replies + 1, 2)
+                original = next(params for _, params in before if params["name"] == "write")
+                assert all(params["arguments"] == original["arguments"] for params in resent)
+                assert all(params["requestState"] == APPROVAL_ID for params in resent)
+                assert all(params["_meta"]["omnia/originTurnId"] == child["turn_id"] for params in resent)
+                expected_executions = ["paused-call", "deferred-write"] if ordered else ["paused-call"]
+                assert state.executions == expected_executions
+                assert [params["_meta"]["omnia/toolCallId"] for params in dispatched] == [
+                    *["paused-call"] * len(resent), *expected_executions[1:],
+                ]
+                rows = db.get_messages(identity["session_id"])
+                results = [row["content"] for row in rows if row["tool_call_id"] == "paused-call"]
+                if scenario == "allow-replies-exhausted":
+                    assert events[-1]["type"] == "response.paused"
+                    assert results == [] and len(requests) == 1
+                    assert not any(event["type"] == "response.omnio.interaction" for event in events)
+                    repeated = await submit(client, approval_resume=payload, **child)
+                    assert (await repeated.json())["run_id"] == child_run
+                    assert len(state.calls) == len(before) + 2
+                    checkpoint = await client.get(f"{session_path}/approval-pause", headers=auth)
+                    assert (await checkpoint.json())["turn_id"] == child["turn_id"]
+                    resumed_again = await submit(
+                        client, approval_resume=payload, turn_id="grandchild-turn",
+                        predecessor_turn_id=child["turn_id"],
+                    )
+                    assert resumed_again.status == 202, await resumed_again.text()
+                    again = (await resumed_again.json())["run_id"]
+                    stream = await client.get(f"/v1/runs/{again}/events", headers=auth)
+                    terminal = frames(await asyncio.wait_for(stream.text(), 7))[-1]
+                    assert terminal["type"] == "response.completed"
+                    assert len(state.calls) == len(before) + 3
+                    assert state.executions == ["paused-call"]
+                    assert ALREADY_STARTED in _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"]
+                    return
+                assert events[-1]["type"] == "response.completed"
+                assert len(requests) == 2
+                result, = results
+                if scenario == "allow-already-started":
+                    assert ALREADY_STARTED in result
+                elif "transformed" in scenario:
+                    assert result.encode() == b'CANON:stable:{"result": "ran"}'
+                else:
+                    assert json.loads(result) == {"result": "ran"}
+                assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"].encode() == result.encode()
+                if scenario.startswith("cold-"):
+                    assert "output not retained" in _request_tool_pairs(requests[-1], resume_mode)[1]["read-1"]
+                repeated = await submit(client, approval_resume=payload, **child)
+                assert (await repeated.json())["run_id"] == child_run
+                assert state.executions == expected_executions
+                return
 
             if scenario in {"reservation-crash", "reservation-before-commit"}:
                 reservation_io = adapter._run_reservation_io
@@ -1791,6 +1986,24 @@ async def test_gateway_pauses_and_resumes_server_approval(
             assert no_auth.status == 401, await no_auth.text()
             wrong_call = await submit(client, approval_resume={**payload, "call_id": "read-1"}, **child)
             assert wrong_call.status == 409, await wrong_call.text()
+            if scenario == "stop-before-first-model":
+                submitted = await submit(client, approval_resume=payload, **child)
+                assert submitted.status == 202
+                child_id = (await submitted.json())["run_id"]
+                try:
+                    await asyncio.wait_for(child_before_model.wait(), 5)
+                    assert [row["content"] for row in db.get_messages(identity["session_id"])
+                            if row["tool_call_id"] == "paused-call"] == [output]
+                    stopped = await omnia.post(f"/test/turns/{child['turn_id']}/stop")
+                    assert stopped.status == 204
+                finally:
+                    release_claim_reply.set()
+                stream = await client.get(f"/v1/runs/{child_id}/events", headers=auth)
+                terminal = frames(await asyncio.wait_for(stream.text(), 7))[-1]
+                assert terminal["response"]["incomplete_details"]["reason"] == "cancelled"
+                assert len(requests) == 1 and state.calls == before
+                return
+
             if scenario in {"child-claim-reply-lost", "delayed-child-claim-after-stop", "post-claim-crash"}:
                 class ProcessLost(BaseException):
                     pass
@@ -1821,14 +2034,18 @@ async def test_gateway_pauses_and_resumes_server_approval(
                         competing = await submit(client, approval_resume=payload, **{**child, "turn_id": "competing-child"})
                         assert competing.status == 409
                         assert (await competing.json())["error"]["code"] == "session_execution_active"
-                        fenced = await client.post(f"/v1/turns/{child['turn_id']}/stop", headers=auth,
-                                                   json={"session_id": identity["session_id"]})
-                        assert fenced.status == 200 and (await fenced.json())["run_id"] == child_run
+                        committed = await omnia.post(f"/test/turns/{child['turn_id']}/stop")
+                        assert committed.status == 204
                         release_claim_reply.set()
                     stream = await client.get(f"/v1/runs/{child_run}/events", headers=auth)
                     terminal = frames(await asyncio.wait_for(stream.text(), 7))[-1]
                     if scenario == "delayed-child-claim-after-stop":
                         assert terminal["type"] == "response.incomplete"
+                        status = await client.get(f"/v1/runs/{child_run}", headers=auth)
+                        assert (await status.json())["status"] == "cancelled"
+                        fenced = await client.post(f"/v1/turns/{child['turn_id']}/stop", headers=auth,
+                                                   json={"session_id": identity["session_id"]})
+                        assert fenced.status == 200 and (await fenced.json())["status"] == "fenced"
                     else:
                         assert terminal["response"]["error"]["code"] == "approval_dispatch_not_authorized"
                         release_claim_reply.set()
@@ -2047,44 +2264,10 @@ async def test_gateway_pauses_and_resumes_server_approval(
                     "deferred-write", "deferred-write",
                 ]
                 before = list(state.calls)
-                if scenario == "cold-steer-chain":
-                    exported = await client.get(checkpoint_path, headers=auth)
-                    assert exported.status == 200
-                    checkpoint = await exported.json()
-                    assert checkpoint["turn_id"] == child["turn_id"]
-                    projection = _approval_projection(identity["turn_id"], calls, output)
-                    projection.append({
-                        "role": "assistant", "turnId": child["turn_id"], "turnStatus": "paused",
-                        "events": [_projected_call(WRITE_TOOL, "deferred-write")],
-                    })
-                    projector = _omnia_history_seed(monkeypatch, tmp_path)
-                    if projector is not None:
-                        prior_history = projector.project_before_approval_batch(
-                            projection, predecessor_turn_id=child["turn_id"], open_call_id="deferred-write",
-                        )
-                    else:
-                        # Minimal replay of the overlapping prefix emitted by the paired projector.
-                        projected_calls = [call for call in checkpoint["messages"][0]["tool_calls"]
-                                           if call["id"] != "deferred-write"]
-                        prior_history = [
-                            {"role": "user", "content": "Run these calls"},
-                            {"role": "assistant", "content": "", "tool_calls": projected_calls},
-                            *({"role": "tool", "tool_call_id": call["id"], "content": "output not retained"}
-                              for call in projected_calls),
-                        ]
-                    assert tool_ids(prior_history) & tool_ids(checkpoint["messages"])
-                    assert any("output not retained" in str(row.get("content", "")) for row in prior_history)
-                    client = await open_gateway(clients, "cold-second")
-                    installed = await client.put(
-                        history_path, headers=auth,
-                        json={"messages": prior_history, "approval_pause": checkpoint},
-                    )
-                    assert installed.status == 200, await installed.text()
                 resolved = await submit(
                     client, approval_resume={
-                        "approval_id": "approval-deferred-write", "call_id": "deferred-write", "output": "second real result",
-                    }, turn_id="grandchild-turn", predecessor_turn_id=child["turn_id"],
-                    **({"approval_resume_steer": approved_steer} if scenario == "cold-steer-chain" else {}),
+                        "approval_id": "approval-deferred-write", "call_id": "deferred-write", "output": output,
+                    }, turn_id="grandchild-turn", predecessor_turn_id=child["turn_id"], deferred_call_ids=[],
                 )
                 assert resolved.status == 202, await resolved.text()
                 second_id = (await resolved.json())["run_id"]
@@ -2096,19 +2279,20 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 ]
                 sibling_ids.add("deferred-write")
             assert resume_events[-1]["type"] == "response.completed", resume_events[-1]
-            if scenario != "cold-steer-chain":
-                retry = await submit(client, approval_resume=payload, **child)
-                assert retry.status == 202, await retry.text()
-                assert (await retry.json())["run_id"] == resumed_id
-                assert dispatches[:2] == [(identity["turn_id"], run_id), (child["turn_id"], resumed_id)]
-                assert dispatches.count((child["turn_id"], resumed_id)) == 1
-                conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, **child)
-                assert conflict.status == 409, await conflict.text()
+            retry = await submit(client, approval_resume=payload, **child)
+            assert retry.status == 202, await retry.text()
+            assert (await retry.json())["run_id"] == resumed_id
+            assert dispatches[:2] == [(identity["turn_id"], run_id), (child["turn_id"], resumed_id)]
+            assert dispatches.count((child["turn_id"], resumed_id)) == 1
+            conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, **child)
+            assert conflict.status == 409, await conflict.text()
             assert state.calls == before
             assert len(requests) == (3 if overflow or scenario == "transport-retry" else 2)
             durable = db.get_messages(identity["session_id"])
             users = [row["content"] for row in durable if row["role"] == "user"]
             assert users.count("Run these calls") == 1
+            if scenario == "steer-during-park":
+                assert steer_text not in json.dumps(requests[-1])
             if steer_case:
                 assert sum(steer_text in text for text in users) == 1
                 assert json.dumps(requests[-1]).count(steer_text) == 1
@@ -2130,60 +2314,13 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert _request_tool_pairs(requests[-2], resume_mode) == _request_tool_pairs(requests[-1], resume_mode)
             result_rows = [row["content"] for row in durable if row["tool_call_id"] == "paused-call"]
             result, = result_rows
-            if "transformed" in scenario:
-                assert result.count("CANON:") == 1
-                assert fixture_secret not in result
-                assert len(result) < 10_000
-            else:
-                assert result == payload["output"]
-            assert [
-                row["content"] for row in json.loads(snapshot.read_text())["messages"]
-                if row.get("tool_call_id") == "paused-call"
-            ] == [result]
+            assert result == payload["output"]
+            if not overflow:
+                assert [
+                    row["content"] for row in json.loads(snapshot.read_text())["messages"]
+                    if row.get("tool_call_id") == "paused-call"
+                ] == [result]
             assert _request_tool_pairs(requests[-1], resume_mode) == (
                 [call_id for _, call_id in calls],
                 {row["tool_call_id"]: row["content"] for row in durable if row["role"] == "tool"},
             )
-            if scenario == "cold-steer-chain":
-                assert _request_tool_pairs(requests[-1], resume_mode)[1] == {
-                    "read-1": '{"result": "ran"}', "read-2": '{"result": "ran"}',
-                    "paused-call": output, "deferred-write": "second real result",
-                }
-            if scenario == "transformed":
-                assert result.startswith("CANON:stable:")
-                warm_wire = json.dumps(requests[-1]["messages"], separators=(",", ":")).encode()
-                for index in range(2):
-                    client = await open_gateway(clients, f"cold-transform-{index}")
-                    restored = await client.put(f"{session_path}/messages", headers=auth, json={
-                        "messages": warm_prefix, "approval_pause": warm_checkpoint,
-                    })
-                    assert restored.status == 200, await restored.text()
-                    cold = await submit(client, approval_resume=payload, **{**child, "turn_id": f"cold-child-{index}"})
-                    assert cold.status == 202, await cold.text()
-                    fresh_id = (await cold.json())["run_id"]
-                    stream = await client.get(f"/v1/runs/{fresh_id}/events", headers=auth)
-                    assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.completed"
-                    assert json.dumps(requests[-1]["messages"], separators=(",", ":")).encode() == warm_wire
-                projection = _approval_projection(identity["turn_id"], calls, payload["output"])
-                projector = _omnia_history_seed(monkeypatch, tmp_path)
-                if projector is not None:
-                    prefix, _ = projector.project_seed(projection)
-                else:
-                    prefix = [
-                        {"role": "user", "content": "Run these calls"},
-                        {"role": "assistant", "content": "", "tool_calls": [
-                            {"id": "paused-call", "type": "function", "function": {"name": WRITE_TOOL, "arguments": "{}"}},
-                        ]},
-                        {"role": "tool", "tool_call_id": "paused-call", "content": payload["output"],
-                         "display_metadata": {"_omnio_approval_output": True}},
-                    ]
-                client = await open_gateway(clients, "cold-projection")
-                seeded = await client.put(f"{session_path}/messages", headers=auth, json={"messages": prefix})
-                assert seeded.status == 200, await seeded.text()
-                expects_dispatch = False
-                fresh = await submit(client, input="Next question", turn_id="ordinary-after-cold-seed")
-                assert fresh.status == 202, await fresh.text()
-                fresh_id = (await fresh.json())["run_id"]
-                stream = await client.get(f"/v1/runs/{fresh_id}/events", headers=auth)
-                assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.completed"
-                assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"] == result

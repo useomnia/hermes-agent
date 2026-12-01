@@ -5327,7 +5327,7 @@ class _ServerApprovalFinal(NamedTuple):
             scope = approval.get("scope")
             if outcome == "allowed" and scope in ("once", "always"):
                 return outcome, scope
-            if outcome in ("denied", "superseded", "stopped", "not_required"):
+            if outcome in ("denied", "superseded", "stopped", "not_required", "outcome_unknown", "already_started"):
                 return outcome, None
         return None
 
@@ -5426,7 +5426,37 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                     raise
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
-    result = send()
+    can_pause = (
+        approval_pause_run.get() is not None
+        and current_execution_scope() is None
+        and mcp_tool_can_pause(function_name)
+    )
+    active_run = approval_pause_run.get()
+    replay = active_run.approved_call if active_run and can_pause else None
+    if replay is not None and replay.call_id == call_id:
+        known = batch_known_approvals.get()
+        if known is not None:
+            known[call_id] = replay
+        try:
+            final = send(replay.approval_id)
+        except Exception:
+            return replay
+        if isinstance(final, _ServerApprovalFinal) and final.decision(replay.approval_id) is not None:
+            if known is not None:
+                known.pop(call_id, None)
+            return final.output
+        return replay
+
+    try:
+        result = send()
+    except InterruptedError:
+        raise
+    except Exception:
+        if not can_pause:
+            raise
+        # No challenge reached Hermes, so it could not send an Allow. An
+        # existing standing grant can still admit a call on the initial leg.
+        return json.dumps({"error": "No approval reply was received. If this call required a new approval, it did not run."})
     if isinstance(result, _ServerApprovalFinal):
         return result.output
     try:
@@ -5435,11 +5465,6 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
         return json.dumps({"error": str(exc)})
 
     approval_id, question, scopes = challenge
-    can_pause = (
-        approval_pause_run.get() is not None
-        and current_execution_scope() is None
-        and mcp_tool_can_pause(function_name)
-    )
     pause = ToolApprovalPause(approval_id, call_id)
     known = batch_known_approvals.get()
     if can_pause and known is not None:

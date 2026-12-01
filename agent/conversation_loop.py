@@ -1148,12 +1148,17 @@ def _finish_approval_pause(agent, messages, history, run, pauses, api_call_count
         "messages": messages,
         "api_calls": api_call_count,
         "approval_pauses": approvals,
+        "deferred_call_ids": checkpoint["deferred"],
+        "approval_replay_calls": [
+            call for call in anchor["tool_calls"] if call["id"] in agent._paused_tool_call_ids
+        ],
     }
 
 
-def _resume_approval_batch(agent, messages, checkpoint, effective_task_id):
+def _resume_approval_batch(agent, messages, checkpoint, effective_task_id, run):
+    from dataclasses import replace
     from types import SimpleNamespace
-    from tools.tool_pause import ToolApprovalPause, tool_batch_tail
+    from tools.tool_pause import ToolApprovalPause, bind_approval_pause_run, tool_batch_tail, track_batch_known_approvals
 
     remaining = tuple(
         ToolApprovalPause(approval_id, call_id)
@@ -1163,16 +1168,38 @@ def _resume_approval_batch(agent, messages, checkpoint, effective_task_id):
     if remaining:
         return remaining
     anchor, _ = tool_batch_tail(messages)
-    deferred = set(checkpoint["deferred"])
-    calls = [
-        SimpleNamespace(id=call["id"], function=SimpleNamespace(**call["function"]))
+    calls = {
+        call["id"]: SimpleNamespace(id=call["id"], function=SimpleNamespace(**call["function"]))
         for call in anchor["tool_calls"]
-        if call["id"] in deferred
-    ]
-    if calls:
-        return agent._execute_tool_calls(
-            SimpleNamespace(tool_calls=calls), messages, effective_task_id,
+    }
+    approved = checkpoint.get("redispatch_call_id")
+    if approved:
+        from tools.mcp_tool import mcp_tool_can_pause, mcp_tool_uses_server_approvals
+
+        from tools.tool_search import TOOL_CALL_NAME, resolve_underlying_call
+
+        call = calls[approved]
+        tool_name = call.function.name
+        if tool_name == TOOL_CALL_NAME:
+            tool_name, _, _ = resolve_underlying_call(json.loads(call.function.arguments))
+        grant = ToolApprovalPause(checkpoint["approvals"][approved], approved)
+        if not tool_name or not (mcp_tool_uses_server_approvals(tool_name) and mcp_tool_can_pause(tool_name)):
+            return (grant,)
+        with (
+            bind_approval_pause_run(replace(run, approved_call=grant)),
+            track_batch_known_approvals({approved: grant}),
+        ):
+            pauses = agent._execute_tool_calls(
+                SimpleNamespace(tool_calls=[calls[approved]]), messages, effective_task_id,
+            )
+        if pauses or agent._interrupt_requested:
+            return pauses
+    for call_id in checkpoint["deferred"]:
+        pauses = agent._execute_tool_calls(
+            SimpleNamespace(tool_calls=[calls[call_id]]), messages, effective_task_id,
         )
+        if pauses or agent._interrupt_requested:
+            return pauses
     return None
 
 
@@ -1325,9 +1352,12 @@ def run_conversation(
     # be re-executed blindly.
     _continuation_boundary_tool_call_ids = set()
     if protect_resume:
-        pauses = _resume_approval_batch(agent, messages, checkpoint, effective_task_id)
+        pauses = _resume_approval_batch(agent, messages, checkpoint, effective_task_id, pause_run)
         if pauses:
             return _finish_approval_pause(agent, messages, conversation_history, pause_run, pauses, 0)
+        if agent._interrupt_requested:
+            agent._flush_messages_to_session_db(messages, conversation_history)
+            return {"final_response": "", "interrupted": True, "messages": messages}
         _require_complete_approval_batch(messages, protected_ids)
         from agent.prompt_builder import format_steer_marker
         from tools.tool_pause import DELIVERED_STEER_ID_METADATA

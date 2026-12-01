@@ -966,10 +966,13 @@ class TurnEventEmitter:
         )
         self.store.mark_terminal(self.run_id, "failed", failure_reason=code)
 
-    def approval_pause_requested(self, approvals: Dict[str, str]) -> Optional[StoredTurnEvent]:
+    def approval_pause_requested(
+        self, approvals: Dict[str, str], deferred_call_ids: List[str],
+    ) -> Optional[StoredTurnEvent]:
         return self._emit(
             "response.approval_pause_requested",
             approvals=self._approval_ids(approvals),
+            deferred_call_ids=deferred_call_ids,
         )
 
     @staticmethod
@@ -988,6 +991,16 @@ class TurnEventEmitter:
             approvals=self._approval_ids(approvals),
         )
         self.store.mark_terminal(self.run_id, "paused")
+
+    def approval_pause_unacknowledged(self, approvals: Dict[str, str]) -> None:
+        """Finish the stream with its approval batch still open."""
+        self._emit(
+            "response.incomplete",
+            force_terminal=True,
+            response=self._response("incomplete", incomplete_details={"reason": "pause_unacknowledged"}),
+            approvals=self._approval_ids(approvals),
+        )
+        self.store.mark_terminal(self.run_id, "paused", failure_reason="pause_unacknowledged")
 
     def response_incomplete(self) -> None:
         """Map a user/API stop to Responses ``incomplete`` with cancellation."""

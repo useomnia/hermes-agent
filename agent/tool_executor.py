@@ -56,7 +56,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.tool_approval import ToolApprovalDenial
-from tools.tool_pause import ToolApprovalPause, approval_pause_run, track_batch_known_approvals
+from tools.tool_pause import ToolApprovalPause, approval_pause_run, batch_known_approvals, track_batch_known_approvals
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -1697,6 +1697,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if isinstance(function_result, ToolApprovalPause):
             agent._current_tool = None
             return (function_result,)
+        known = batch_known_approvals.get()
+        if known is not None and tool_call.id in known:
+            agent._current_tool = None
+            return (known[tool_call.id],)
         if isinstance(function_result, ToolApprovalDenial):
             effect_disposition = "none"
 

@@ -1530,12 +1530,15 @@ def handle_function_call(
             middleware_trace=list(_tool_middleware_trace),
         )
 
-        result = transform_tool_result(
-            function_name, function_args, result,
-            task_id=task_id or "", session_id=session_id or "",
-            tool_call_id=tool_call_id or "", turn_id=turn_id or "",
-            api_request_id=api_request_id or "", duration_ms=duration_ms,
-        )
+        pause_run = approval_pause_run.get()
+        replay = pause_run.approved_call if pause_run else None
+        transform_context = {"tool_call_id": tool_call_id or ""}
+        if replay is None or replay.call_id != tool_call_id:
+            transform_context.update(
+                task_id=task_id or "", session_id=session_id or "", turn_id=turn_id or "",
+                api_request_id=api_request_id or "", duration_ms=duration_ms,
+            )
+        result = transform_tool_result(function_name, function_args, result, **transform_context)
         if isinstance(result, str) and approval_pause_run.get() is not None:
             from tools.mcp_tool import mcp_tool_uses_server_approvals
 

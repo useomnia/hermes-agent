@@ -3,27 +3,26 @@
 import json
 
 from tools.tool_pause import (
-    DELIVERED_STEER_IDS_METADATA, PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA,
+    PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA,
     tool_batch_tail,
 )
 
-APPROVAL_OUTPUT_METADATA = "_omnio_approval_output"
+OPEN_APPROVAL_METADATA = "_omnio_approval_pause"
 
 
 def _identifier(value):
     return isinstance(value, str) and 0 < len(value) <= 255 and value == value.strip() and "\0" not in value
 
 
-def parse_approval_resume(value):
-    if (
-        not isinstance(value, dict)
-        or set(value) != {"call_id", "approval_id", "output"}
-        or not _identifier(value["call_id"])
-        or not _identifier(value["approval_id"])
-        or not isinstance(value["output"], str)
-    ):
-        raise ValueError("Invalid approval result")
-    return value
+def parse_approval_resume(value, *, allow_dispatch=False):
+    if not isinstance(value, dict) or not all(_identifier(value.get(key)) for key in ("call_id", "approval_id")):
+        raise ValueError("Invalid approval identity")
+    fields = set(value)
+    if allow_dispatch and fields == {"call_id", "approval_id", "decision"} and value["decision"] == "allow":
+        return value
+    if fields == {"call_id", "approval_id", "output"} and isinstance(value["output"], str):
+        return value
+    raise ValueError("Invalid approval disposition")
 
 
 def parse_approval_resume_steer(value):
@@ -40,14 +39,22 @@ def parse_approval_resume_steer(value):
 def parse_pause_ack(value):
     outcome = value.get("outcome")
     keys = {"approval_id", "call_id", "outcome"}
+    disposition = {key: item for key, item in value.items() if key != "outcome"}
     if outcome == "decided":
-        keys.add("output")
-    if set(value) != keys or outcome not in ("paused", "decided", "closed"):
+        parse_approval_resume(disposition, allow_dispatch=True)
+    elif outcome not in ("paused", "closed") or set(value) != keys:
         raise ValueError("Invalid approval pause acknowledgement")
-    parse_approval_resume({
-        "approval_id": value["approval_id"], "call_id": value["call_id"],
-        "output": value.get("output", ""),
-    })
+    else:
+        parse_approval_resume({**disposition, "output": ""})
+    return value
+
+
+def parse_deferred_call_ids(value):
+    if (
+        not isinstance(value, list) or not all(_identifier(call_id) for call_id in value)
+        or len(value) != len(set(value))
+    ):
+        raise ValueError("Invalid deferred call IDs")
     return value
 
 
@@ -68,54 +75,46 @@ def _batch_call_ids(anchor):
     return call_ids
 
 
-def parse_approval_checkpoint(value):
-    if not isinstance(value, dict) or set(value) != {"turn_id", "approvals", "deferred_call_ids", "messages"}:
-        raise ValueError("Invalid approval checkpoint")
-    turn_id = value["turn_id"]
-    approvals = value["approvals"]
-    deferred = value["deferred_call_ids"]
-    messages = value["messages"]
-    if (
-        not _identifier(turn_id)
-        or not isinstance(approvals, list) or not approvals
-        or not isinstance(deferred, list) or not all(_identifier(call_id) for call_id in deferred)
-        or not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages)
-    ):
-        raise ValueError("Invalid approval checkpoint fields")
-
-    pending = {}
-    for pair in approvals:
-        if (
-            not isinstance(pair, dict) or set(pair) != {"call_id", "approval_id"}
-            or not _identifier(pair["call_id"]) or not _identifier(pair["approval_id"])
-            or pair["call_id"] in pending
-        ):
-            raise ValueError("Invalid open approval in checkpoint")
-        pending[pair["call_id"]] = pair["approval_id"]
-
+def parse_open_approval(messages):
+    """Extract the private pause marker from the exact reconstructed tail."""
+    marked = [row for row in messages if OPEN_APPROVAL_METADATA in _pause_display_metadata(row)]
+    if not marked:
+        return None
     anchor, results = tool_batch_tail(messages)
-    call_ids = _batch_call_ids(anchor)
-    metadata = _pause_display_metadata(anchor)
-    if DELIVERED_STEER_IDS_METADATA in metadata:
-        delivered = metadata[DELIVERED_STEER_IDS_METADATA]
-        if not isinstance(delivered, list) or not all(_identifier(steer_id) for steer_id in delivered):
-            raise ValueError("Invalid delivered steer IDs in checkpoint")
-    if RESUME_STEERS_METADATA in metadata:
-        steers = metadata[RESUME_STEERS_METADATA]
-        if not isinstance(steers, dict):
-            raise ValueError("Invalid pending steers in checkpoint")
-        for steer_id, text in steers.items():
-            parse_approval_resume_steer({"id": steer_id, "text": text})
-    if len(messages) != 1 + len(results) or any(
-        not _identifier(row.get("tool_call_id")) or not isinstance(row.get("content"), (str, list))
-        or {RESUME_STEERS_METADATA, DELIVERED_STEER_IDS_METADATA}.intersection(_pause_display_metadata(row))
-        for row in results
+    if len(marked) != 1 or marked[0] is not anchor:
+        raise ValueError("Open approval marker must be on the assistant batch at the tail")
+    display = _pause_display_metadata(anchor)
+    value = display[OPEN_APPROVAL_METADATA]
+    if not isinstance(value, dict) or set(value) != {"turn_id", "approvals", "deferred_call_ids"}:
+        raise ValueError("Invalid open approval identity")
+    approvals = value["approvals"]
+    if not _identifier(value["turn_id"]) or not isinstance(approvals, list) or len(approvals) != 1:
+        raise ValueError("Invalid open approval identity")
+    approval, = approvals
+    if (
+        not isinstance(approval, dict) or set(approval) != {"approval_id", "call_id"}
+        or not all(_identifier(approval[key]) for key in approval)
     ):
-        raise ValueError("Invalid result rows in checkpoint")
-    dispositions = [*pending, *deferred, *(row["tool_call_id"] for row in results)]
-    if len(dispositions) != len(call_ids) or len(set(dispositions)) != len(call_ids) or set(dispositions) != set(call_ids):
-        raise ValueError("Checkpoint must account for each tool call exactly once")
-    return {"turn_id": turn_id, "approvals": pending, "deferred": deferred, "messages": messages}
+        raise ValueError("Invalid open approval identity")
+    deferred = parse_deferred_call_ids(value["deferred_call_ids"])
+    call_ids = _batch_call_ids(anchor)
+    answered = [row.get("tool_call_id") for row in results]
+    if any(not _identifier(call_id) for call_id in answered):
+        raise ValueError("Invalid sibling call ID")
+    accounted = [approval["call_id"], *deferred, *answered]
+    if (
+        len(accounted) != len(call_ids) or len(set(accounted)) != len(call_ids)
+        or set(accounted) != set(call_ids)
+        or deferred != [call_id for call_id in call_ids if call_id in deferred]
+    ):
+        raise ValueError("Seed must preserve the open and deferred calls at the tail")
+    for call in anchor["tool_calls"]:
+        if call["id"] in answered:
+            continue
+        if not isinstance(json.loads(call["function"]["arguments"]), dict):
+            raise ValueError("Open calls require exact arguments")
+    anchor["display_metadata"] = {key: item for key, item in display.items() if key != OPEN_APPROVAL_METADATA}
+    return {"turn_id": value["turn_id"], **approval, "deferred_call_ids": deferred}
 
 
 def _pause_display_metadata(row):
@@ -128,10 +127,8 @@ def _pause_display_metadata(row):
     return metadata if isinstance(metadata, dict) else {}
 
 
-def contains_pause_metadata(messages, *, allow_pending_steers=False):
-    keys = {PAUSED_BATCH_METADATA, SEALED_BATCH_METADATA}
-    if not allow_pending_steers:
-        keys.add(RESUME_STEERS_METADATA)
+def contains_pause_metadata(messages):
+    keys = {PAUSED_BATCH_METADATA, SEALED_BATCH_METADATA, RESUME_STEERS_METADATA}
     return any(keys.intersection(_pause_display_metadata(row)) for row in messages)
 
 
@@ -139,25 +136,17 @@ def transform_approval_output(db, session_id, predecessor_turn_id, resume):
     """Apply plugins outside the SQLite write lock to a verified open call."""
     from hermes_cli.plugins import has_hook
 
-    if not has_hook("transform_tool_result"):
+    if "output" not in resume or not has_hook("transform_tool_result"):
         return None
     from hermes_state import PausedApprovalConflict
 
     try:
-        checkpoint = db.get_approval_pause_checkpoint(session_id)
+        call = db.get_approval_pause_call(session_id, predecessor_turn_id, resume)
     except PausedApprovalConflict:
         # The append transaction reports this as an exact-batch conflict.
         return None
-    if checkpoint is None or checkpoint["turn_id"] != predecessor_turn_id:
+    if call is None:
         return None
-    if not any(
-        item["call_id"] == resume["call_id"] and item["approval_id"] == resume["approval_id"]
-        for item in checkpoint["approvals"]
-    ):
-        return None
-    call = next(
-        item for item in checkpoint["messages"][0]["tool_calls"] if item["id"] == resume["call_id"]
-    )
     return _transform_saved_output(call["function"], resume["output"], resume["call_id"])
 
 
@@ -172,40 +161,6 @@ def _transform_saved_output(function, output, call_id):
     return transform_tool_result(
         function["name"], args, output, tool_call_id=call_id,
     )
-
-
-def transform_seeded_approval_outputs(messages):
-    """Apply the approval result pipeline to raw outputs from Omnia's projection."""
-    from hermes_cli.plugins import has_hook
-
-    transform = has_hook("transform_tool_result")
-    calls = {}
-    prepared = []
-    for message in messages:
-        for call in message.get("tool_calls") or ():
-            if isinstance(call, dict) and isinstance(call.get("function"), dict):
-                call_id = call.get("id")
-                if isinstance(call_id, str):
-                    calls[call_id] = call["function"]
-        metadata = _pause_display_metadata(message)
-        if message.get("role") == "tool" and metadata.get(APPROVAL_OUTPUT_METADATA) is True:
-            call_id = message.get("tool_call_id")
-            function = calls.get(call_id) if isinstance(call_id, str) else None
-            output = message.get("content")
-            if not isinstance(output, str) or not function or not _identifier(function.get("name")):
-                raise ValueError("Seeded approval output must match an assistant tool call")
-            if transform:
-                transformed = _transform_saved_output(function, output, call_id)
-                if transformed is not None:
-                    output = transformed
-            metadata = {key: value for key, value in metadata.items() if key != APPROVAL_OUTPUT_METADATA}
-            message = {
-                **message,
-                "content": canonical_approval_output(output, function["name"], call_id),
-                "display_metadata": metadata,
-            }
-        prepared.append(message)
-    return prepared
 
 
 def canonical_approval_output(output, tool_name, call_id):
