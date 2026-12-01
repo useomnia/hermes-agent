@@ -4354,7 +4354,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if db is None:
             return False
         canonical_output = await asyncio.to_thread(
-            transform_approval_output, db, session_id, predecessor_turn_id, turn_id, resume,
+            transform_approval_output, db, session_id, predecessor_turn_id, resume,
         )
         return await asyncio.to_thread(
             db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
@@ -4655,7 +4655,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 return _paused_approval_response()
             try:
                 canonical_output = await asyncio.to_thread(
-                    transform_approval_output, db, session_id, predecessor, predecessor, resume,
+                    transform_approval_output, db, session_id, predecessor, resume,
                 )
                 sealed = await asyncio.to_thread(
                     db.seal_approval_pause, session_id, predecessor, resume, canonical_output=canonical_output,
@@ -4741,7 +4741,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if checkpoint is not None:
                 seed_fingerprint = request_fingerprint({"prefix": messages, "pause": checkpoint})
             if self._api_key:
-                messages = await asyncio.to_thread(transform_seeded_approval_outputs, messages, session_id)
+                messages = await asyncio.to_thread(transform_seeded_approval_outputs, messages)
             if checkpoint is None:
                 await asyncio.to_thread(db.replace_messages, session_id, messages)
             else:
@@ -8029,19 +8029,22 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent.add_context_notes(pending_notes)
             pending = lifecycle["pending"]
             lifecycle["pending"] = []
+            steer_ids = lifecycle.pop("pending_steer_ids", [])
             if pending and run_id not in self._stopping_run_ids:
-                pending_text = "\n".join(pending)
-                try:
-                    accepted = bool(await asyncio.to_thread(agent.steer, pending_text))
-                except Exception:
-                    logger.warning(
-                        "[api_server] pre-publication steer failed for run %s",
-                        run_id,
-                        exc_info=True,
-                    )
-                    accepted = False
-                if not accepted:
-                    lifecycle["pending"] = pending
+                if not any(steer_ids):
+                    pending = ["\n".join(pending)]
+                for index, text in enumerate(pending):
+                    steer_id = steer_ids[index] if index < len(steer_ids) else None
+                    try:
+                        accepted = bool(await asyncio.to_thread(
+                            agent.steer, text, **({"steer_id": steer_id} if steer_id else {}),
+                        ))
+                    except Exception:
+                        logger.warning("[api_server] pre-publication steer failed for run %s", run_id, exc_info=True)
+                        accepted = False
+                    if not accepted:
+                        lifecycle["pending"].append(text)
+                        lifecycle.setdefault("pending_steer_ids", []).append(steer_id)
             return True
 
     async def _queue_run_context_notes(self, run_id: str, notes: List[Dict[str, str]]) -> str:
@@ -8143,7 +8146,8 @@ class APIServerAdapter(BasePlatformAdapter):
             accepted = await self._accepted_steer_outcome(run_id, steer_id)
             if accepted is not None:
                 return accepted
-            outcome = await self._steer_live_run(run_id, lifecycle, text, mode)
+            paired_id = steer_id if self._run_statuses.get(run_id, {}).get("approval_pause") else None
+            outcome = await self._steer_live_run(run_id, lifecycle, text, mode, steer_id=paired_id)
             if steer_id is not None and outcome in {"redirected", "queued"}:
                 await self._record_accepted_steer(run_id, steer_id, outcome)
             return outcome
@@ -8186,6 +8190,8 @@ class APIServerAdapter(BasePlatformAdapter):
         lifecycle: Dict[str, Any],
         text: str,
         mode: str,
+        *,
+        steer_id: Optional[str] = None,
     ) -> str:
         """Deliver one steer to a run; the caller holds the run's lifecycle lock."""
         if self._run_lifecycles.get(run_id) is not lifecycle:
@@ -8202,7 +8208,10 @@ class APIServerAdapter(BasePlatformAdapter):
             return "not_found"
 
         if agent is None:
-            lifecycle["pending"].append(text)
+            pending = lifecycle["pending"]
+            steer_ids = lifecycle.setdefault("pending_steer_ids", [None] * len(pending))
+            pending.append(text)
+            steer_ids.append(steer_id)
             return "queued"
 
         if published_agent is None:
@@ -8222,10 +8231,11 @@ class APIServerAdapter(BasePlatformAdapter):
             and bool(getattr(agent, "_executing_tools", False))
         )
 
+        steer_options = {"steer_id": steer_id} if steer_id else {}
         redirected = False
         if should_redirect:
             try:
-                redirected = bool(await asyncio.to_thread(agent.redirect, text))
+                redirected = bool(await asyncio.to_thread(agent.redirect, text, **steer_options))
             except Exception:
                 logger.warning(
                     "[api_server] active-turn redirect failed for run %s",
@@ -8242,7 +8252,7 @@ class APIServerAdapter(BasePlatformAdapter):
             outcome = "failed"
         else:
             try:
-                accepted = bool(await asyncio.to_thread(agent.steer, text))
+                accepted = bool(await asyncio.to_thread(agent.steer, text, **steer_options))
             except Exception:
                 logger.warning(
                     "[api_server] steer failed for run %s",
@@ -11327,7 +11337,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if db is None:
                 return web.json_response(_openai_error("Session database unavailable"), status=503)
             canonical_output = await asyncio.to_thread(
-                transform_approval_output, db, status["session_id"], turn_id, turn_id, resolution,
+                transform_approval_output, db, status["session_id"], turn_id, resolution,
             )
             if not await asyncio.to_thread(
                 db.complete_approval_pause, status["session_id"], turn_id, turn_id,

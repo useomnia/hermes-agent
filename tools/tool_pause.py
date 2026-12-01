@@ -43,6 +43,18 @@ PAUSED_BATCH_METADATA = "_omnio_paused_batch"
 SEALED_BATCH_METADATA = "_omnio_sealed_approval_batch"
 RESUME_STEERS_METADATA = "_omnio_approval_resume_steers"
 DELIVERED_STEER_ID_METADATA = "_omnio_approval_resume_steer_id"
+DELIVERED_STEER_IDS_METADATA = "_omnio_delivered_steer_ids"
+
+
+def delivered_steer_ids(metadata):
+    if not isinstance(metadata, dict):
+        return set()
+    recorded = metadata.get(DELIVERED_STEER_IDS_METADATA)
+    ids = {value for value in recorded if isinstance(value, str)} if isinstance(recorded, list) else set()
+    single_id = metadata.get(DELIVERED_STEER_ID_METADATA)
+    if isinstance(single_id, str):
+        ids.add(single_id)
+    return ids
 
 
 def tool_batch_tail(messages):

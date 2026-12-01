@@ -2142,6 +2142,7 @@ class AIAgent:
                     compression_lock_holder=getattr(
                         self, "_active_compression_lock_holder", None
                     ),
+                    **({"display_metadata": msg["display_metadata"]} if msg.get("display_metadata") else {}),
                 )
                 msg[_DB_PERSISTED_MARKER] = True
             # The intrinsic markers are now the sole source of truth. Reset the
@@ -2926,10 +2927,12 @@ class AIAgent:
                 self._interrupt_requested = True
                 self._interrupt_message = message
                 self._pending_redirect = None
+                self._pending_redirect_ids = ()
         else:
             self._interrupt_requested = True
             self._interrupt_message = message
             self._pending_redirect = None
+            self._pending_redirect_ids = ()
 
         # Codex app-server owns its model/tool loop and watches a private
         # interrupt event rather than Hermes' per-thread flag.
@@ -3014,6 +3017,7 @@ class AIAgent:
                 self._interrupt_message = None
                 if not preserve_redirect:
                     self._pending_redirect = None
+                    self._pending_redirect_ids = ()
         else:
             if preserve_redirect and not getattr(self, "_pending_redirect", None):
                 return False
@@ -3021,6 +3025,7 @@ class AIAgent:
             self._interrupt_message = None
             if not preserve_redirect:
                 self._pending_redirect = None
+                self._pending_redirect_ids = ()
         self._interrupt_thread_signal_pending = False
         if self._execution_thread_id is not None:
             _set_interrupt(False, self._execution_thread_id)
@@ -3048,45 +3053,34 @@ class AIAgent:
             if _steer_lock is not None:
                 with _steer_lock:
                     self._pending_steer = None
+                    self._pending_steer_ids = ()
         return True
 
-    def steer(self, text: str) -> bool:
-        """
-        Inject a user message into the next tool result without interrupting.
+    def steer(self, text: str, *, steer_id: Optional[str] = None) -> bool:
+        """Queue user guidance after the next completed tool batch.
 
-        Unlike interrupt(), this does NOT stop the current tool call. The
-        text is stashed and the agent loop appends it to the LAST tool
-        result's content once the current tool batch finishes. The model
-        sees the steer as part of the tool output on its next iteration.
-
-        Thread-safe: callable from gateway/CLI/TUI threads. Multiple calls
-        before the drain point concatenate with newlines.
-
-        Args:
-            text: The user text to inject. Empty strings are ignored.
-
-        Returns:
-            True if the steer was accepted, False if the text was empty.
+        The agent adds the guidance as a user row before the next model
+        request. A supplied steer ID follows that row to submission. Calls
+        from gateway, CLI and TUI threads share this queue.
         """
         if not text or not text.strip():
             return False
         cleaned = text.strip()
-        _lock = getattr(self, "_pending_steer_lock", None)
-        if _lock is None:
-            # Test stubs that built AIAgent via object.__new__ skip __init__.
-            # Fall back to direct attribute set; no concurrent callers expected
-            # in those stubs.
+        def enqueue():
             existing = getattr(self, "_pending_steer", None)
-            self._pending_steer = (existing + "\n" + cleaned) if existing else cleaned
-            return True
-        with _lock:
-            if self._pending_steer:
-                self._pending_steer = self._pending_steer + "\n" + cleaned
-            else:
-                self._pending_steer = cleaned
+            self._pending_steer = f"{existing}\n{cleaned}" if existing else cleaned
+            if steer_id:
+                self._pending_steer_ids = (*getattr(self, "_pending_steer_ids", ()), steer_id)
+
+        lock = getattr(self, "_pending_steer_lock", None)
+        if lock is None:
+            enqueue()
+        else:
+            with lock:
+                enqueue()
         return True
 
-    def redirect(self, text: str) -> bool:
+    def redirect(self, text: str, *, steer_id: Optional[str] = None) -> bool:
         """Redirect the active turn without converting it into a new task.
 
         During a normal Hermes model request this cancels only that request;
@@ -3127,7 +3121,7 @@ class AIAgent:
         # existing steer drain puts it on the final tool result before the next
         # model decision, including delegate_task children.
         if getattr(self, "_executing_tools", False):
-            return self.steer(cleaned)
+            return self.steer(cleaned, **({"steer_id": steer_id} if steer_id else {}))
 
         _model_active = getattr(self, "_model_request_active", None)
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
@@ -3142,6 +3136,8 @@ class AIAgent:
                 if existing
                 else cleaned
             )
+            if steer_id:
+                self._pending_redirect_ids = (*getattr(self, "_pending_redirect_ids", ()), steer_id)
             self._interrupt_requested = True
             self._interrupt_message = None
         else:
@@ -3159,6 +3155,8 @@ class AIAgent:
                     )
                 else:
                     self._pending_redirect = cleaned
+                if steer_id:
+                    self._pending_redirect_ids = (*getattr(self, "_pending_redirect_ids", ()), steer_id)
                 self._interrupt_requested = True
                 self._interrupt_message = None
 
@@ -3188,15 +3186,10 @@ class AIAgent:
 
     def _drain_pending_redirect(self) -> Optional[str]:
         """Return and clear pending active-turn correction text."""
-        _redirect_lock = getattr(self, "_pending_redirect_lock", None)
-        if _redirect_lock is None:
-            text = getattr(self, "_pending_redirect", None)
-            self._pending_redirect = None
-            return text
-        with _redirect_lock:
-            text = self._pending_redirect
-            self._pending_redirect = None
-        return text
+        return self._take_pending_redirect()[0]
+
+    def _take_pending_redirect(self):
+        return self._take_steering_input("_pending_redirect", "_pending_redirect_lock", "_pending_redirect_ids")
 
     def _has_pending_steer(self) -> bool:
         lock = getattr(self, "_pending_steer_lock", None)
@@ -3206,20 +3199,25 @@ class AIAgent:
             return bool(self._pending_steer)
 
     def _drain_pending_steer(self) -> Optional[str]:
-        """Return the pending steer text (if any) and clear the slot.
+        """Return the pending steer text and clear the slot."""
+        return self._take_pending_steer()[0]
 
-        Safe to call from the agent execution thread after appending tool
-        results. Returns None when no steer is pending.
-        """
-        _lock = getattr(self, "_pending_steer_lock", None)
-        if _lock is None:
-            text = getattr(self, "_pending_steer", None)
-            self._pending_steer = None
-            return text
-        with _lock:
-            text = self._pending_steer
-            self._pending_steer = None
-        return text
+    def _take_pending_steer(self):
+        return self._take_steering_input("_pending_steer", "_pending_steer_lock", "_pending_steer_ids")
+
+    def _take_steering_input(self, text_attr, lock_attr, ids_attr):
+        def take():
+            text = getattr(self, text_attr, None)
+            ids = getattr(self, ids_attr, ())
+            setattr(self, text_attr, None)
+            setattr(self, ids_attr, ())
+            return text, ids
+
+        lock = getattr(self, lock_attr, None)
+        if lock is None:
+            return take()
+        with lock:
+            return take()
 
     def add_context_notes(self, notes: list[dict[str, str]]) -> None:
         """Queue app facts, each ``{"id", "text"}``, for after the next tool batch.

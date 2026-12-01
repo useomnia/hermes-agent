@@ -6813,7 +6813,7 @@ class SessionDB:
 
     def get_approval_pause_checkpoint(self, session_id, *, include_resumed=False):
         """Export the original batch while it can still be closed by Omnia."""
-        from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA
+        from tools.tool_pause import DELIVERED_STEER_IDS_METADATA, PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA
 
         with self._lock:
             anchor, results = self._approval_batch_rows(self._conn, session_id)
@@ -6839,8 +6839,11 @@ class SessionDB:
         steers = checkpoint.get("original_steers", checkpoint.get("steers"))
         if steers:
             display[RESUME_STEERS_METADATA] = steers
+        if checkpoint.get("delivered_steer_ids"):
+            display[DELIVERED_STEER_IDS_METADATA] = checkpoint["delivered_steer_ids"]
+        if display:
             messages[0]["display_metadata"] = display
-        elif not display:
+        else:
             messages[0].pop("display_metadata", None)
         return {
             "turn_id": checkpoint["turn_id"],
@@ -6851,6 +6854,22 @@ class SessionDB:
             "deferred_call_ids": checkpoint["deferred"],
             "messages": messages,
         }
+
+    def delivered_approval_steer_ids(self, session_id):
+        with self._lock:
+            return self._delivered_approval_steer_ids(self._conn, session_id)
+
+    def _delivered_approval_steer_ids(self, conn, session_id):
+        from tools.tool_pause import delivered_steer_ids
+
+        rows = conn.execute(
+            "SELECT display_metadata FROM messages WHERE session_id = ? AND role = 'user' "
+            "AND display_metadata IS NOT NULL", (session_id,),
+        )
+        delivered = set()
+        for row in rows:
+            delivered.update(delivered_steer_ids(self._decode_display_metadata(row["display_metadata"])))
+        return delivered
 
     def has_paused_approval(self, session_id):
         with self._lock:
@@ -6897,7 +6916,7 @@ class SessionDB:
     def _write_approval_checkpoint(
         self, conn, session_id, turn_id, approvals, *, seed_fingerprint=None, expected_ids=None,
     ):
-        from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA
+        from tools.tool_pause import DELIVERED_STEER_IDS_METADATA, PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA
 
         anchor, results = self._approval_batch_rows(conn, session_id)
         if anchor is None or anchor["role"] != "assistant" or not anchor["tool_calls"]:
@@ -6916,6 +6935,10 @@ class SessionDB:
         metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
         previous = metadata.get(PAUSED_BATCH_METADATA) or {}
         seeded_steers = metadata.pop(RESUME_STEERS_METADATA, {})
+        delivered = set(previous.get("delivered_steer_ids", []))
+        if seed_fingerprint is None:
+            delivered.update(self._delivered_approval_steer_ids(conn, session_id))
+        delivered.update(metadata.pop(DELIVERED_STEER_IDS_METADATA, []))
         metadata[PAUSED_BATCH_METADATA] = {
             "turn_id": turn_id,
             "steers": previous.get("steers", seeded_steers),
@@ -6923,6 +6946,8 @@ class SessionDB:
             "deferred": [call_id for call_id in call_ids if call_id not in answered and call_id not in approvals],
             "snapshot": self._approval_batch_snapshot(anchor, results),
         }
+        if delivered:
+            metadata[PAUSED_BATCH_METADATA]["delivered_steer_ids"] = sorted(delivered)
         if seed_fingerprint is not None:
             metadata[PAUSED_BATCH_METADATA]["seed_fingerprint"] = seed_fingerprint
         conn.execute(

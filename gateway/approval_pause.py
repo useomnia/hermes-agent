@@ -2,7 +2,10 @@
 
 import json
 
-from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA, tool_batch_tail
+from tools.tool_pause import (
+    DELIVERED_STEER_IDS_METADATA, PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA,
+    tool_batch_tail,
+)
 
 APPROVAL_OUTPUT_METADATA = "_omnio_approval_output"
 
@@ -93,6 +96,10 @@ def parse_approval_checkpoint(value):
     anchor, results = tool_batch_tail(messages)
     call_ids = _batch_call_ids(anchor)
     metadata = _pause_display_metadata(anchor)
+    if DELIVERED_STEER_IDS_METADATA in metadata:
+        delivered = metadata[DELIVERED_STEER_IDS_METADATA]
+        if not isinstance(delivered, list) or not all(_identifier(steer_id) for steer_id in delivered):
+            raise ValueError("Invalid delivered steer IDs in checkpoint")
     if RESUME_STEERS_METADATA in metadata:
         steers = metadata[RESUME_STEERS_METADATA]
         if not isinstance(steers, dict):
@@ -101,7 +108,7 @@ def parse_approval_checkpoint(value):
             parse_approval_resume_steer({"id": steer_id, "text": text})
     if len(messages) != 1 + len(results) or any(
         not _identifier(row.get("tool_call_id")) or not isinstance(row.get("content"), (str, list))
-        or RESUME_STEERS_METADATA in _pause_display_metadata(row)
+        or {RESUME_STEERS_METADATA, DELIVERED_STEER_IDS_METADATA}.intersection(_pause_display_metadata(row))
         for row in results
     ):
         raise ValueError("Invalid result rows in checkpoint")
@@ -128,7 +135,7 @@ def contains_pause_metadata(messages, *, allow_pending_steers=False):
     return any(keys.intersection(_pause_display_metadata(row)) for row in messages)
 
 
-def transform_approval_output(db, session_id, predecessor_turn_id, turn_id, resume):
+def transform_approval_output(db, session_id, predecessor_turn_id, resume):
     """Apply plugins outside the SQLite write lock to a verified open call."""
     from hermes_cli.plugins import has_hook
 
@@ -151,10 +158,11 @@ def transform_approval_output(db, session_id, predecessor_turn_id, turn_id, resu
     call = next(
         item for item in checkpoint["messages"][0]["tool_calls"] if item["id"] == resume["call_id"]
     )
-    return _transform_saved_output(call["function"], resume["output"], session_id, resume["call_id"], turn_id)
+    return _transform_saved_output(call["function"], resume["output"], resume["call_id"])
 
 
-def _transform_saved_output(function, output, session_id, call_id, turn_id):
+def _transform_saved_output(function, output, call_id):
+    """Keep the hook inputs stable when the same call moves to a new run."""
     from model_tools import transform_tool_result
 
     try:
@@ -162,13 +170,11 @@ def _transform_saved_output(function, output, session_id, call_id, turn_id):
     except (KeyError, TypeError, json.JSONDecodeError):
         return None
     return transform_tool_result(
-        function["name"], args, output,
-        task_id=session_id, session_id=session_id, tool_call_id=call_id,
-        turn_id=turn_id, api_request_id="", duration_ms=0,
+        function["name"], args, output, tool_call_id=call_id,
     )
 
 
-def transform_seeded_approval_outputs(messages, session_id):
+def transform_seeded_approval_outputs(messages):
     """Apply the approval result pipeline to raw outputs from Omnia's projection."""
     from hermes_cli.plugins import has_hook
 
@@ -189,7 +195,7 @@ def transform_seeded_approval_outputs(messages, session_id):
             if not isinstance(output, str) or not function or not _identifier(function.get("name")):
                 raise ValueError("Seeded approval output must match an assistant tool call")
             if transform:
-                transformed = _transform_saved_output(function, output, session_id, call_id, None)
+                transformed = _transform_saved_output(function, output, call_id)
                 if transformed is not None:
                     output = transformed
             metadata = {key: value for key, value in metadata.items() if key != APPROVAL_OUTPUT_METADATA}

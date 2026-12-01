@@ -3558,10 +3558,12 @@ def extract_api_error_context(error: Exception) -> Dict[str, Any]:
 
 
 
-def _requeue_pending_steer(agent, steer_text: str) -> None:
+def _requeue_pending_steer(agent, steer_text: str, steer_ids=()) -> None:
     def requeue():
         existing = getattr(agent, "_pending_steer", None)
         agent._pending_steer = steer_text + ("\n" + existing if existing else "")
+        if steer_ids:
+            agent._pending_steer_ids = (*steer_ids, *getattr(agent, "_pending_steer_ids", ()))
 
     lock = getattr(agent, "_pending_steer_lock", None)
     if lock is None:
@@ -3575,13 +3577,13 @@ def recover_unsubmitted_steers(agent, messages: list) -> None:
     """Return only runtime-owned, exact tail rows that never entered a model call."""
     pending = getattr(agent, "_unsubmitted_steers", [])
     while pending:
-        row, text = pending.pop()
+        row, text, *receipt = pending.pop()
         if not messages or messages[-1] is not row:
             continue
         if row.get("role") != "user" or row.get("content") != format_steer_marker(text):
             continue
         messages.pop()
-        _requeue_pending_steer(agent, text)
+        _requeue_pending_steer(agent, text, *receipt)
 
 
 def take_interrupted_steer(agent, messages: list):
@@ -3619,18 +3621,23 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     if not any(isinstance(msg, dict) and msg.get("role") == "tool" for msg in tail):
         return
     deliver_context_notes(agent, messages)
-    steer_text = agent._drain_pending_steer()
+    from tools.tool_pause import approval_pause_run
+
+    if approval_pause_run.get() is not None:
+        steer_text, steer_ids = agent._take_pending_steer()
+    else:
+        steer_text, steer_ids = agent._drain_pending_steer(), ()
     if not steer_text:
         return
     if getattr(agent, "_interrupt_requested", False) and not agent._has_pending_redirect():
-        _requeue_pending_steer(agent, steer_text)
+        _requeue_pending_steer(agent, steer_text, steer_ids)
         return
     row = {"role": "user", "content": format_steer_marker(steer_text)}
     messages.append(row)
     unsubmitted = getattr(agent, "_unsubmitted_steers", None)
     if unsubmitted is None:
         unsubmitted = agent._unsubmitted_steers = []
-    unsubmitted.append((row, steer_text))
+    unsubmitted.append((row, steer_text, steer_ids) if steer_ids else (row, steer_text))
     _ra().logger.info(
         "Delivered /steer to agent after tool batch (%d chars) as new user message: %s",
         len(steer_text),

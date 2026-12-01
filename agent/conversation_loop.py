@@ -162,6 +162,19 @@ _API_CALL_MODULES = frozenset({
 })
 
 
+def _persist_submitted_steer_ids(agent, messages, history, submitted):
+    """Save the IDs after transport submission and before another tool can park."""
+    from tools.tool_pause import DELIVERED_STEER_IDS_METADATA
+
+    received = False
+    for row, _text, *receipt in submitted:
+        if receipt and receipt[0] and any(message is row for message in messages):
+            row.setdefault("display_metadata", {})[DELIVERED_STEER_IDS_METADATA] = list(receipt[0])
+            received = True
+    if received:
+        agent._flush_messages_to_session_db(messages, history)
+
+
 def _apply_active_turn_redirect(agent: Any, messages: List[Dict[str, Any]], text: str) -> None:
     """Append a provider-safe checkpoint and correction to the live turn.
 
@@ -1319,17 +1332,15 @@ def run_conversation(
         from agent.prompt_builder import format_steer_marker
         from tools.tool_pause import DELIVERED_STEER_ID_METADATA
 
-        delivered_steer_ids = {
-            (row.get("display_metadata") or {}).get(DELIVERED_STEER_ID_METADATA)
-            for row in messages if row.get("role") == "user"
-        }
+        consumed_ids = agent._session_db.delivered_approval_steer_ids(agent.session_id)
+        consumed_ids.update(checkpoint.get("delivered_steer_ids", ()))
         resume_steer_rows = [
             {
                 "role": "user", "content": format_steer_marker(text),
                 "display_metadata": {DELIVERED_STEER_ID_METADATA: steer_id},
             }
             for steer_id, text in checkpoint.get("steers", {}).items()
-            if steer_id not in delivered_steer_ids
+            if steer_id not in consumed_ids
         ]
         resume_notes = []
         resume_input_rows = resume_steer_rows
@@ -1514,8 +1525,15 @@ def run_conversation(
         )
 
     pauses = None
+    pending_redirect_receipt = None
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
-        _redirect_text = None if protect_resume else agent._drain_pending_redirect()
+        redirect_ids = ()
+        if protect_resume:
+            _redirect_text = None
+        elif pause_run is not None:
+            _redirect_text, redirect_ids = agent._take_pending_redirect()
+        else:
+            _redirect_text = agent._drain_pending_redirect()
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)
             if isinstance(original_user_message, str):
@@ -1523,7 +1541,10 @@ def run_conversation(
                     f"{original_user_message}\n\n"
                     f"User correction during the turn: {_redirect_text}"
                 )
-            agent._persist_session(messages, conversation_history)
+            if redirect_ids:
+                pending_redirect_receipt = (messages[-1], _redirect_text, redirect_ids)
+            else:
+                agent._persist_session(messages, conversation_history)
 
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
@@ -2458,6 +2479,7 @@ def run_conversation(
                         _use_streaming = False
 
                 def _perform_api_call(next_api_kwargs):
+                    nonlocal pending_redirect_receipt
                     from agent.chat_completion_helpers import log_openrouter_request_reasoning
 
                     log_openrouter_request_reasoning(agent, next_api_kwargs, api_request_id)
@@ -2471,13 +2493,21 @@ def run_conversation(
                         raise InterruptedError("Operation interrupted before model dispatch")
                     # Calling the transport is the submission boundary, even if it
                     # returns no response. A later Stop must not replay this input.
+                    submitted_steers = getattr(agent, "_unsubmitted_steers", ())
                     agent._unsubmitted_steers = []
-                    if _use_streaming:
-                        _response = agent._interruptible_streaming_api_call(
-                            next_api_kwargs, on_first_delta=_stop_spinner
-                        )
-                    else:
-                        _response = agent._interruptible_api_call(next_api_kwargs)
+                    if pending_redirect_receipt is not None:
+                        submitted_steers = [*submitted_steers, pending_redirect_receipt]
+                        pending_redirect_receipt = None
+                    try:
+                        if _use_streaming:
+                            _response = agent._interruptible_streaming_api_call(
+                                next_api_kwargs, on_first_delta=_stop_spinner
+                            )
+                        else:
+                            _response = agent._interruptible_api_call(next_api_kwargs)
+                    finally:
+                        if pause_run is not None and submitted_steers:
+                            _persist_submitted_steer_ids(agent, messages, conversation_history, submitted_steers)
                     # Streams translate apply_patch calls as they arrive; a
                     # non-streamed response (including a stream request served
                     # by the direct path) is translated here.
