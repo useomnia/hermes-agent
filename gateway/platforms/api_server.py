@@ -94,8 +94,10 @@ except ImportError:
 
 from tools.tool_pause import (
     ApprovalPauseRun,
-    approval_execution_key,
     bind_approval_pause_run,
+)
+from gateway.approval_pause import (
+    contains_pause_metadata, parse_approval_checkpoint, parse_approval_resume, parse_pause_ack,
 )
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -130,6 +132,7 @@ from gateway.run_idempotency import (
     RunIdempotencyMismatch,
     RunIdempotencyRecord,
     RunIdempotencyStore,
+    TurnStopped,
     request_fingerprint,
 )
 
@@ -1719,6 +1722,27 @@ def _project_subagent_progress(preview: Any, fields: Dict[str, Any]) -> Dict[str
     return value
 
 
+def _turn_stopped_response():
+    return web.json_response(
+        _openai_error("Stop fenced this Turn", code="turn_stopped"), status=409,
+    )
+
+
+def _turn_scope_conflict():
+    return web.json_response(
+        _openai_error("Turn is bound to another session", code="turn_id_conflict"), status=409,
+    )
+
+
+def _approval_pause_ack_conflict():
+    return web.json_response(
+        _openai_error(
+            "Approval acknowledgement conflicts with the open batch", code="approval_pause_ack_conflict",
+        ),
+        status=409,
+    )
+
+
 def _paused_approval_response():
     return web.json_response(
         _openai_error("Session has a paused approval. Resume the approval first.", code="approval_paused"),
@@ -1829,6 +1853,9 @@ class APIServerAdapter(BasePlatformAdapter):
         # Each run serializes steering with its own lifecycle lock so a slow
         # native steer cannot delay unrelated runs.
         self._run_lifecycles: Dict[str, Dict[str, Any]] = {}
+        self._approval_pause_waiters: dict[str, tuple[dict[str, str], asyncio.Future]] = {}
+        self._approval_pause_acks: dict[str, dict[tuple[str, str], str]] = {}
+
         # Stop is cooperative: the executor thread may outlive the HTTP request.
         self._stopping_run_ids: set[str] = set()
         # Pollable run status for dashboards and external control-plane UIs.
@@ -2488,6 +2515,8 @@ class APIServerAdapter(BasePlatformAdapter):
             ("PATCH", "/api/sessions/{session_id}", self._handle_patch_session),
             ("DELETE", "/api/sessions/{session_id}", self._handle_delete_session),
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
+            ("GET", "/api/sessions/{session_id}/approval-pause", self._handle_approval_pause_checkpoint),
+            ("POST", "/api/sessions/{session_id}/approval-pause/close", self._handle_seal_approval_pause),
             ("PUT", "/api/sessions/{session_id}/messages", self._handle_replace_session_messages),
             ("DELETE", "/api/sessions/{session_id}/messages", self._handle_delete_session_messages),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
@@ -2518,6 +2547,8 @@ class APIServerAdapter(BasePlatformAdapter):
             ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
             ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
             ("POST", "/v1/runs/{run_id}/stop", self._handle_stop_run),
+            ("POST", "/v1/turns/{turn_id}/stop", self._handle_stop_turn),
+            ("POST", "/v1/runs/{run_id}/approval-pause/ack", self._handle_approval_pause_ack),
             ("POST", "/v1/runs/{run_id}/steer", self._handle_steer_run),
             ("GET", "/v1/runs/{run_id}/steers/{steer_id}", self._handle_run_steer_status),
             ("POST", "/v1/runs/{run_id}/user-input", self._handle_run_user_input),
@@ -3870,6 +3901,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
                 "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
                 "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
+                "turn_stop": {"method": "POST", "path": "/v1/turns/{turn_id}/stop"},
+                "approval_pause_ack": {"method": "POST", "path": "/v1/runs/{run_id}/approval-pause/ack"},
                 "run_steer": {"method": "POST", "path": "/v1/runs/{run_id}/steer"},
                 "run_user_input": {"method": "POST", "path": "/v1/runs/{run_id}/user-input"},
                 "omnio_quiescence": {
@@ -3888,6 +3921,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_update": {"method": "PATCH", "path": "/api/sessions/{session_id}"},
                 "session_delete": {"method": "DELETE", "path": "/api/sessions/{session_id}"},
                 "session_messages": {"method": "GET", "path": "/api/sessions/{session_id}/messages"},
+                "approval_pause_checkpoint": {"method": "GET", "path": "/api/sessions/{session_id}/approval-pause"},
+                "approval_pause_close": {"method": "POST", "path": "/api/sessions/{session_id}/approval-pause/close"},
                 "session_messages_replace": {
                     "method": "PUT",
                     "path": "/api/sessions/{session_id}/messages",
@@ -4226,6 +4261,49 @@ class APIServerAdapter(BasePlatformAdapter):
             [],
         )
 
+    def _approval_session_busy(self, session_id, profile, *, pause_enabled, turn_id=None):
+        return any(
+            status.get("session_id") == session_id
+            and status.get("owner_profile") == profile
+            and status.get("status") in {"queued", "running", "waiting_for_approval", "stopping"}
+            and (pause_enabled or status.get("approval_pause"))
+            and (turn_id is None or status.get("turn_id") != turn_id)
+            for status in self._run_statuses.values()
+        )
+
+    async def _await_approval_pause_ack(self, run_id, emitter, approvals):
+        if run_id in self._stopping_run_ids:
+            return {"outcome": "closed"}
+        decision = asyncio.get_running_loop().create_future()
+        self._approval_pause_waiters[run_id] = (approvals, decision)
+        try:
+            event = emitter.approval_pause_requested(approvals)
+            if event is None and not decision.done():
+                return {"outcome": "closed"}
+            return await decision
+        finally:
+            self._approval_pause_waiters.pop(run_id, None)
+
+    async def _prepare_approval_resume(
+        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
+    ):
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return web.json_response(
+                _openai_error("Session database unavailable", code="session_db_unavailable"),
+                status=503,
+            )
+        if not await asyncio.to_thread(
+            db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
+        ):
+            return web.json_response(
+                _openai_error(
+                    "Approval resume conflicts with the session tail", code="approval_resume_conflict",
+                ),
+                status=409,
+            )
+        return None
+
     async def _approval_pause_session_error(self, session_id):
         db = await self._ensure_session_db_async()
         if db is not None and (await asyncio.to_thread(db.has_paused_approval, session_id)) is True:
@@ -4460,15 +4538,76 @@ class APIServerAdapter(BasePlatformAdapter):
             "data": [self._message_response(m) for m in messages],
         })
 
+    async def _handle_approval_pause_checkpoint(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        if not self._api_key:
+            return web.json_response(_openai_error("Approval checkpoints require authentication"), status=403)
+        session_id = request.match_info["session_id"]
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return web.json_response(_openai_error("Session database unavailable"), status=503)
+
+        from hermes_state import PausedApprovalConflict
+
+        try:
+            checkpoint = await asyncio.to_thread(db.get_approval_pause_checkpoint, session_id)
+        except PausedApprovalConflict:
+            return _paused_approval_response()
+        if checkpoint is None:
+            return web.json_response(
+                _openai_error("No open approval checkpoint", code="approval_pause_not_found"),
+                status=404,
+            )
+        return web.json_response(checkpoint)
+
+    async def _handle_seal_approval_pause(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        if not self._api_key:
+            return web.json_response(_openai_error("Approval close requires authentication"), status=403)
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        predecessor = body.get("predecessor_turn_id")
+        try:
+            if not isinstance(predecessor, str) or not predecessor.strip():
+                raise ValueError("Approval close requires a predecessor Turn")
+            resume = parse_approval_resume(body.get("approval_resume"))
+        except ValueError as exc:
+            return web.json_response(
+                _openai_error(str(exc), code="invalid_approval_resume"), status=400,
+            )
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return web.json_response(_openai_error("Session database unavailable"), status=503)
+
+        session_id = request.match_info["session_id"]
+        profile = self._effective_request_profile()
+        async with self._run_admission_lock:
+            if self._approval_session_busy(session_id, profile, pause_enabled=True):
+                return _paused_approval_response()
+            try:
+                sealed = await asyncio.to_thread(db.seal_approval_pause, session_id, predecessor, resume)
+            except ValueError:
+                return web.json_response(
+                    _openai_error("Invalid approval output", code="invalid_approval_resume"), status=400,
+                )
+        if not sealed:
+            return web.json_response(
+                _openai_error("Approval close conflicts with the session tail", code="approval_resume_conflict"),
+                status=409,
+            )
+        return web.json_response({"status": "closed"})
+
     async def _handle_replace_session_messages(self, request: "web.Request") -> "web.Response":
         """PUT a full transcript, creating the session on a cold seed."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
         session_id = request.match_info["session_id"]
-        pause_error = await self._approval_pause_session_error(session_id)
-        if pause_error is not None:
-            return pause_error
         body, err = await self._read_json_body(request)
         if err:
             return err
@@ -4495,6 +4634,24 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
 
+        if contains_pause_metadata(messages):
+            return web.json_response(
+                _openai_error("Use the approval_pause field for a paused seed", code="invalid_approval_checkpoint"),
+                status=400,
+            )
+        checkpoint = None
+        if "approval_pause" in body:
+            if not self._api_key:
+                return web.json_response(_openai_error("Approval checkpoints require authentication"), status=403)
+            try:
+                checkpoint = parse_approval_checkpoint(body["approval_pause"])
+                if contains_pause_metadata(checkpoint["messages"]):
+                    raise ValueError("Checkpoint cannot contain internal pause metadata")
+            except ValueError as exc:
+                return web.json_response(
+                    _openai_error(str(exc), code="invalid_approval_checkpoint"), status=400,
+                )
+
         db = await self._ensure_session_db_async()
         if db is None:
             return web.json_response(
@@ -4510,13 +4667,24 @@ class APIServerAdapter(BasePlatformAdapter):
         from hermes_state import PausedApprovalConflict
 
         try:
-            await asyncio.to_thread(db.replace_messages, session_id, messages)
+            if checkpoint is None:
+                await asyncio.to_thread(db.replace_messages, session_id, messages)
+            else:
+                await asyncio.to_thread(
+                    db.replace_messages, session_id, messages, approval_pause=checkpoint,
+                )
         except PausedApprovalConflict:
             return _paused_approval_response()
+        except (ValueError, TypeError, OverflowError):
+            if checkpoint is None:
+                raise
+            return web.json_response(
+                _openai_error("Invalid checkpoint rows", code="invalid_approval_checkpoint"), status=400,
+            )
         return web.json_response({
             "object": "hermes.session.messages",
             "session_id": session_id,
-            "count": len(messages),
+            "count": len(messages) + (len(checkpoint["messages"]) if checkpoint else 0),
         })
 
     async def _handle_delete_session_messages(self, request: "web.Request") -> "web.Response":
@@ -7685,11 +7853,6 @@ class APIServerAdapter(BasePlatformAdapter):
         current = self._run_statuses.get(record.run_id)
         if current is not None:
             return current
-        turn_id = record.turn_id
-        generation = None
-        if turn_id.startswith("\0approval-pause:"):
-            _, raw_generation, turn_id = turn_id.split(":", 2)
-            generation = int(raw_generation)
         status = record.status
         failure_reason = record.failure_reason
         if status in {"queued", "running", "waiting_for_approval", "stopping"}:
@@ -7703,7 +7866,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 record.run_id,
                 record.session_id,
                 owner_profile=record.owner_profile,
-                turn_id=turn_id,
+                turn_id=record.turn_id,
             )
         except ValueError:
             # The process may have already swept this run's in-memory log;
@@ -7715,9 +7878,8 @@ class APIServerAdapter(BasePlatformAdapter):
             created_at=record.created_at,
             session_id=record.session_id,
             owner_profile=record.owner_profile,
-            turn_id=turn_id,
+            turn_id=record.turn_id,
             failure_reason=failure_reason,
-            **({"execution_generation": generation} if generation is not None else {}),
         )
         if status in {"completed", "failed", "cancelled", "paused"}:
             self._turn_event_logs.mark_terminal(
@@ -7750,7 +7912,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._submit_run_reservation_io(
                     current.get("owner_profile"),
                     "update_status",
-                    turn_id=approval_execution_key(turn_id, current.get("execution_generation")),
+                    turn_id=turn_id,
                     status=status,
                     failure_reason=current.get("failure_reason"),
                     updated_at=now,
@@ -8069,6 +8231,9 @@ class APIServerAdapter(BasePlatformAdapter):
         if agent is None and task is None:
             return False
         self._stopping_run_ids.add(run_id)
+        pause_wait = self._approval_pause_waiters.get(run_id)
+        if pause_wait is not None and not pause_wait[1].done():
+            pause_wait[1].set_result({"outcome": "closed"})
         fields: Dict[str, Any] = {"last_event": "run.stopping"}
         if failure_reason:
             fields["failure_reason"] = failure_reason
@@ -8534,23 +8699,23 @@ class APIServerAdapter(BasePlatformAdapter):
         raw_input = body.get("input")
         resume = body.get("approval_resume")
         has_resume = "approval_resume" in body
-        generation = body.get("execution_generation")
+        predecessor_turn_id = body.get("predecessor_turn_id")
         pause_enabled = body.get("approval_pause") is True or has_resume
-        if (
-            (pause_enabled and (type(generation) is not int or generation < 0))
-            or (not pause_enabled and "execution_generation" in body)
-            or (has_resume and (
-                "continuation" in body
-                or not isinstance(resume, dict)
-                or set(resume) != {"approval_id", "call_id", "output"}
-                or not all(isinstance(resume[key], str) for key in resume)
-                or not resume["approval_id"] or not resume["call_id"]
-            ))
-        ):
-            return web.json_response(
-                _openai_error("Invalid approval pause or resume", code="invalid_approval_resume"),
-                status=400,
-            )
+        if has_resume:
+            try:
+                resume = parse_approval_resume(resume)
+                if (
+                    "continuation" in body or raw_input is not None
+                    or not isinstance(predecessor_turn_id, str)
+                    or not 0 < len(predecessor_turn_id) <= 255
+                    or predecessor_turn_id != predecessor_turn_id.strip()
+                    or "\0" in predecessor_turn_id
+                ):
+                    raise ValueError("Approval resume requires a predecessor Turn and no input")
+            except ValueError as exc:
+                return web.json_response(
+                    _openai_error(str(exc), code="invalid_approval_resume"), status=400,
+                )
         continuation = "continuation" in body or has_resume
         continuation_close: Optional[Dict[str, Any]] = None
         continuation_notes: List[str] = []
@@ -8717,6 +8882,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if pause_enabled and (
             not self._api_key or not turn_id or not explicit_session_id or interaction_forbidden
             or ("continuation" in body and not has_resume)
+            or (has_resume and predecessor_turn_id == turn_id)
         ):
             return web.json_response(
                 _openai_error(
@@ -8725,19 +8891,18 @@ class APIServerAdapter(BasePlatformAdapter):
                 ),
                 status=400,
             )
-        pause_run = ApprovalPauseRun(turn_id, generation, has_resume) if pause_enabled else None
-        reservation_key = approval_execution_key(turn_id, generation)
+        pause_run = ApprovalPauseRun(turn_id, predecessor_turn_id if has_resume else None) if pause_enabled else None
         request_profile = self._effective_request_profile()
+        if turn_id:
+            stopped = await self._run_reservation_io(request_profile, "get_stop", turn_id)
+            if stopped is not None:
+                if stopped.session_id != explicit_session_id or stopped.owner_profile != request_profile:
+                    return _turn_scope_conflict()
+                return _turn_stopped_response()
         if explicit_session_id and self._api_key:
-            active = any(
-                status.get("session_id") == explicit_session_id
-                and status.get("owner_profile") == request_profile
-                and status.get("status") in {"queued", "running", "waiting_for_approval", "stopping"}
-                and (pause_enabled or status.get("execution_generation") is not None)
-                and (status.get("turn_id"), status.get("execution_generation")) != (turn_id, generation)
-                for status in self._run_statuses.values()
-            )
-            if active:
+            if self._approval_session_busy(
+                explicit_session_id, request_profile, pause_enabled=pause_enabled, turn_id=turn_id,
+            ):
                 return web.json_response(
                     _openai_error("Session already has an active execution", code="session_execution_active"),
                     status=409,
@@ -8747,7 +8912,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 if error is not None:
                     # An opted-in start can still replay its own paused admission.
                     existing = (
-                        await self._run_reservation_io(request_profile, "get", reservation_key)
+                        await self._run_reservation_io(request_profile, "get", turn_id)
                         if pause_enabled else None
                     )
                     if existing is None or existing.session_id != explicit_session_id:
@@ -8790,7 +8955,7 @@ class APIServerAdapter(BasePlatformAdapter):
             # that run; its tail may have moved on since, so it must not be
             # closed again.
             try:
-                already_reserved = await self._run_reservation_io(request_profile, "get", reservation_key)
+                already_reserved = await self._run_reservation_io(request_profile, "get", turn_id)
                 if already_reserved is not None and already_reserved.session_id != explicit_session_id:
                     raise RunIdempotencyMismatch("turn_id is reserved for a different run")
             except RunIdempotencyMismatch:
@@ -8956,31 +9121,34 @@ class APIServerAdapter(BasePlatformAdapter):
                     ),
                     status=400,
                 )
-            if has_resume and already_reserved is None:
-                db = await self._ensure_session_db_async()
-                if db is None:
-                    return web.json_response(
-                        _openai_error("Session database unavailable", code="session_db_unavailable"),
-                        status=503,
-                    )
-                if not await asyncio.to_thread(
-                    db.complete_approval_pause, session_id, turn_id, generation, resume,
-                    idempotency_fingerprint,
-                ):
-                    return web.json_response(
-                        _openai_error("Approval resume conflicts with the session tail", code="approval_resume_conflict"),
-                        status=409,
-                    )
+            recover_queued_resume = (
+                has_resume and already_reserved is not None
+                and already_reserved.status == "queued"
+                and already_reserved.run_id not in self._run_lifecycles
+            )
+            if recover_queued_resume and already_reserved.request_fingerprint != idempotency_fingerprint:
+                return web.json_response(
+                    _openai_error("turn_id was already used with different request semantics", code="turn_id_conflict"),
+                    status=409,
+                )
+            if has_resume and (already_reserved is None or recover_queued_resume):
+                error = await self._prepare_approval_resume(
+                    session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint,
+                )
+                if error is not None:
+                    return error
                 conversation_history = await self._conversation_history_for_session(session_id)
             try:
                 record, is_new = await self._run_reservation_io(
                     request_profile, "reserve",
-                    turn_id=reservation_key,
+                    turn_id=turn_id,
                     run_id=run_id,
                     request_fingerprint=idempotency_fingerprint,
                     session_id=session_id or run_id,
                     owner_profile=request_profile,
                 )
+            except TurnStopped:
+                return _turn_stopped_response()
             except RunIdempotencyMismatch:
                 return web.json_response(
                     _openai_error("turn_id was already used with different request semantics", code="turn_id_conflict"),
@@ -8993,7 +9161,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=503,
                     headers={"Retry-After": "1"},
                 )
-            if not is_new:
+            if not is_new and not (recover_queued_resume and record.status == "queued"):
                 status = self._restore_idempotent_run(record)
                 response_headers = (
                     {"X-Hermes-Session-Key": gateway_session_key}
@@ -9047,7 +9215,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 model=body.get("model", self._model_name),
                 owner_profile=request_profile,
                 **({"turn_id": turn_id} if turn_id else {}),
-                **({"execution_generation": generation} if pause_enabled else {}),
+                **({"approval_pause": True} if pause_enabled else {}),
                 error="Unable to initialize run",
                 last_event="run.failed",
                 failure_reason="run_initialization_failed",
@@ -9538,7 +9706,7 @@ class APIServerAdapter(BasePlatformAdapter):
             model=body.get("model", self._model_name),
             owner_profile=request_profile,
             **({"turn_id": turn_id} if turn_id else {}),
-            **({"execution_generation": generation} if pause_enabled else {}),
+            **({"approval_pause": True} if pause_enabled else {}),
         )
         self._run_lifecycles[run_id] = {
             "accepting": True,
@@ -9554,7 +9722,7 @@ class APIServerAdapter(BasePlatformAdapter):
             result: Any = None
             agent: Any = None
             try:
-                admitted_status = self._set_run_status(run_id, "running")
+                admitted_status = self._run_statuses[run_id] if has_resume else self._set_run_status(run_id, "running")
                 emitter.response_started()
                 if (
                     run_id in self._stopping_run_ids
@@ -9613,6 +9781,9 @@ class APIServerAdapter(BasePlatformAdapter):
 
                 agent = await self._run_in_executor_tracked(_build_agent)
                 agent._preserve_durable_user_turns = uses_session_history and turn_id is not None
+                if pause_run is not None:
+                    # Checkpoints and child admission address the same durable session.
+                    agent.compression_in_place = True
                 agent.context_notes_callback = _context_notes_cb
 
                 def _memory_review_cb(summary: str) -> None:
@@ -9718,7 +9889,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     except RuntimeError:
                         pass
 
-                def _run_sync():
+                def _run_sync(history, active_pause, no_user):
                     from gateway.session_context import clear_session_vars
                     from tools.approval import (
                         register_gateway_notify,
@@ -9818,21 +9989,21 @@ class APIServerAdapter(BasePlatformAdapter):
                             else:
                                 expanded_message = (
                                     None
-                                    if continuation
+                                    if no_user
                                     else self._maybe_expand_slash_command(
                                         user_message, effective_task_id
                                     )
                                 )
-                                with bind_approval_pause_run(pause_run):
+                                with bind_approval_pause_run(active_pause):
                                     r = agent.run_conversation(
                                         user_message=(
                                             expanded_message
                                             if expanded_message is not None
                                             else user_message
                                         ),
-                                        conversation_history=conversation_history,
+                                        conversation_history=history,
                                         task_id=effective_task_id,
-                                        **({"continuation": True} if continuation else {}),
+                                        **({"continuation": True} if no_user else {}),
                                     )
                         finally:
                             try:
@@ -9894,7 +10065,50 @@ class APIServerAdapter(BasePlatformAdapter):
                         }
                         return r, u
 
-                result, usage = await self._run_in_executor_tracked(_run_sync)
+                if has_resume:
+                    # A queued reservation survived a crash before this claim.
+                    # After the durable claim a retry must never dispatch again.
+                    claimed = await self._run_reservation_io(
+                        request_profile, "claim_queued_run", turn_id=turn_id, run_id=run_id,
+                    )
+                    if run_id in self._stopping_run_ids:
+                        self._set_run_status(
+                            run_id, "cancelled", last_event="run.cancelled", completed_at=time.time(),
+                        )
+                        emitter.response_incomplete()
+                        _legacy_terminal("run.cancelled")
+                        return
+                    if not claimed:
+                        emitter.response_failed(
+                            "Resume dispatch is already owned", code="resume_dispatch_claim_conflict",
+                        )
+                        return
+                    self._set_run_status(run_id, "running")
+
+                execution_history = conversation_history
+                run_pause = pause_run
+                no_user = continuation
+                while True:
+                    result, usage = await self._run_in_executor_tracked(
+                        lambda: _run_sync(execution_history, run_pause, no_user),
+                    )
+                    approvals = result.get("approval_pauses", {}) if isinstance(result, dict) else {}
+                    if not approvals:
+                        break
+                    await asyncio.sleep(0)
+                    _close_text_item()
+                    _close_reasoning_item()
+                    ack = await self._await_approval_pause_ack(run_id, emitter, approvals)
+                    if ack["outcome"] == "closed" or run_id in self._stopping_run_ids:
+                        result = {**result, "approval_pauses": {}, "interrupted": True}
+                        break
+                    if ack["outcome"] == "paused":
+                        break
+                    _emit_tool_end(ack["call_id"], "")
+                    agent._paused_tool_call_ids = set()
+                    execution_history = await self._conversation_history_for_session(session_id)
+                    run_pause = ApprovalPauseRun(turn_id, turn_id)
+                    no_user = True
                 missed_steer = await self._close_run_steering(run_id, agent)
                 result_pending_steer = (
                     result.get("pending_steer") if isinstance(result, dict) else None
@@ -9962,7 +10176,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         run_id, "paused", approvals=approval_pauses,
                         last_event="run.paused", completed_at=time.time(),
                     )
-                    emitter.response_paused(generation, approval_pauses)
+                    emitter.response_paused(approval_pauses)
                     _legacy_terminal("run.paused", approvals=approval_pauses)
                     return
 
@@ -10923,6 +11137,107 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return web.json_response({"object": "hermes.skills.reload", **diff})
 
+    @_admit_api_control_request
+    async def _handle_approval_pause_ack(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        if not self._api_key:
+            return web.json_response(_openai_error("Approval acknowledgement requires authentication"), status=403)
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        try:
+            ack = parse_pause_ack(body)
+            digest = request_fingerprint(ack)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="invalid_approval_pause_ack"), status=400)
+
+        run_id = request.match_info["run_id"]
+        status = self._run_statuses.get(run_id)
+        if status is None or status.get("owner_profile") != self._effective_request_profile():
+            return web.json_response(_openai_error("Run not found", code="run_not_found"), status=404)
+        async with self._run_admission_lock:
+            return await self._accept_approval_pause_ack(run_id, status, ack, digest)
+
+    async def _accept_approval_pause_ack(self, run_id, status, ack, digest):
+        key = (ack["call_id"], ack["approval_id"])
+        recorded = self._approval_pause_acks.get(run_id, {}).get(key)
+        waiting = self._approval_pause_waiters.get(run_id)
+        if recorded == digest:
+            return web.json_response({"status": "accepted"})
+        if (
+            recorded is not None or waiting is None or waiting[1].done()
+            or waiting[0].get(ack["call_id"]) != ack["approval_id"]
+        ):
+            return _approval_pause_ack_conflict()
+        if ack["outcome"] == "decided":
+            resolution = {key: ack[key] for key in ("approval_id", "call_id", "output")}
+            db = await self._ensure_session_db_async()
+            turn_id = status["turn_id"]
+            if db is None:
+                return web.json_response(_openai_error("Session database unavailable"), status=503)
+            if not await asyncio.to_thread(
+                db.complete_approval_pause, status["session_id"], turn_id, turn_id,
+                resolution, digest, continue_parent=True,
+            ):
+                return _approval_pause_ack_conflict()
+        self._approval_pause_acks.setdefault(run_id, {})[key] = digest
+        if not waiting[1].done():
+            waiting[1].set_result(ack)
+        return web.json_response({"status": "accepted"})
+
+    @_admit_api_control_request
+    async def _handle_stop_turn(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        if not self._api_key:
+            return web.json_response(_openai_error("Turn Stop requires authentication"), status=403)
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        turn_id = request.match_info["turn_id"]
+        session_id = body.get("session_id")
+        from gateway.session import _is_path_unsafe
+
+        if (
+            not 0 < len(turn_id) <= 255 or turn_id != turn_id.strip() or "\0" in turn_id
+            or not isinstance(session_id, str)
+            or not 0 < len(session_id) <= self._MAX_SESSION_HEADER_LEN
+            or session_id != session_id.strip() or re.search(r"[\r\n\x00]", session_id)
+            or _is_path_unsafe(session_id)
+        ):
+            return web.json_response(
+                _openai_error("Turn Stop requires a valid Turn and session", code="invalid_turn_stop"),
+                status=400,
+            )
+
+        # A lost HTTP acknowledgement must not abandon the interrupt after the
+        # durable fence has committed.
+        return await asyncio.shield(self._fence_and_interrupt_turn(turn_id, session_id))
+
+    async def _fence_and_interrupt_turn(self, turn_id, session_id):
+        profile = self._effective_request_profile()
+        async with self._run_admission_lock:
+            record = await self._run_reservation_io(profile, "get", turn_id)
+            task = self._active_run_tasks.get(record.run_id) if record is not None else None
+            active_run = record.run_id if task is not None and not task.done() else None
+            try:
+                fence = await self._run_reservation_io(
+                    profile, "stop_turn", turn_id=turn_id, session_id=session_id,
+                    owner_profile=profile, active_run_id=active_run,
+                )
+            except RunIdempotencyMismatch:
+                return _turn_scope_conflict()
+            if fence.run_id is not None:
+                self._interrupt_run(fence.run_id, "Turn Stop requested via API")
+
+        return web.json_response({
+            "turn_id": fence.turn_id, "session_id": fence.session_id,
+            "status": "fenced", "run_id": fence.run_id,
+        })
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -11113,6 +11428,7 @@ class APIServerAdapter(BasePlatformAdapter):
         ]
         for run_id in stale_statuses:
             self._run_statuses.pop(run_id, None)
+            self._approval_pause_acks.pop(run_id, None)
             self._run_steer_outcomes.pop(run_id, None)
             self._user_input_resolutions.pop(run_id, None)
 

@@ -6712,9 +6712,7 @@ class SessionDB:
             num_tool_calls = len(tool_calls) if isinstance(tool_calls, list) else 1
 
         def _do(conn):
-            checkpoint = self._paused_batch_checkpoint(conn, session_id)
-            if checkpoint and not checkpoint.get("resumed"):
-                raise PausedApprovalConflict("Session has a paused approval. Resume the approval first.")
+            self._require_approval_batch_writer(conn, session_id)
             active_lock = conn.execute(
                 "SELECT holder FROM compression_locks "
                 "WHERE session_id = ? AND expires_at > ?",
@@ -6789,7 +6787,7 @@ class SessionDB:
         """Read the exact active tail using the session transaction's snapshot."""
         rows = []
         cursor = conn.execute(
-            "SELECT id, role, content, tool_call_id, tool_calls, display_metadata "
+            f"SELECT id, {self._CONVERSATION_ROW_COLUMNS} "
             "FROM messages WHERE session_id = ? AND active = 1 ORDER BY id DESC",
             (session_id,),
         )
@@ -6813,9 +6811,50 @@ class SessionDB:
         metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
         return metadata.get(PAUSED_BATCH_METADATA)
 
+    def get_approval_pause_checkpoint(self, session_id):
+        """Export the private batch without running history repair."""
+        from tools.tool_pause import PAUSED_BATCH_METADATA
+
+        with self._lock:
+            anchor, results = self._approval_batch_rows(self._conn, session_id)
+        if anchor is None or anchor["role"] != "assistant":
+            return None
+        metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
+        checkpoint = metadata.get(PAUSED_BATCH_METADATA)
+        if not checkpoint or checkpoint.get("resumed"):
+            return None
+        if checkpoint["snapshot"] != self._approval_batch_snapshot(anchor, results):
+            raise PausedApprovalConflict("The stored approval batch has changed")
+        messages = self._rows_to_conversation(
+            [anchor, *results], session_id=session_id,
+            include_ancestors=False, repair_alternation=False,
+        )
+        display = messages[0].get("display_metadata") or {}
+        display.pop(PAUSED_BATCH_METADATA, None)
+        if not display:
+            messages[0].pop("display_metadata", None)
+        return {
+            "turn_id": checkpoint["turn_id"],
+            "approvals": [
+                {"call_id": call_id, "approval_id": approval_id}
+                for call_id, approval_id in checkpoint["approvals"].items()
+            ],
+            "deferred_call_ids": checkpoint["deferred"],
+            "messages": messages,
+        }
+
     def has_paused_approval(self, session_id):
         with self._lock:
             return bool(self._paused_batch_checkpoint(self._conn, session_id))
+
+    def _require_approval_batch_writer(self, conn, session_id):
+        from tools.tool_pause import approval_pause_run
+
+        checkpoint = self._paused_batch_checkpoint(conn, session_id)
+        if checkpoint:
+            run = approval_pause_run.get()
+            if not checkpoint.get("resumed") or run is None or run.turn_id != checkpoint.get("child_turn_id"):
+                raise PausedApprovalConflict("The approval batch is reserved for its continuation")
 
     def _require_editable_approval_tail(self, conn, session_id):
         if self._paused_batch_checkpoint(conn, session_id):
@@ -6829,42 +6868,137 @@ class SessionDB:
             "results": [(row["id"], row["tool_call_id"], row["content"]) for row in results],
         })
 
-    def record_approval_pause(self, session_id, turn_id, generation, approvals):
+    def record_approval_pause(self, session_id, turn_id, approvals, *, call_ids, answered_ids):
         """Protect the open batch without inserting or replacing transcript rows."""
+        return self._execute_write(
+            lambda conn: self._write_approval_checkpoint(
+                conn, session_id, turn_id, approvals,
+                expected_ids=(call_ids, answered_ids),
+            ),
+            patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S,
+        )
+
+    def _write_approval_checkpoint(
+        self, conn, session_id, turn_id, approvals, *, seed_fingerprint=None, expected_ids=None,
+    ):
         from tools.tool_pause import PAUSED_BATCH_METADATA
 
-        def write(conn):
-            anchor, results = self._approval_batch_rows(conn, session_id)
-            if anchor is None or anchor["role"] != "assistant" or not anchor["tool_calls"]:
-                raise ValueError("Approval pause has no assistant batch")
-            calls = json.loads(anchor["tool_calls"])
-            call_ids = [call["id"] for call in calls]
-            answered = [row["tool_call_id"] for row in results]
-            if (
-                len(set(call_ids)) != len(call_ids)
-                or len(set(answered)) != len(answered)
-                or not set(answered) <= set(call_ids)
-                or not set(approvals) <= set(call_ids) - set(answered)
-            ):
-                raise ValueError("Approval pause does not match the stored batch")
-            metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
-            metadata[PAUSED_BATCH_METADATA] = {
-                "turn_id": turn_id,
-                "generation": generation,
-                "approvals": approvals,
-                "deferred": [call_id for call_id in call_ids if call_id not in answered and call_id not in approvals],
-                "snapshot": self._approval_batch_snapshot(anchor, results),
-            }
-            conn.execute(
-                "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                (self._encode_display_metadata(metadata), anchor["id"]),
-            )
+        anchor, results = self._approval_batch_rows(conn, session_id)
+        if anchor is None or anchor["role"] != "assistant" or not anchor["tool_calls"]:
+            raise ValueError("Approval pause has no assistant batch")
+        calls = json.loads(anchor["tool_calls"])
+        call_ids = [call["id"] for call in calls]
+        answered = [row["tool_call_id"] for row in results]
+        if (
+            (expected_ids is not None and (call_ids, set(answered)) != expected_ids)
+            or len(set(call_ids)) != len(call_ids)
+            or len(set(answered)) != len(answered)
+            or not set(answered) <= set(call_ids)
+            or not set(approvals) <= set(call_ids) - set(answered)
+        ):
+            raise ValueError("Approval pause does not match the stored batch")
+        metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
+        metadata[PAUSED_BATCH_METADATA] = {
+            "turn_id": turn_id,
+            "approvals": approvals,
+            "deferred": [call_id for call_id in call_ids if call_id not in answered and call_id not in approvals],
+            "snapshot": self._approval_batch_snapshot(anchor, results),
+        }
+        if seed_fingerprint is not None:
+            metadata[PAUSED_BATCH_METADATA]["seed_fingerprint"] = seed_fingerprint
+        conn.execute(
+            "UPDATE messages SET display_metadata = ? WHERE id = ?",
+            (self._encode_display_metadata(metadata), anchor["id"]),
+        )
 
-            return metadata[PAUSED_BATCH_METADATA]
+        return metadata[PAUSED_BATCH_METADATA]
+
+    @staticmethod
+    def _approval_output_fingerprint(resume):
+        from gateway.run_idempotency import request_fingerprint
+
+        return request_fingerprint(resume)
+
+    def _append_approval_output(self, conn, session_id, anchor, resume):
+        from agent.redact import redact_sensitive_text
+
+        call_id = resume["call_id"]
+        call = next(call for call in json.loads(anchor["tool_calls"]) if call["id"] == call_id)
+        content = self._encode_content(redact_sensitive_text(resume["output"]))
+        conn.execute(
+            "INSERT INTO messages "
+            "(session_id, role, content, tool_call_id, tool_name, timestamp, observed, active) "
+            "VALUES (?, 'tool', ?, ?, ?, ?, 0, 1)",
+            (session_id, content, call_id, call["function"]["name"], time.time()),
+        )
+        conn.execute(
+            "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?", (session_id,),
+        )
+
+    def seal_approval_pause(self, session_id, predecessor_turn_id, resume):
+        """Close a parked call when Omnia has ended the reply without a child."""
+        from tools.tool_pause import PAUSED_BATCH_METADATA, SEALED_BATCH_METADATA
+
+        call_id = resume["call_id"]
+        digest = self._approval_output_fingerprint(resume)
+
+        def write(conn):
+            previous = conn.execute(
+                "SELECT display_metadata FROM messages WHERE session_id = ? "
+                "AND json_extract(display_metadata, ?) = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (session_id, f"$.{SEALED_BATCH_METADATA}.turn_id", predecessor_turn_id),
+            ).fetchone()
+            if previous is not None:
+                saved = self._decode_display_metadata(previous["display_metadata"])[SEALED_BATCH_METADATA]
+                return saved["outputs"].get(call_id) == digest
+            anchor, results = self._approval_batch_rows(conn, session_id)
+            if anchor is None or anchor["role"] != "assistant":
+                return False
+            metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
+            checkpoint = metadata.get(PAUSED_BATCH_METADATA)
+            if (
+                not checkpoint or checkpoint["turn_id"] != predecessor_turn_id
+                or checkpoint["approvals"].get(call_id) != resume["approval_id"]
+                or checkpoint["snapshot"] != self._approval_batch_snapshot(anchor, results)
+            ):
+                return False
+
+            outputs = checkpoint.setdefault("sealed_outputs", {})
+            if call_id in outputs:
+                return outputs[call_id] == digest
+            if checkpoint.get("resolved_call_id") == call_id:
+                if checkpoint["output_fingerprint"] != digest:
+                    return False
+            else:
+                self._append_approval_output(conn, session_id, anchor, resume)
+            outputs[call_id] = digest
+
+            calls = json.loads(anchor["tool_calls"])
+            if set(outputs) == set(checkpoint["approvals"]):
+                # Ordered calls behind the gate never started. Preserve their
+                # definitions for history without sending dangling calls to a model.
+                deferred = set(checkpoint["deferred"])
+                metadata[SEALED_BATCH_METADATA] = {
+                    "turn_id": predecessor_turn_id, "outputs": outputs,
+                    "deferred_calls": [call for call in calls if call["id"] in deferred],
+                }
+                metadata.pop(PAUSED_BATCH_METADATA)
+                calls = [call for call in calls if call["id"] not in deferred]
+            else:
+                _, updated_results = self._approval_batch_rows(conn, session_id)
+                checkpoint["snapshot"] = self._approval_batch_snapshot(anchor, updated_results)
+            conn.execute(
+                "UPDATE messages SET tool_calls = ?, display_metadata = ? WHERE id = ?",
+                (json.dumps(calls), self._encode_display_metadata(metadata), anchor["id"]),
+            )
+            return True
 
         return self._execute_write(write, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
-    def complete_approval_pause(self, session_id, turn_id, generation, resume, fingerprint):
+    def complete_approval_pause(
+        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, *, continue_parent=False,
+    ):
         """Verify and close the exact paused call under the session write fence."""
         from tools.tool_pause import PAUSED_BATCH_METADATA
 
@@ -6877,34 +7011,26 @@ class SessionDB:
             call_id = resume["call_id"]
             if (
                 not isinstance(checkpoint, dict)
-                or checkpoint["turn_id"] != turn_id
-                or checkpoint["generation"] + 1 != generation
+                or checkpoint["turn_id"] != predecessor_turn_id
+                or (turn_id == predecessor_turn_id) != continue_parent
+                or checkpoint.get("sealed_outputs")
                 or checkpoint["approvals"].get(call_id) != resume["approval_id"]
             ):
                 return False
             if checkpoint.get("resumed") is not None:
                 return (
                     checkpoint["resumed"] == fingerprint
+                    and checkpoint["child_turn_id"] == turn_id
                     and checkpoint["snapshot"] == self._approval_batch_snapshot(anchor, results)
                 )
             if checkpoint["snapshot"] != self._approval_batch_snapshot(anchor, results):
                 return False
-            from agent.redact import redact_sensitive_text
-
-            call = next(call for call in json.loads(anchor["tool_calls"]) if call["id"] == call_id)
-            content = self._encode_content(redact_sensitive_text(resume["output"]))
-            conn.execute(
-                "INSERT INTO messages "
-                "(session_id, role, content, tool_call_id, tool_name, timestamp, observed, active) "
-                "VALUES (?, 'tool', ?, ?, ?, ?, 0, 1)",
-                (session_id, content, call_id, call["function"]["name"], time.time()),
-            )
-            conn.execute(
-                "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?", (session_id,),
-            )
+            self._append_approval_output(conn, session_id, anchor, resume)
             _, closed_results = self._approval_batch_rows(conn, session_id)
             checkpoint["resumed"] = fingerprint
+            checkpoint["child_turn_id"] = turn_id
             checkpoint["resolved_call_id"] = call_id
+            checkpoint["output_fingerprint"] = self._approval_output_fingerprint(resume)
             checkpoint["snapshot"] = self._approval_batch_snapshot(anchor, closed_results)
             conn.execute(
                 "UPDATE messages SET display_metadata = ? WHERE id = ?",
@@ -7287,6 +7413,8 @@ class SessionDB:
         session_id: str,
         messages: List[Dict[str, Any]],
         active_only: bool = False,
+        *,
+        approval_pause: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Atomically replace the stored messages for a session.
 
@@ -7311,8 +7439,24 @@ class SessionDB:
 
         active_clause = " AND active = 1" if active_only else ""
 
+        seed_fingerprint = None
+        if approval_pause is not None:
+            from gateway.run_idempotency import request_fingerprint
+
+            seed_fingerprint = request_fingerprint({"prefix": messages, "pause": approval_pause})
+            messages = [*messages, *approval_pause["messages"]]
+
         def _do(conn):
-            self._require_editable_approval_tail(conn, session_id)
+            if approval_pause is not None:
+                saved = self._paused_batch_checkpoint(conn, session_id)
+                if saved and saved.get("seed_fingerprint") == seed_fingerprint:
+                    return
+                if conn.execute(
+                    "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (session_id,),
+                ).fetchone():
+                    raise PausedApprovalConflict("A paused batch seed requires a fresh session")
+            else:
+                self._require_editable_approval_tail(conn, session_id)
             session = conn.execute(
                 "SELECT ended_at, end_reason FROM sessions WHERE id = ?",
                 (session_id,),
@@ -7334,6 +7478,11 @@ class SessionDB:
             total_messages, total_tool_calls = self._insert_message_rows(
                 conn, session_id, messages
             )
+            if approval_pause is not None:
+                self._write_approval_checkpoint(
+                    conn, session_id, approval_pause["turn_id"],
+                    approval_pause["approvals"], seed_fingerprint=seed_fingerprint,
+                )
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, session_id),

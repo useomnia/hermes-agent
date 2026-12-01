@@ -1121,10 +1121,11 @@ def _finish_approval_pause(agent, messages, history, run, pauses, api_call_count
     approvals = {pause.call_id: pause.approval_id for pause in pauses}
     anchor, results = tool_batch_tail(messages)
     answered = {result["tool_call_id"] for result in results}
-    agent._paused_tool_call_ids = {call["id"] for call in anchor["tool_calls"]} - answered
+    call_ids = [call["id"] for call in anchor["tool_calls"]]
+    agent._paused_tool_call_ids = set(call_ids) - answered
     agent._flush_messages_to_session_db(messages, history)
     checkpoint = agent._session_db.record_approval_pause(
-        agent.session_id, run.turn_id, run.generation, approvals,
+        agent.session_id, run.turn_id, approvals, call_ids=call_ids, answered_ids=answered,
     )
     anchor.setdefault("display_metadata", {})[PAUSED_BATCH_METADATA] = checkpoint
     agent._session_messages = messages
@@ -1217,8 +1218,8 @@ def run_conversation(
     if protect_resume:
         if (
             not continuation or not checkpoint or not checkpoint.get("resumed")
-            or checkpoint["turn_id"] != pause_run.turn_id
-            or checkpoint["generation"] + 1 != pause_run.generation
+            or checkpoint["turn_id"] != pause_run.predecessor_turn_id
+            or checkpoint.get("child_turn_id") != pause_run.turn_id
         ):
             raise ValueError("Approval resume has no verified session checkpoint")
         protected_ids = [call["id"] for call in saved_batch["tool_calls"]]

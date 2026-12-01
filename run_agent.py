@@ -140,7 +140,7 @@ from model_tools import (
     handle_function_call,  # noqa: F401  # re-exported for tests that mock.patch("run_agent.handle_function_call")
     check_toolset_requirements,  # noqa: F401  # re-exported for tests that mock.patch("run_agent.check_toolset_requirements")
 )
-from tools.tool_pause import ToolApprovalPause
+from tools.tool_pause import ToolApprovalPause, paused_batch_checkpoint
 from tools.terminal_tool import cleanup_vm, get_active_env
 from tools.interrupt import set_interrupt as _set_interrupt
 from tools.browser_tool import cleanup_browser
@@ -1853,6 +1853,8 @@ class AIAgent:
         providers silently reject (returns empty content), causing the
         empty-retry loop to fire forever. (issue number to be backfilled once filed)
         """
+        if paused_batch_checkpoint(messages):
+            return
         # Pass 1: strip the flagged scaffolding messages themselves.
         dropped_scaffolding = False
         while (

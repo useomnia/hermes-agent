@@ -42,6 +42,8 @@ from agent.error_classifier import FailoverReason
 from agent.turn_context import drop_stale_api_content
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 
+from tools.tool_pause import paused_batch_checkpoint
+
 logger = logging.getLogger(__name__)
 
 
@@ -253,7 +255,7 @@ def sanitize_tool_call_arguments(
 ) -> int:
     """Repair corrupted assistant tool-call argument JSON in-place."""
     log = logger or logging.getLogger(__name__)
-    if not isinstance(messages, list):
+    if not isinstance(messages, list) or paused_batch_checkpoint(messages):
         return 0
 
     repaired = 0
@@ -516,7 +518,7 @@ def repair_message_sequence(
 
     Returns the number of repairs made (for logging/telemetry).
     """
-    if not messages:
+    if not messages or paused_batch_checkpoint(messages):
         return 0
 
     repairs = 0
@@ -2795,6 +2797,8 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     is present — so orphans from session loading or manual message
     manipulation are always caught.
     """
+    if paused_batch_checkpoint(messages):
+        raise ValueError("Approval batch must be resumed before provider repair")
     # --- Role allowlist: drop messages with roles the API won't accept ---
     filtered = []
     for msg in messages:

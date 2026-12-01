@@ -966,17 +966,26 @@ class TurnEventEmitter:
         )
         self.store.mark_terminal(self.run_id, "failed", failure_reason=code)
 
-    def response_paused(self, generation: int, approvals: Dict[str, str]) -> None:
+    def approval_pause_requested(self, approvals: Dict[str, str]) -> Optional[StoredTurnEvent]:
+        return self._emit(
+            "response.approval_pause_requested",
+            approvals=self._approval_ids(approvals),
+        )
+
+    @staticmethod
+    def _approval_ids(approvals: Dict[str, str]) -> List[Dict[str, str]]:
+        return [
+            {"call_id": call_id, "approval_id": approval_id}
+            for call_id, approval_id in approvals.items()
+        ]
+
+    def response_paused(self, approvals: Dict[str, str]) -> None:
         """End this execution's stream while keeping its logical Turn open."""
         self._emit(
             "response.paused",
             force_terminal=True,
             response=self._response("paused"),
-            execution_generation=generation,
-            approvals=[
-                {"call_id": call_id, "approval_id": approval_id}
-                for call_id, approval_id in approvals.items()
-            ],
+            approvals=self._approval_ids(approvals),
         )
         self.store.mark_terminal(self.run_id, "paused")
 

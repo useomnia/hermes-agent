@@ -27,14 +27,27 @@ _TABLE = "api_run_idempotency"
 # Steers a run accepted, by caller steer id. Kept as long as the run's row, so
 # a caller can learn after a gateway restart whether a steer reached the run.
 _STEER_TABLE = "api_run_steers"
+_STOP_TABLE = "api_turn_stop_fences"
 
 
 class RunIdempotencyMismatch(ValueError):
     """A reused Turn ID carried different immutable request semantics."""
 
 
+class TurnStopped(ValueError):
+    """Stop has durably fenced this Turn against further starts."""
+
+
 class RunReservationBusy(sqlite3.OperationalError):
     """The reservation write rolled back and a read confirmed no accepted ID."""
+
+
+@dataclass(frozen=True, slots=True)
+class TurnStopFence:
+    turn_id: str
+    session_id: str
+    owner_profile: str | None
+    run_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +119,14 @@ class RunIdempotencyStore:
                     PRIMARY KEY (run_id, steer_id)
                 )"""
             )
+            self._conn.execute(
+                f"""CREATE TABLE IF NOT EXISTS {_STOP_TABLE} (
+                    turn_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    owner_profile TEXT,
+                    run_id TEXT
+                )"""
+            )
             for suffix in ("", "-wal", "-shm"):
                 path = Path(str(self.db_path) + suffix)
                 if path.exists():
@@ -163,6 +184,42 @@ class RunIdempotencyStore:
             )
         return record, False
 
+    @staticmethod
+    def _stop_row(conn, turn_id):
+        return conn.execute(
+            f"SELECT * FROM {_STOP_TABLE} WHERE turn_id = ?", (turn_id,),
+        ).fetchone()
+
+    @staticmethod
+    def _check_stop_scope(row, session_id, owner_profile):
+        if row["session_id"] != session_id or row["owner_profile"] != owner_profile:
+            raise RunIdempotencyMismatch("Turn is bound to another session")
+
+    def get_stop(self, turn_id):
+        with self._lock:
+            row = self._stop_row(self._conn, turn_id)
+        return TurnStopFence(**dict(row)) if row is not None else None
+
+    def stop_turn(self, *, turn_id, session_id, owner_profile, active_run_id):
+        """Fence admission and preserve the original Stop verdict."""
+        with self._transaction() as conn:
+            saved = self._stop_row(conn, turn_id)
+            if saved is not None:
+                self._check_stop_scope(saved, session_id, owner_profile)
+                return TurnStopFence(**dict(saved))
+            run = conn.execute(
+                f"SELECT session_id, owner_profile, run_id FROM {_TABLE} WHERE turn_id = ?",
+                (turn_id,),
+            ).fetchone()
+            if run is not None:
+                self._check_stop_scope(run, session_id, owner_profile)
+            run_id = active_run_id if run is not None and run["run_id"] == active_run_id else None
+            conn.execute(
+                f"INSERT INTO {_STOP_TABLE} (turn_id, session_id, owner_profile, run_id) VALUES (?, ?, ?, ?)",
+                (turn_id, session_id, owner_profile, run_id),
+            )
+            return TurnStopFence(turn_id, session_id, owner_profile, run_id)
+
     def reserve(
         self,
         *,
@@ -175,6 +232,10 @@ class RunIdempotencyStore:
         now = time.time()
         try:
             with self._transaction() as conn:
+                stopped = self._stop_row(conn, turn_id)
+                if stopped is not None:
+                    self._check_stop_scope(stopped, session_id, owner_profile)
+                    raise TurnStopped("Stop fenced the Turn before dispatch")
                 row = conn.execute(
                     f"SELECT * FROM {_TABLE} WHERE turn_id = ?",
                     (turn_id,),
@@ -209,6 +270,16 @@ class RunIdempotencyStore:
             if record is not None:
                 return self._replay(record, request_fingerprint, owner_profile)
             raise RunReservationBusy("Turn reservation storage is busy") from exc
+
+    def claim_queued_run(self, *, turn_id: str, run_id: str) -> bool:
+        """Persist the dispatch boundary before any agent can execute this run."""
+        with self._transaction() as conn:
+            return conn.execute(
+                f"""UPDATE {_TABLE} SET status = 'running', updated_at = ?
+                    WHERE turn_id = ? AND run_id = ? AND status = 'queued'
+                    AND NOT EXISTS (SELECT 1 FROM {_STOP_TABLE} WHERE turn_id = ?)""",
+                (time.time(), turn_id, run_id, turn_id),
+            ).rowcount == 1
 
     def update_status(
         self,

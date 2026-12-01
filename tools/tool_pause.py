@@ -14,8 +14,11 @@ class ToolApprovalPause:
 @dataclass(frozen=True)
 class ApprovalPauseRun:
     turn_id: str
-    generation: int
-    resumed: bool = False
+    predecessor_turn_id: str | None = None
+
+    @property
+    def resumed(self) -> bool:
+        return self.predecessor_turn_id is not None
 
 
 approval_pause_run: ContextVar[ApprovalPauseRun | None] = ContextVar(
@@ -23,6 +26,7 @@ approval_pause_run: ContextVar[ApprovalPauseRun | None] = ContextVar(
 )
 
 PAUSED_BATCH_METADATA = "_omnio_paused_batch"
+SEALED_BATCH_METADATA = "_omnio_sealed_approval_batch"
 
 
 def tool_batch_tail(messages):
@@ -49,8 +53,5 @@ def bind_approval_pause_run(run):
 
 def paused_batch_checkpoint(messages):
     anchor, _ = tool_batch_tail(messages)
-    return ((anchor or {}).get("display_metadata") or {}).get(PAUSED_BATCH_METADATA)
-
-
-def approval_execution_key(turn_id, generation):
-    return turn_id if generation is None else f"\0approval-pause:{generation}:{turn_id}"
+    metadata = (anchor or {}).get("display_metadata")
+    return metadata.get(PAUSED_BATCH_METADATA) if isinstance(metadata, dict) else None
