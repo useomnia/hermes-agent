@@ -160,22 +160,6 @@ def test_transform_tool_result_runs_after_post_tool_call(monkeypatch):
         ("transform_tool_result", '{"raw": "value"}'),
     ]
 
-
-
-def test_transform_preserves_pending_approval_provenance(monkeypatch):
-    from tools.tool_approval import ServerApprovalPending
-
-    def transform(hook_name, **kwargs):
-        return [kwargs["result"] + " (formatted)"] if hook_name == "transform_tool_result" else []
-
-    result = _run_handle_function_call(
-        monkeypatch, dispatch_result=ServerApprovalPending("pending"), invoke_hook=transform,
-    )
-
-    assert result == "pending (formatted)"
-    assert isinstance(result, ServerApprovalPending)
-
-
 def test_transform_tool_result_integration_with_real_plugin(monkeypatch, tmp_path):
     """End-to-end: load a real plugin from HERMES_HOME and verify it rewrites results."""
     import yaml

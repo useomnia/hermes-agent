@@ -5320,6 +5320,14 @@ class _ServerApprovalFinal(NamedTuple):
     output: str
     meta: dict | None
 
+    def record(self, approval_call, expected_id: str | None = None) -> bool:
+        approval = (self.meta or {}).get("omnia/approval")
+        ident = approval.get("approvalId") if isinstance(approval, dict) else None
+        if not isinstance(ident, str) or not ident or (expected_id is not None and ident != expected_id):
+            return False
+        approval_call.completed(ident, self.output)
+        return True
+
     def decision(self, approval_id: str) -> tuple[str, str | None]:
         approval = (self.meta or {}).get("omnia/approval")
         if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
@@ -5332,7 +5340,7 @@ class _ServerApprovalFinal(NamedTuple):
         return "denied", None
 
 
-def _parse_approval_challenge(result, call_id):
+def _parse_approval_challenge(result, call_id, approval_call=None):
     from mcp.types import ElicitRequest
 
     requests = result.input_requests or {}
@@ -5351,6 +5359,8 @@ def _parse_approval_challenge(result, call_id):
         or approval.get("approvalId") != result.request_state
     ):
         raise _InvalidApprovalChallenge("MCP tool returned a mismatched approval request")
+    if approval_call is not None:
+        approval_call.opened(result.request_state)
     scopes = approval.get("scopes")
     if (
         not isinstance(scopes, list)
@@ -5396,8 +5406,11 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     """Send each MCP leg outside the card's wait and trust the final result."""
     from mcp.types import ElicitResult
 
-    from tools.interrupt import interruption_reason, is_interrupted
-    from tools.tool_approval import ServerApprovalPending, ServerToolApproval, server_tool_approval_denial
+    from tools.interrupt import interruption_reason, is_interrupted, tool_batch_deadline_expired
+    from tools.omnio_approval_state import current_server_approval
+    from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
+
+    approval_call = current_server_approval(call_id)
 
     def send(state=None, response=None):
         leg = _ApprovalRPCLeg()
@@ -5428,9 +5441,11 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
 
     result = send()
     if isinstance(result, _ServerApprovalFinal):
+        if approval_call is not None:
+            result.record(approval_call)
         return result.output
     try:
-        challenge = _parse_approval_challenge(result, call_id)
+        challenge = _parse_approval_challenge(result, call_id, approval_call)
     except _InvalidApprovalChallenge as exc:
         return json.dumps({"error": str(exc)})
 
@@ -5443,38 +5458,19 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             choice, wait_reason = card.wait()
             if wait_reason is not None and wait_reason in {"stopped", "no_surface", "script_timeout"}:
                 reason = wait_reason
+                if approval_call is not None and wait_reason == "stopped":
+                    approval_call.cancel()
                 return server_tool_approval_denial(wait_reason)
             # A local wake-up without an answer leaves the decision to Omnia.
             responses = None
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
-            try:
-                result = send(approval_id, responses)
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                timed_out = isinstance(exc, _MCPBatchDeadlineExpired)
-                if not timed_out and is_interrupted():
-                    raise InterruptedError("MCP call interrupted") from exc
-                if not _is_approval_rpc_transport_failure(exc):
-                    raise
-                reason = "outcome_unknown"
-                if not timed_out and not _is_failed_http_transport(exc):
-                    _bump_server_error(server.name)
-                note = (
-                    "The approval request timed out before its result was recorded."
-                    if timed_out else "The approval request ended before its result was recorded."
-                )
-                return ServerApprovalPending(json.dumps({
-                    "status": "timeout" if timed_out else "approval_pending",
-                    "note": (
-                        f"{note} The outcome is unknown. If the action runs, its result will arrive later. "
-                        "Do not repeat the call."
-                    ),
-                }))
+            result = send(approval_id, responses)
             if isinstance(result, _ServerApprovalFinal):
                 outcome, scope = result.decision(approval_id)
+                if approval_call is not None and not result.record(approval_call, approval_id):
+                    reason = "outcome_unknown"
                 return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
@@ -5483,14 +5479,24 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 if wait_reason == "superseded" or card.has_pending_steer():
                     reason = "superseded"
                 return server_tool_approval_denial(reason)
+        reason = "outcome_unknown"
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
-        if interruption_reason() == "interrupted" or card.has_pending_steer():
-            reason = "superseded"
+        interruption = interruption_reason()
+        if interruption == "timeout" or tool_batch_deadline_expired():
+            reason = "outcome_unknown"
+        else:
+            if approval_call is not None:
+                approval_call.cancel()
+            if interruption == "interrupted" or card.has_pending_steer():
+                reason = "superseded"
         raise
     except _InvalidApprovalChallenge as exc:
-        reason = None
+        reason = "outcome_unknown"
         return json.dumps({"error": str(exc)})
+    except Exception:
+        reason = "outcome_unknown"
+        raise
     finally:
         card.finish(outcome, scope, reason)
 
@@ -5502,7 +5508,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     ``handler(args_dict, **kwargs) -> str``
     """
 
-    def _handler(args: dict, **kwargs) -> str:
+    def _dispatch(args: dict, **kwargs) -> str:
         origin_meta = _origin_call_metadata()
 
         # Circuit breaker: if this server has failed too many times
@@ -5761,8 +5767,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 )
             return _run_on_mcp_loop(_call, timeout=remaining)
 
-        from tools.tool_approval import ServerApprovalPending
-
         try:
             result = _call_once()
             # The RPC round-trip completed, so the server is reachable —
@@ -5772,8 +5776,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # sniffing the payload for an "error" key conflated the two
             # and let a few bad-argument calls take a healthy server
             # "offline" for the whole cooldown.
-            if not isinstance(result, ServerApprovalPending):
-                _reset_server_error(server_name)
+            _reset_server_error(server_name)
             return result
         except _MCPBatchDeadlineExpired as exc:
             from tools.tool_approval import ToolApprovalDenial
@@ -5840,6 +5843,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     f"MCP call failed: {type(exc).__name__}: {_exc_str(exc)}"
                 )
             }, ensure_ascii=False)
+
+    def _handler(args: dict, **kwargs) -> str:
+        from tools.approval import get_current_tool_call_id
+        from tools.omnio_approval_state import ServerApprovalCall, current_server_approval
+
+        call_id = get_current_tool_call_id()
+        if not call_id.startswith("nested_") or current_server_approval(call_id) is not None:
+            return _dispatch(args, **kwargs)
+        # A script receives its nested tool's result directly, outside the
+        # model-message writer. Give it the same unresolved-call semantics.
+        approval = ServerApprovalCall(call_id)
+        with approval.bind():
+            result = _dispatch(args, **kwargs)
+        content, _ = approval.result(result)
+        return content
 
     return _handler
 

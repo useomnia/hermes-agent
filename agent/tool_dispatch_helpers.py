@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 from agent.tool_result_classification import (
     FILE_MUTATING_TOOL_NAMES as _FILE_MUTATING_TOOLS,
 )
+from tools.omnio_approval_state import ServerApprovalCall
 from tools.threat_patterns import scan_for_threats
 
 logger = logging.getLogger(__name__)
@@ -587,6 +588,8 @@ def make_tool_result_message(
     tool_call_id: str,
     *,
     effect_disposition: str | None = None,
+    approval_call: ServerApprovalCall | None = None,
+    interrupted: bool = False,
 ) -> dict:
     """Build a tool-result message dict with both the OpenAI-format ``name``
     field (required by the wire format and provider adapters) and the internal
@@ -607,7 +610,12 @@ def make_tool_result_message(
     The outer list itself is rebuilt rather than returned by identity, so
     callers should compare by value, not by ``is``.
     """
-    wrapped = _maybe_wrap_untrusted(name, content)
+    approval_metadata = None
+    if approval_call is not None:
+        content, approval_metadata = approval_call.result(content, interrupted=interrupted)
+    # Pending notes are Hermes-authored. Terminal replies are framed on
+    # serialization so both live and rehydrated replies are framed once.
+    wrapped = content if approval_metadata else _maybe_wrap_untrusted(name, content)
     message = {
         "role": "tool",
         "name": name,
@@ -622,6 +630,12 @@ def make_tool_result_message(
     else:
         if risk_metadata is not None:
             message["_tool_output_risk"] = risk_metadata
+    if approval_metadata is not None:
+        message["display_metadata"] = approval_metadata
+        if approval_metadata["_omnio_approval_placeholder"]:
+            effect_disposition = "unknown"
+        elif interrupted or effect_disposition == "unknown":
+            effect_disposition = None
     if effect_disposition is not None:
         message["effect_disposition"] = effect_disposition
     return message

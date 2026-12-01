@@ -10,12 +10,15 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
+from gateway.run_idempotency import RunIdempotencyStore
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_state import SessionDB
 from tools import mcp_tool, tool_approval
@@ -79,7 +82,7 @@ def connectors(monkeypatch):
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
-        approval_legs_to_drop=0, replay_stored_reply=False,
+        approval_legs_to_drop=0, approval_http_failure=None, recorded_outputs={},
     )
     admission_lock = threading.Lock()
 
@@ -126,6 +129,9 @@ def connectors(monkeypatch):
                     return
                 if server_state.legacy or params["name"] == "read":
                     result = _tool_result("ran", outcome="not_required", approval_id=None)
+                elif "requestState" in params and server_state.approval_http_failure is not None:
+                    self.send_error(server_state.approval_http_failure)
+                    return
                 elif "requestState" in params and server_state.approval_legs_to_drop:
                     server_state.approval_legs_to_drop -= 1
                     self.connection.shutdown(socket.SHUT_RDWR)
@@ -166,13 +172,18 @@ def connectors(monkeypatch):
                         if not already_started and server_state.reply_gate is not None:
                             server_state.awaiting_admitted_reply.set()
                             server_state.reply_gate.wait(timeout=8)
-                        reply_unavailable = already_started and not server_state.replay_stored_reply
                         result = _tool_result(
-                            ALREADY_STARTED if reply_unavailable else "ran",
-                            error=reply_unavailable,
+                            ALREADY_STARTED if already_started else "ran",
+                            error=already_started,
                             outcome=None if server_state.omit_outcome else "allowed",
                             scope=decision, approval_id=approval_id,
                         )
+                if "requestState" in params and result.get("resultType") == "complete":
+                    key = "error" if result.get("isError") else "result"
+                    server_state.recorded_outputs.setdefault(
+                        params["_meta"]["omnia/toolCallId"],
+                        json.dumps({key: result["content"][0]["text"]}),
+                    )
                 leg = "initial" if "requestState" not in params else "retry"
                 if server_state.drop_replies.get(leg, 0):
                     server_state.drop_replies[leg] -= 1
@@ -636,9 +647,9 @@ def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
             state.reply_gate.set()
 
     assert result["read-call"] == {"result": "ran"}
-    write_result = str(result["write-call"]).lower()
-    assert '"status": "timeout"' in write_result
-    assert "timed out" in write_result and "outcome is unknown" in write_result
+    write_result = result["write-call"]
+    assert write_result["status"] == "approval_pending"
+    assert "outcome is unknown" in write_result["note"]
     write_message = next(msg for msg in messages if msg.get("tool_call_id") == "write-call")
     assert write_message["effect_disposition"] == "unknown"
     assert write_message["display_metadata"]["_omnio_approval_placeholder"] is True
@@ -791,19 +802,21 @@ def test_transport_resend_is_bounded(connectors):
 
 
 
-@pytest.mark.parametrize("outcome", ["once", "deny", "unanswered", "stored_reply", "reconnect_refused"])
-def test_known_approval_transport_failure_keeps_result_replaceable(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "once", "deny", "unanswered", "http_503", "reconnect_refused", "stopped", "steered",
+])
+async def test_known_approval_failure_keeps_result_replaceable(
     connectors, batch_agent, tmp_path, monkeypatch, outcome,
 ):
-    from gateway.platforms.api_server import _CONTINUATION_INTERRUPTED_RESULT, _parse_continuation
+    from gateway.platforms.api_server import _CONTINUATION_INTERRUPTED_RESULT
 
     state, start, events = connectors
     if outcome == "unanswered":
         monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
     start()
-    if outcome == "stored_reply":
-        state.drop_replies["retry"] = 1
-        state.replay_stored_reply = True
+    if outcome == "http_503":
+        state.approval_http_failure = 503
     elif outcome == "reconnect_refused":
         run_on_loop = mcp_tool._run_on_mcp_loop
 
@@ -816,8 +829,10 @@ def test_known_approval_transport_failure_keeps_result_replaceable(
 
         monkeypatch.setattr(mcp_tool, "_run_on_mcp_loop", fail_reply)
         monkeypatch.setattr(mcp_tool, "_signal_reconnect_and_wait", lambda *args, **kwargs: False)
-    else:
+    elif outcome == "unanswered":
         state.approval_legs_to_drop = 2
+    elif outcome in {"once", "deny"}:
+        state.drop_replies["retry"] = 2
 
     call = {
         "id": "write-call", "type": "function",
@@ -836,59 +851,200 @@ def test_known_approval_transport_failure_keeps_result_replaceable(
         with ThreadPoolExecutor(max_workers=1) as workers:
             future = workers.submit(_invoke_batch, batch_agent, [(WRITE_TOOL, "write-call")], messages)
             assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
-            if outcome != "unanswered":
+            if outcome == "stopped":
+                assert tool_approval.supersede_server_tool_approvals(SURFACE, stopped=True)
+            elif outcome == "steered":
+                assert tool_approval.supersede_server_tool_approvals(SURFACE)
+            elif outcome != "unanswered":
                 assert _record_and_reply(state, "deny" if outcome == "deny" else "once")
             result = future.result(timeout=3)["write-call"]
 
         [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
         assert saved["tool_call_id"] == "write-call"
-        if outcome == "stored_reply":
-            assert result == {"result": "ran"}
+        if outcome == "stopped":
+            assert '"status": "approval_skipped"' in saved["content"]
             assert saved["display_metadata"] is None
-            assert events.get(timeout=1)["interaction"]["answered"] == "once"
-            assert state.executions == ["write-call"]
-            assert state.calls[1] == state.calls[2]
+            assert saved["effect_disposition"] == "none"
+            assert len(state.calls) == 1
             return
-
-        assert '"status": "approval_pending"' in str(result)
-        assert "The outcome is unknown" in str(result)
+        assert result["status"] == "approval_pending"
+        assert "The outcome is unknown" in result["note"]
+        assert "Do not repeat the call" in result["note"]
+        assert saved["content"] == messages[-1]["content"]
+        assert "<untrusted_tool_result" not in saved["content"]
         assert saved["display_metadata"]["_omnio_approval_placeholder"] is True
         assert saved["effect_disposition"] == "unknown"
-        assert events.get(timeout=1)["interaction"] == {"timed_out": False}
+        completion = {"disposition": "supersede"} if outcome == "steered" else {"timed_out": False}
+        assert events.get(timeout=1)["interaction"] == completion
         assert events.empty()
-        assert state.executions == []
-        if outcome == "reconnect_refused":
-            assert len(state.calls) == 1
-        else:
-            assert len(state.calls) == 3
+        assert state.executions == (["write-call"] if outcome == "once" else [])
+        assert len(state.calls) == {"reconnect_refused": 1, "http_503": 2, "steered": 2}.get(outcome, 3)
+        if len(state.calls) == 3:
             assert state.calls[1] == state.calls[2]
-
-        def close(step=None):
-            return db.close_continuation_tail(
-                SESSION, _parse_continuation({"close": step}),
-                interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
-                is_interaction_tool=lambda _: False,
-            )
 
         if outcome == "unanswered":
             assert "inputResponses" not in state.calls[-1][1]
             db.append_message(SESSION, "user", "Ask about something else")
-            assert close() == ("ok", {"tail": "user", "closed": []})
+            assert db.close_continuation_tail(
+                SESSION, None, interrupted_content=_CONTINUATION_INTERRUPTED_RESULT,
+                is_interaction_tool=lambda _: False,
+            ) == ("ok", {"tail": "user", "closed": []})
             assert db.get_messages(SESSION)[-2] == saved
+        if outcome not in {"once", "deny"}:
             return
 
-        output = "The user denied this action." if outcome == "deny" else "The write ran."
-        status, info = close({
-            "kind": "approval_result", "approval_id": APPROVAL_ID, "tool_call_id": "write-call",
-            "tool": "write", "arguments": ARGS, "output": output,
-        })
-        assert status == "ok" and info["closed"] == ["write-call"]
+        # The connector handler recorded its actual output before losing the
+        # reply. The host delivers those bytes through the real v4 HTTP route.
+        output = state.recorded_outputs["write-call"]
+        adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
+        adapter._session_db = db
+        adapter._run_idempotency.close()
+        adapter._run_idempotency = RunIdempotencyStore(tmp_path / "runs.db")
+        app = web.Application()
+        app.router.add_post("/v1/runs", adapter._handle_runs)
+        app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+        agent = MagicMock(session_prompt_tokens=0, session_completion_tokens=0, session_total_tokens=0)
+        agent.run_conversation.return_value = {"final_response": "continued"}
+        async with TestClient(TestServer(app)) as client:
+            with patch.object(adapter, "_create_agent", return_value=agent):
+                headers = {"Authorization": "Bearer test-key"}
+                response = await client.post("/v1/runs", headers=headers, json={
+                    "input": None, "session_id": SESSION, "turn_id": "approval-delivery",
+                    "continuation": {"close": {
+                        "kind": "approval_result", "approval_id": APPROVAL_ID, "tool_call_id": "write-call",
+                        "tool": "write", "arguments": ARGS, "output": output,
+                    }},
+                })
+                assert response.status == 202, await response.text()
+                run_id = (await response.json())["run_id"]
+                stream = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
+                await stream.read()
+        history = agent.run_conversation.call_args.kwargs["conversation_history"]
+        assert history[-1]["content"] == output
         [completed] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
         assert completed["id"] == saved["id"]
         assert completed["content"] == output
         assert completed["display_metadata"]["_omnio_approval_placeholder"] is False
     finally:
         db.close()
+
+
+def test_parallel_deadline_grace_cannot_lose_pending_approval(connectors, batch_agent, monkeypatch):
+    state, start, events = connectors
+    start()
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "0.5")
+    entered = threading.Event()
+    release = threading.Event()
+    run_on_loop = mcp_tool._run_on_mcp_loop
+
+    def stalled_reply(call, **kwargs):
+        if state.decisions.get("write-call") and kwargs.get("approval_leg") is not None:
+            entered.set()
+            assert release.wait(timeout=5)
+        return run_on_loop(call, **kwargs)
+
+    monkeypatch.setattr(mcp_tool, "_run_on_mcp_loop", stalled_reply)
+    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    messages = []
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        future = workers.submit(_invoke_batch, batch_agent, calls, messages)
+        try:
+            assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+            assert _record_and_reply(state, "once")
+            assert entered.wait(timeout=2)
+            result = future.result(timeout=3)
+            assert result["write-call"]["status"] == "approval_pending"
+            [saved] = [row for row in messages if row.get("tool_call_id") == "write-call"]
+            assert saved["display_metadata"] == {"_omnio_approval_placeholder": True}
+            assert events.empty(), "the worker must still be waiting beyond the deadline grace"
+        finally:
+            release.set()
+        events.get(timeout=3)
+
+
+def test_live_reply_is_in_the_same_turns_model_receipt(connectors, batch_agent, tmp_path):
+    state, start, events = connectors
+    start()
+    batch_agent.client = MagicMock()
+    batch_agent._cached_system_prompt = "You are helpful."
+    batch_agent._use_prompt_caching = False
+    batch_agent.compression_enabled = False
+    batch_agent.save_trajectories = False
+    batch_agent._skip_mcp_refresh = True
+    batch_agent.tools = [{
+        "type": "function",
+        "function": {"name": WRITE_TOOL, "parameters": {"type": "object"}},
+    }]
+    batch_agent.valid_tool_names = {WRITE_TOOL}
+    batch_agent.approval_context_callback = MagicMock()
+    tool_call = SimpleNamespace(
+        id="write-call", type="function",
+        function=SimpleNamespace(name=WRITE_TOOL, arguments=json.dumps(ARGS)),
+    )
+    provider = batch_agent.client.chat.completions.create
+    provider.side_effect = [
+        SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=None, tool_calls=[tool_call]), finish_reason="tool_calls",
+        )], model="test/model", usage=None),
+        SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="Done", tool_calls=None), finish_reason="stop",
+        )], model="test/model", usage=None),
+    ]
+
+    def run():
+        with _approval_context():
+            return batch_agent.run_conversation("Write an example")
+
+    db = SessionDB(db_path=tmp_path / "live.db")
+    try:
+        db.create_session(SESSION, source="api_server")
+        batch_agent.session_id = SESSION
+        batch_agent._session_db = db
+        batch_agent._session_db_created = True
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            turn = workers.submit(run)
+            assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+            assert _record_and_reply(state, "once")
+            assert turn.result(timeout=5)["final_response"] == "Done"
+        batch_agent.approval_context_callback.assert_called_once_with([APPROVAL_ID])
+        [sent] = [
+            row for row in provider.call_args.kwargs["messages"] if row["role"] == "tool"
+        ]
+        assert sent["content"].count("<untrusted_tool_result ") == 1
+        [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+        assert saved["content"] == state.recorded_outputs["write-call"]
+        assert saved["display_metadata"] == {
+            "_omnio_approval_placeholder": False, "_omnio_approval_result_id": APPROVAL_ID,
+        }
+    finally:
+        db.close()
+
+
+def test_nested_pending_approval_promises_no_later_delivery(connectors):
+    from tools.code_execution_tool import _NestedToolDispatcher
+    from tools.interrupt import ToolExecutionScope
+
+    state, start, events = connectors
+    start()
+    state.approval_http_failure = 503
+    dispatcher = _NestedToolDispatcher(
+        "task", [], [0], 1, frozenset({WRITE_TOOL}), ToolExecutionScope(threading.Event()),
+    )
+
+    def run():
+        with _approval_context():
+            return json.loads(dispatcher.dispatch(WRITE_TOOL, ARGS))
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(run)
+        call_id = events.get(timeout=3)["toolCallId"]
+        assert call_id.startswith("nested_")
+        assert _record_and_reply(state, "once", call_id)
+        result = call.result(timeout=3)
+    assert result["status"] == "approval_pending"
+    assert "The outcome is unknown" in result["note"]
+    assert "arrive later" not in result["note"]
+    assert "<untrusted_tool_result" not in result["note"]
 
 
 @pytest.mark.asyncio
@@ -941,7 +1097,9 @@ async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
         if when == "during_final_reconcile":
             assert result["write-call"] == {"result": "ran"}
         else:
-            assert "approval_skipped" in str(result["write-call"])
+            assert result["write-call"]["status"] == "approval_pending"
+            [write] = [row for row in messages if row.get("tool_call_id") == "write-call"]
+            assert write["display_metadata"] == {"_omnio_approval_placeholder": True}
         assert result["read-call"] == {"result": "ran"}
         assert messages[-1]["role"] == "user"
         assert steer in messages[-1]["content"]

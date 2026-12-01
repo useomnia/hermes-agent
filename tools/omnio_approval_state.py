@@ -13,11 +13,74 @@ made elsewhere reaches a warm gateway on its next start or reload.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+class ServerApprovalCall:
+    """Share the server reply with the result writer, even if a worker is abandoned."""
+
+    def __init__(self, call_id: str):
+        self.call_id = call_id
+        self._lock = threading.Lock()
+        self._approval_id: str | None = None
+        self._output: str | None = None
+        self._cancelled = False
+
+    @contextmanager
+    def bind(self):
+        token = _current_server_approval.set(self)
+        try:
+            yield
+        finally:
+            _current_server_approval.reset(token)
+
+    def opened(self, approval_id: str) -> None:
+        with self._lock:
+            self._approval_id = approval_id
+
+    def completed(self, approval_id: str, output: str) -> None:
+        with self._lock:
+            self._approval_id = approval_id
+            self._output = output
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+
+    def result(self, fallback, *, interrupted: bool = False):
+        with self._lock:
+            ident, output, cancelled = self._approval_id, self._output, self._cancelled
+        if ident is None:
+            return fallback, None
+        if output is not None:
+            return output, {"_omnio_approval_placeholder": False, "_omnio_approval_result_id": ident}
+        if cancelled or interrupted:
+            return fallback, None
+
+        note = "The approval ended before its result was recorded. The outcome is unknown."
+        if not self.call_id.startswith("nested_"):
+            note += " If the action runs, its result will arrive later."
+        return json.dumps({
+            "status": "approval_pending", "note": f"{note} Do not repeat the call.",
+        }), {"_omnio_approval_placeholder": True}
+
+
+_current_server_approval: ContextVar[ServerApprovalCall | None] = ContextVar(
+    "server_approval_call", default=None,
+)
+
+
+def current_server_approval(call_id: str) -> ServerApprovalCall | None:
+    call = _current_server_approval.get()
+    return call if call is not None and call.call_id == call_id else None
+
 
 # Native MCP names use ``mcp__<server>__<tool>``. Existing durable approval
 # records may still contain the earlier flattened connector names, so both

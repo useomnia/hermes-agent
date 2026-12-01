@@ -1585,9 +1585,9 @@ def run_conversation(
                 and isinstance(display_metadata, dict)
                 and display_metadata.get("_omnio_approval_placeholder") is False
             ):
-                # Stored connector approvals bypass dispatch. Frame their raw
-                # output on the provider copy, including when a seed lacks a
-                # tool name or the saved call uses the tool search wrapper.
+                # Approval replies stay raw in history. Frame them only on
+                # the provider copy, including seed rows without a tool name
+                # and calls that use the tool search wrapper.
                 name = msg.get("tool_name")
                 source = name if isinstance(name, str) and name.startswith("mcp_") else "mcp__connectors"
                 api_msg["content"] = _maybe_wrap_untrusted(source, msg.get("content"), force=True)

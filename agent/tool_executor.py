@@ -54,7 +54,8 @@ from tools.tool_result_storage import (
     maybe_persist_tool_result,
     enforce_turn_budget,
 )
-from tools.tool_approval import ServerApprovalPending, ToolApprovalDenial
+from tools.omnio_approval_state import ServerApprovalCall
+from tools.tool_approval import ToolApprovalDenial
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -165,8 +166,16 @@ def _mark_omnio_timeout_tool_result(agent, tool_message: dict, tool_call_id: str
     """Keep expired Omnio HITL sentinels in-memory but out of SessionDB."""
     pending = getattr(agent, "_omnio_skip_persist_tool_call_ids", None)
     if isinstance(pending, set) and tool_call_id in pending:
-        tool_message["_omnio_skip_persist"] = True
+        if (tool_message.get("display_metadata") or {}).get("_omnio_approval_placeholder") is not True:
+            tool_message["_omnio_skip_persist"] = True
         pending.discard(tool_call_id)
+
+
+
+def _approval_call_interrupted(agent, call_id: str) -> bool:
+    pending = getattr(agent, "_omnio_skip_persist_tool_call_ids", None)
+    timed_out = isinstance(pending, set) and call_id in pending
+    return agent._interrupt_requested and not timed_out
 
 
 def _ra():
@@ -605,6 +614,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     # ── Concurrent execution ─────────────────────────────────────────
     # Each slot holds (function_name, function_args, function_result, duration, error_flag, blocked_flag, middleware_trace)
     results = [None] * num_tools
+    approval_calls = [ServerApprovalCall(tc.id) for tc in tool_calls]
     for i, (tc, name, args, middleware_trace, block_result, blocked_by_guardrail) in enumerate(parsed_calls):
         if block_result is not None:
             results[i] = (name, args, block_result, 0.0, True, True, middleware_trace)
@@ -646,16 +656,17 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         start = time.time()
         try:
             try:
-                result = agent._invoke_tool(
-                    function_name,
-                    function_args,
-                    effective_task_id,
-                    tool_call.id,
-                    messages=messages,
-                    pre_tool_block_checked=True,
-                    skip_tool_request_middleware=True,
-                    tool_request_middleware_trace=list(middleware_trace),
-                )
+                with approval_calls[index].bind():
+                    result = agent._invoke_tool(
+                        function_name,
+                        function_args,
+                        effective_task_id,
+                        tool_call.id,
+                        messages=messages,
+                        pre_tool_block_checked=True,
+                        skip_tool_request_middleware=True,
+                        tool_request_middleware_trace=list(middleware_trace),
+                    )
             except KeyboardInterrupt:
                 try:
                     agent.interrupt("keyboard interrupt")
@@ -911,7 +922,6 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # deadline snapshot (timed_out_indices, taken from not_done) and this
         # loop. Prefer that real result over a fabricated timeout message — the
         # tool genuinely succeeded, just slightly late.
-        approval_pending = False
         effect_disposition = None
         if i in timed_out_indices and r is None:
             suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
@@ -965,12 +975,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tool_duration = 0.0
         else:
             function_name, function_args, function_result, tool_duration, is_error, blocked, middleware_trace = r
-            approval_pending = isinstance(function_result, ServerApprovalPending)
             if blocked:
                 effect_disposition = "none"
             elif isinstance(function_result, ToolApprovalDenial):
                 effect_disposition = "none"
-            elif approval_pending or isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
+            elif isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
                 effect_disposition = "unknown"
 
             if not blocked:
@@ -1069,9 +1078,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             _tool_content,
             tc.id,
             effect_disposition=effect_disposition,
+            approval_call=approval_calls[i],
+            interrupted=_approval_call_interrupted(agent, tc.id),
         )
-        if approval_pending:
-            tool_message["display_metadata"] = {"_omnio_approval_placeholder": True}
         _mark_omnio_timeout_tool_result(agent, tool_message, tc.id)
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")
@@ -1145,6 +1154,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             break
 
         function_name = tool_call.function.name
+        approval_call = ServerApprovalCall(tool_call.id)
 
         function_args, malformed_args_result = _parse_tool_arguments(
             tool_call.function.arguments
@@ -1591,19 +1601,20 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 spinner.start()
             _spinner_result = None
             try:
-                function_result = _ra().handle_function_call(
-                    function_name, function_args, effective_task_id,
-                    tool_call_id=tool_call.id,
-                    session_id=agent.session_id or "",
-                    turn_id=getattr(agent, "_current_turn_id", "") or "",
-                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
-                    skip_pre_tool_call_hook=True,
-                    skip_tool_request_middleware=True,
-                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                    tool_request_middleware_trace=list(middleware_trace),
-                )
+                with approval_call.bind():
+                    function_result = _ra().handle_function_call(
+                        function_name, function_args, effective_task_id,
+                        tool_call_id=tool_call.id,
+                        session_id=agent.session_id or "",
+                        turn_id=getattr(agent, "_current_turn_id", "") or "",
+                        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                        enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                        skip_pre_tool_call_hook=True,
+                        skip_tool_request_middleware=True,
+                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                        tool_request_middleware_trace=list(middleware_trace),
+                    )
                 _spinner_result = function_result
             except KeyboardInterrupt:
                 function_result = _emit_cancelled_terminal_post_tool_call(
@@ -1633,19 +1644,20 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     agent._vprint(f"  {cute_msg}")
         else:
             try:
-                function_result = _ra().handle_function_call(
-                    function_name, function_args, effective_task_id,
-                    tool_call_id=tool_call.id,
-                    session_id=agent.session_id or "",
-                    turn_id=getattr(agent, "_current_turn_id", "") or "",
-                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
-                    skip_pre_tool_call_hook=True,
-                    skip_tool_request_middleware=True,
-                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                    tool_request_middleware_trace=list(middleware_trace),
-                )
+                with approval_call.bind():
+                    function_result = _ra().handle_function_call(
+                        function_name, function_args, effective_task_id,
+                        tool_call_id=tool_call.id,
+                        session_id=agent.session_id or "",
+                        turn_id=getattr(agent, "_current_turn_id", "") or "",
+                        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                        enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                        skip_pre_tool_call_hook=True,
+                        skip_tool_request_middleware=True,
+                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                        tool_request_middleware_trace=list(middleware_trace),
+                    )
             except KeyboardInterrupt:
                 _emit_cancelled_terminal_post_tool_call(
                     agent,
@@ -1666,11 +1678,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
-        approval_pending = isinstance(function_result, ServerApprovalPending)
         if isinstance(function_result, ToolApprovalDenial):
             effect_disposition = "none"
-        elif approval_pending:
-            effect_disposition = "unknown"
 
         if isinstance(function_result, str):
             result_preview = function_result if agent.verbose_logging else (
@@ -1787,9 +1796,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _tool_content,
             tool_call.id,
             effect_disposition=effect_disposition,
+            approval_call=approval_call,
+            interrupted=_approval_call_interrupted(agent, tool_call.id),
         )
-        if approval_pending:
-            tool_message["display_metadata"] = {"_omnio_approval_placeholder": True}
         _mark_omnio_timeout_tool_result(agent, tool_message, tool_call.id)
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")

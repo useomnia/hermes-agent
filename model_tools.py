@@ -1534,13 +1534,7 @@ def handle_function_call(
                 )
                 for hook_result in hook_results:
                     if isinstance(hook_result, str):
-                        from tools.tool_approval import ServerApprovalPending
-
-                        result = (
-                            ServerApprovalPending(hook_result)
-                            if isinstance(result, ServerApprovalPending)
-                            else hook_result
-                        )
+                        result = hook_result
                         break
         except Exception as _hook_err:
             logger.debug("transform_tool_result hook error: %s", _hook_err)
