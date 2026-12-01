@@ -5325,7 +5325,7 @@ class _ServerApprovalFinal(NamedTuple):
         ident = approval.get("approvalId") if isinstance(approval, dict) else None
         if not isinstance(ident, str) or not ident or (expected_id is not None and ident != expected_id):
             return False
-        approval_call.completed(ident, self.output)
+        approval_call.completed(ident)
         return True
 
     def decision(self, approval_id: str) -> tuple[str, str | None]:
@@ -5854,8 +5854,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # A script receives its nested tool's result directly, outside the
         # model-message writer. Give it the same unresolved-call semantics.
         approval = ServerApprovalCall(call_id)
-        with approval.bind():
-            result = _dispatch(args, **kwargs)
+        result = approval.invoke(_dispatch, args, **kwargs)
         content, _ = approval.result(result)
         return content
 

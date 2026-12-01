@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Callable, Optional
 
@@ -30,39 +29,49 @@ class ServerApprovalCall:
         self.call_id = call_id
         self._lock = threading.Lock()
         self._approval_id: str | None = None
-        self._output: str | None = None
+        self._terminal_reply = False
+        self._dispatch_returned = False
         self._cancelled = False
 
-    @contextmanager
-    def bind(self):
+    def invoke(self, dispatch, *args, **kwargs):
         token = _current_server_approval.set(self)
         try:
-            yield
+            content = dispatch(*args, **kwargs)
         finally:
             _current_server_approval.reset(token)
+        with self._lock:
+            self._dispatch_returned = True
+        return content
 
     def opened(self, approval_id: str) -> None:
         with self._lock:
             self._approval_id = approval_id
 
-    def completed(self, approval_id: str, output: str) -> None:
+    def completed(self, approval_id: str) -> None:
         with self._lock:
             self._approval_id = approval_id
-            self._output = output
+            self._terminal_reply = True
+
+    def discard_reply(self) -> None:
+        with self._lock:
+            self._terminal_reply = False
 
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
 
-    def result(self, fallback, *, interrupted: bool = False):
+    def result(self, content, *, result_available: bool = True):
         with self._lock:
-            ident, output, cancelled = self._approval_id, self._output, self._cancelled
+            ident = self._approval_id
+            terminal_reply = self._terminal_reply
+            result_available = result_available and self._dispatch_returned
+            cancelled = self._cancelled
         if ident is None:
-            return fallback, None
-        if output is not None:
-            return output, {"_omnio_approval_placeholder": False, "_omnio_approval_result_id": ident}
-        if cancelled or interrupted:
-            return fallback, None
+            return content, None
+        if result_available and terminal_reply:
+            return content, {"_omnio_approval_placeholder": False, "_omnio_approval_result_id": ident}
+        if result_available and cancelled:
+            return content, {"_omnio_approval_placeholder": True}
 
         note = "The approval ended before its result was recorded. The outcome is unknown."
         if not self.call_id.startswith("nested_"):

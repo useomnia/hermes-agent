@@ -83,6 +83,7 @@ def connectors(monkeypatch):
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
         approval_legs_to_drop=0, approval_http_failure=None, recorded_outputs={},
+        reply_recorded=threading.Event(), write_output="ran", read_approval_id=None,
     )
     admission_lock = threading.Lock()
 
@@ -128,7 +129,11 @@ def connectors(monkeypatch):
                     self.send_error(404)
                     return
                 if server_state.legacy or params["name"] == "read":
-                    result = _tool_result("ran", outcome="not_required", approval_id=None)
+                    approval_id = server_state.read_approval_id
+                    result = _tool_result(
+                        server_state.write_output if approval_id else "ran",
+                        outcome="not_required", approval_id=approval_id,
+                    )
                 elif "requestState" in params and server_state.approval_http_failure is not None:
                     self.send_error(server_state.approval_http_failure)
                     return
@@ -173,7 +178,7 @@ def connectors(monkeypatch):
                             server_state.awaiting_admitted_reply.set()
                             server_state.reply_gate.wait(timeout=8)
                         result = _tool_result(
-                            ALREADY_STARTED if already_started else "ran",
+                            ALREADY_STARTED if already_started else server_state.write_output,
                             error=already_started,
                             outcome=None if server_state.omit_outcome else "allowed",
                             scope=decision, approval_id=approval_id,
@@ -184,6 +189,7 @@ def connectors(monkeypatch):
                         params["_meta"]["omnia/toolCallId"],
                         json.dumps({key: result["content"][0]["text"]}),
                     )
+                    server_state.reply_recorded.set()
                 leg = "initial" if "requestState" not in params else "retry"
                 if server_state.drop_replies.get(leg, 0):
                     server_state.drop_replies[leg] -= 1
@@ -804,7 +810,7 @@ def test_transport_resend_is_bounded(connectors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    "once", "deny", "unanswered", "http_503", "reconnect_refused", "stopped", "steered",
+    "once", "deny", "unanswered", "http_503", "reconnect_refused", "stopped", "steered", "log_cap",
 ])
 async def test_known_approval_failure_keeps_result_replaceable(
     connectors, batch_agent, tmp_path, monkeypatch, outcome,
@@ -815,7 +821,9 @@ async def test_known_approval_failure_keeps_result_replaceable(
     if outcome == "unanswered":
         monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
     start()
-    if outcome == "http_503":
+    if outcome == "log_cap":
+        state.reply_gate = threading.Event()
+    elif outcome == "http_503":
         state.approval_http_failure = 503
     elif outcome == "reconnect_refused":
         run_on_loop = mcp_tool._run_on_mcp_loop
@@ -838,9 +846,18 @@ async def test_known_approval_failure_keeps_result_replaceable(
         "id": "write-call", "type": "function",
         "function": {"name": WRITE_TOOL, "arguments": json.dumps(ARGS)},
     }
+    calls = [(WRITE_TOOL, "write-call")]
+    if outcome == "log_cap":
+        calls.append((READ_TOOL, "read-call"))
     messages = [
         {"role": "user", "content": "Write an example"},
-        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {
+                **call, "id": call_id,
+                "function": {**call["function"], "name": name},
+            }
+            for name, call_id in calls
+        ]},
     ]
     db = SessionDB(db_path=tmp_path / "approval.db")
     try:
@@ -849,38 +866,52 @@ async def test_known_approval_failure_keeps_result_replaceable(
         batch_agent._session_db = db
         batch_agent._session_db_created = True
         with ThreadPoolExecutor(max_workers=1) as workers:
-            future = workers.submit(_invoke_batch, batch_agent, [(WRITE_TOOL, "write-call")], messages)
-            assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
-            if outcome == "stopped":
-                assert tool_approval.supersede_server_tool_approvals(SURFACE, stopped=True)
-            elif outcome == "steered":
-                assert tool_approval.supersede_server_tool_approvals(SURFACE)
-            elif outcome != "unanswered":
-                assert _record_and_reply(state, "deny" if outcome == "deny" else "once")
-            result = future.result(timeout=3)["write-call"]
+            future = workers.submit(_invoke_batch, batch_agent, calls, messages)
+            try:
+                assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+                if outcome == "stopped":
+                    assert tool_approval.supersede_server_tool_approvals(SURFACE, stopped=True)
+                elif outcome == "steered":
+                    assert tool_approval.supersede_server_tool_approvals(SURFACE)
+                elif outcome != "unanswered":
+                    assert _record_and_reply(state, "deny" if outcome == "deny" else "once")
+                if outcome == "log_cap":
+                    assert state.awaiting_admitted_reply.wait(timeout=2)
+                    gateway = APIServerAdapter(PlatformConfig(enabled=True))
+                    gateway._active_run_agents[SURFACE] = batch_agent
+                    gateway._handle_run_log_cap_exceeded(SURFACE)
+                    assert gateway._run_statuses[SURFACE]["failure_reason"] == "log_cap_exceeded"
+                result = future.result(timeout=4)["write-call"]
+            finally:
+                if state.reply_gate is not None:
+                    state.reply_gate.set()
 
-        [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+        [saved] = [row for row in db.get_messages(SESSION) if row["tool_call_id"] == "write-call"]
         assert saved["tool_call_id"] == "write-call"
+        assert saved["display_metadata"] == {"_omnio_approval_placeholder": True}
         if outcome == "stopped":
-            assert '"status": "approval_skipped"' in saved["content"]
-            assert saved["display_metadata"] is None
-            assert saved["effect_disposition"] == "none"
+            assert result["status"] == "approval_skipped"
+            assert saved["effect_disposition"] == "unknown"
             assert len(state.calls) == 1
             return
-        assert result["status"] == "approval_pending"
-        assert "The outcome is unknown" in result["note"]
-        assert "Do not repeat the call" in result["note"]
-        assert saved["content"] == messages[-1]["content"]
-        assert "<untrusted_tool_result" not in saved["content"]
-        assert saved["display_metadata"]["_omnio_approval_placeholder"] is True
-        assert saved["effect_disposition"] == "unknown"
-        completion = {"disposition": "supersede"} if outcome == "steered" else {"timed_out": False}
-        assert events.get(timeout=1)["interaction"] == completion
-        assert events.empty()
-        assert state.executions == (["write-call"] if outcome == "once" else [])
-        assert len(state.calls) == {"reconnect_refused": 1, "http_503": 2, "steered": 2}.get(outcome, 3)
-        if len(state.calls) == 3:
-            assert state.calls[1] == state.calls[2]
+        if outcome == "log_cap":
+            assert "interrupted" in saved["content"]
+            assert state.reply_recorded.wait(timeout=2)
+        else:
+            assert result["status"] == "approval_pending"
+            assert "The outcome is unknown" in result["note"]
+            assert "Do not repeat the call" in result["note"]
+            assert saved["content"] == messages[-1]["content"]
+            assert "<untrusted_tool_result" not in saved["content"]
+            assert saved["display_metadata"]["_omnio_approval_placeholder"] is True
+            assert saved["effect_disposition"] == "unknown"
+            completion = {"disposition": "supersede"} if outcome == "steered" else {"timed_out": False}
+            assert events.get(timeout=1)["interaction"] == completion
+            assert events.empty()
+            assert state.executions == (["write-call"] if outcome == "once" else [])
+            assert len(state.calls) == {"reconnect_refused": 1, "http_503": 2, "steered": 2}.get(outcome, 3)
+            if len(state.calls) == 3:
+                assert state.calls[1] == state.calls[2]
 
         if outcome == "unanswered":
             assert "inputResponses" not in state.calls[-1][1]
@@ -890,7 +921,7 @@ async def test_known_approval_failure_keeps_result_replaceable(
                 is_interaction_tool=lambda _: False,
             ) == ("ok", {"tail": "user", "closed": []})
             assert db.get_messages(SESSION)[-2] == saved
-        if outcome not in {"once", "deny"}:
+        if outcome not in {"once", "deny", "log_cap"}:
             return
 
         # The connector handler recorded its actual output before losing the
@@ -920,8 +951,9 @@ async def test_known_approval_failure_keeps_result_replaceable(
                 stream = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
                 await stream.read()
         history = agent.run_conversation.call_args.kwargs["conversation_history"]
-        assert history[-1]["content"] == output
-        [completed] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
+        [delivered] = [row for row in history if row.get("tool_call_id") == "write-call"]
+        assert delivered["content"] == output
+        [completed] = [row for row in db.get_messages(SESSION) if row["tool_call_id"] == "write-call"]
         assert completed["id"] == saved["id"]
         assert completed["content"] == output
         assert completed["display_metadata"]["_omnio_approval_placeholder"] is False
@@ -962,8 +994,35 @@ def test_parallel_deadline_grace_cannot_lose_pending_approval(connectors, batch_
         events.get(timeout=3)
 
 
-def test_live_reply_is_in_the_same_turns_model_receipt(connectors, batch_agent, tmp_path):
+@pytest.mark.parametrize("content_mode", ["normal", "preview", "redacted", "redacted_read"])
+def test_live_reply_is_in_the_same_turns_model_receipt(
+    connectors, batch_agent, tmp_path, monkeypatch, content_mode,
+):
     state, start, events = connectors
+    if content_mode == "preview":
+        from tools.budget_config import BudgetConfig
+
+        state.write_output = "Example text. " * 400
+        monkeypatch.setattr("agent.tool_executor.get_active_env", lambda _: None)
+        monkeypatch.setattr(
+            "agent.tool_executor._budget_for_agent",
+            lambda _: BudgetConfig(default_result_size=256, turn_budget=2000, preview_size=64),
+        )
+    elif content_mode in {"redacted", "redacted_read"}:
+        from hermes_cli import plugins
+
+        state.write_output = "secret-project-value"
+        manager = plugins.PluginManager()
+        monkeypatch.setattr(plugins, "_plugin_manager", manager)
+        context = plugins.PluginContext(plugins.PluginManifest(name="result-redaction"), manager)
+        context.register_hook(
+            "transform_tool_result",
+            lambda **fields: fields["result"].replace(state.write_output, "[redacted]"),
+        )
+    tool_name = WRITE_TOOL
+    if content_mode == "redacted_read":
+        state.read_approval_id = APPROVAL_ID
+        tool_name = READ_TOOL
     start()
     batch_agent.client = MagicMock()
     batch_agent._cached_system_prompt = "You are helpful."
@@ -973,13 +1032,13 @@ def test_live_reply_is_in_the_same_turns_model_receipt(connectors, batch_agent, 
     batch_agent._skip_mcp_refresh = True
     batch_agent.tools = [{
         "type": "function",
-        "function": {"name": WRITE_TOOL, "parameters": {"type": "object"}},
+        "function": {"name": tool_name, "parameters": {"type": "object"}},
     }]
-    batch_agent.valid_tool_names = {WRITE_TOOL}
+    batch_agent.valid_tool_names = {tool_name}
     batch_agent.approval_context_callback = MagicMock()
     tool_call = SimpleNamespace(
         id="write-call", type="function",
-        function=SimpleNamespace(name=WRITE_TOOL, arguments=json.dumps(ARGS)),
+        function=SimpleNamespace(name=tool_name, arguments=json.dumps(ARGS)),
     )
     provider = batch_agent.client.chat.completions.create
     provider.side_effect = [
@@ -1003,8 +1062,9 @@ def test_live_reply_is_in_the_same_turns_model_receipt(connectors, batch_agent, 
         batch_agent._session_db_created = True
         with ThreadPoolExecutor(max_workers=1) as workers:
             turn = workers.submit(run)
-            assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
-            assert _record_and_reply(state, "once")
+            if tool_name == WRITE_TOOL:
+                assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+                assert _record_and_reply(state, "once")
             assert turn.result(timeout=5)["final_response"] == "Done"
         batch_agent.approval_context_callback.assert_called_once_with([APPROVAL_ID])
         [sent] = [
@@ -1012,7 +1072,16 @@ def test_live_reply_is_in_the_same_turns_model_receipt(connectors, batch_agent, 
         ]
         assert sent["content"].count("<untrusted_tool_result ") == 1
         [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
-        assert saved["content"] == state.recorded_outputs["write-call"]
+        assert saved["content"] in sent["content"]
+        if content_mode == "preview":
+            assert "[Truncated: tool response was" in saved["content"]
+            assert len(saved["content"]) < 256
+            assert state.write_output not in sent["content"]
+        elif content_mode in {"redacted", "redacted_read"}:
+            assert json.loads(saved["content"]) == {"result": "[redacted]"}
+            assert state.write_output not in sent["content"]
+        else:
+            assert saved["content"] == state.recorded_outputs["write-call"]
         assert saved["display_metadata"] == {
             "_omnio_approval_placeholder": False, "_omnio_approval_result_id": APPROVAL_ID,
         }

@@ -589,7 +589,7 @@ def make_tool_result_message(
     *,
     effect_disposition: str | None = None,
     approval_call: ServerApprovalCall | None = None,
-    interrupted: bool = False,
+    result_available: bool = True,
 ) -> dict:
     """Build a tool-result message dict with both the OpenAI-format ``name``
     field (required by the wire format and provider adapters) and the internal
@@ -612,7 +612,7 @@ def make_tool_result_message(
     """
     approval_metadata = None
     if approval_call is not None:
-        content, approval_metadata = approval_call.result(content, interrupted=interrupted)
+        content, approval_metadata = approval_call.result(content, result_available=result_available)
     # Pending notes are Hermes-authored. Terminal replies are framed on
     # serialization so both live and rehydrated replies are framed once.
     wrapped = content if approval_metadata else _maybe_wrap_untrusted(name, content)
@@ -634,8 +634,6 @@ def make_tool_result_message(
         message["display_metadata"] = approval_metadata
         if approval_metadata["_omnio_approval_placeholder"]:
             effect_disposition = "unknown"
-        elif interrupted or effect_disposition == "unknown":
-            effect_disposition = None
     if effect_disposition is not None:
         message["effect_disposition"] = effect_disposition
     return message

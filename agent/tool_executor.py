@@ -172,12 +172,6 @@ def _mark_omnio_timeout_tool_result(agent, tool_message: dict, tool_call_id: str
 
 
 
-def _approval_call_interrupted(agent, call_id: str) -> bool:
-    pending = getattr(agent, "_omnio_skip_persist_tool_call_ids", None)
-    timed_out = isinstance(pending, set) and call_id in pending
-    return agent._interrupt_requested and not timed_out
-
-
 def _ra():
     """Lazy reference to ``run_agent`` so patches like ``run_agent._set_interrupt`` work."""
     import run_agent
@@ -656,17 +650,17 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         start = time.time()
         try:
             try:
-                with approval_calls[index].bind():
-                    result = agent._invoke_tool(
-                        function_name,
-                        function_args,
-                        effective_task_id,
-                        tool_call.id,
-                        messages=messages,
-                        pre_tool_block_checked=True,
-                        skip_tool_request_middleware=True,
-                        tool_request_middleware_trace=list(middleware_trace),
-                    )
+                result = approval_calls[index].invoke(
+                    agent._invoke_tool,
+                    function_name,
+                    function_args,
+                    effective_task_id,
+                    tool_call.id,
+                    messages=messages,
+                    pre_tool_block_checked=True,
+                    skip_tool_request_middleware=True,
+                    tool_request_middleware_trace=list(middleware_trace),
+                )
             except KeyboardInterrupt:
                 try:
                     agent.interrupt("keyboard interrupt")
@@ -1079,7 +1073,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tc.id,
             effect_disposition=effect_disposition,
             approval_call=approval_calls[i],
-            interrupted=_approval_call_interrupted(agent, tc.id),
+            result_available=r is not None,
         )
         _mark_omnio_timeout_tool_result(agent, tool_message, tc.id)
         messages.append(tool_message)
@@ -1601,20 +1595,20 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 spinner.start()
             _spinner_result = None
             try:
-                with approval_call.bind():
-                    function_result = _ra().handle_function_call(
-                        function_name, function_args, effective_task_id,
-                        tool_call_id=tool_call.id,
-                        session_id=agent.session_id or "",
-                        turn_id=getattr(agent, "_current_turn_id", "") or "",
-                        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                        enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
-                        skip_pre_tool_call_hook=True,
-                        skip_tool_request_middleware=True,
-                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                        tool_request_middleware_trace=list(middleware_trace),
-                    )
+                function_result = approval_call.invoke(
+                    _ra().handle_function_call,
+                    function_name, function_args, effective_task_id,
+                    tool_call_id=tool_call.id,
+                    session_id=agent.session_id or "",
+                    turn_id=getattr(agent, "_current_turn_id", "") or "",
+                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                    skip_pre_tool_call_hook=True,
+                    skip_tool_request_middleware=True,
+                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                    tool_request_middleware_trace=list(middleware_trace),
+                )
                 _spinner_result = function_result
             except KeyboardInterrupt:
                 function_result = _emit_cancelled_terminal_post_tool_call(
@@ -1644,20 +1638,20 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     agent._vprint(f"  {cute_msg}")
         else:
             try:
-                with approval_call.bind():
-                    function_result = _ra().handle_function_call(
-                        function_name, function_args, effective_task_id,
-                        tool_call_id=tool_call.id,
-                        session_id=agent.session_id or "",
-                        turn_id=getattr(agent, "_current_turn_id", "") or "",
-                        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-                        enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
-                        skip_pre_tool_call_hook=True,
-                        skip_tool_request_middleware=True,
-                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                        tool_request_middleware_trace=list(middleware_trace),
-                    )
+                function_result = approval_call.invoke(
+                    _ra().handle_function_call,
+                    function_name, function_args, effective_task_id,
+                    tool_call_id=tool_call.id,
+                    session_id=agent.session_id or "",
+                    turn_id=getattr(agent, "_current_turn_id", "") or "",
+                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                    skip_pre_tool_call_hook=True,
+                    skip_tool_request_middleware=True,
+                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                    tool_request_middleware_trace=list(middleware_trace),
+                )
             except KeyboardInterrupt:
                 _emit_cancelled_terminal_post_tool_call(
                     agent,
@@ -1797,7 +1791,6 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             tool_call.id,
             effect_disposition=effect_disposition,
             approval_call=approval_call,
-            interrupted=_approval_call_interrupted(agent, tool_call.id),
         )
         _mark_omnio_timeout_tool_result(agent, tool_message, tool_call.id)
         messages.append(tool_message)

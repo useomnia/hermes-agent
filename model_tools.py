@@ -1542,6 +1542,11 @@ def handle_function_call(
         return result
 
     except Exception as e:
+        from tools.omnio_approval_state import current_server_approval
+
+        approval_call = current_server_approval(tool_call_id or "")
+        if approval_call is not None:
+            approval_call.discard_reply()
         error_msg = f"Error executing {function_name}: {str(e)}"
         logger.exception(error_msg)
         return json.dumps({"error": _sanitize_tool_error(error_msg)}, ensure_ascii=False)

@@ -559,6 +559,25 @@ def test_replayed_approval_close_keeps_the_existing_output(db):
 
 
 
+
+@pytest.mark.asyncio
+async def test_approval_close_rejects_an_unrelated_completed_output(adapter, db):
+    close = _approval_result("stored outcome")
+    db.append_message(SESSION, "user", "Write it")
+    db.append_message(SESSION, "assistant", "", tool_calls=[_call("write-1", close["tool"])])
+    db.append_message(SESSION, "tool", "Unmarked fallback", tool_call_id="write-1")
+    before = db.get_messages(SESSION)
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent") as create_agent:
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue(close))
+            assert response.status == 409, await response.text()
+            assert (await response.json())["error"]["code"] == "continuation_conflict"
+            create_agent.assert_not_called()
+
+    assert db.get_messages(SESSION) == before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("placeholder", [
     "interrupted", "kept", "pending", "timeout", "new_interrupted", "missing",

@@ -7000,15 +7000,18 @@ class SessionDB:
                         return "not_resumable", {"reason": "unresolved_calls"}
                     metadata = self._decode_display_metadata(active_result["display_metadata"]) or {}
                     saved_id = metadata.get("_omnio_approval_result_id")
-                    if active_result["content"] == content and saved_id in (None, approval_id):
-                        _redact_saved_approval_call(conn, original_row)
-                        if saved_id is None or metadata.get(_APPROVAL_PLACEHOLDER) is not False:
-                            metadata["_omnio_approval_result_id"] = approval_id
-                            metadata[_APPROVAL_PLACEHOLDER] = False
-                            conn.execute(
-                                "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                                (self._encode_display_metadata(metadata), active_result["id"]),
-                            )
+                    if saved_id != approval_id and (saved_id is not None or active_result["content"] != content):
+                        return "conflict", {"reason": "approval_result_mismatch"}
+                    _redact_saved_approval_call(conn, original_row)
+                    # A live result may already be tagged but contain a
+                    # redaction or preview. Match its approval ID and keep
+                    # those bytes while confirming the pair for this Turn.
+                    metadata["_omnio_approval_result_id"] = approval_id
+                    metadata[_APPROVAL_PLACEHOLDER] = False
+                    conn.execute(
+                        "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                        (self._encode_display_metadata(metadata), active_result["id"]),
+                    )
                     return _with_notes(conn, anchor, {"closed": []})
                 siblings = [
                     call for call in _calls(original_row["tool_calls"])
