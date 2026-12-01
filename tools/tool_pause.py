@@ -25,9 +25,24 @@ approval_pause_run: ContextVar[ApprovalPauseRun | None] = ContextVar(
     "approval_pause_run", default=None,
 )
 
+batch_known_approvals: ContextVar[dict[str, ToolApprovalPause] | None] = ContextVar(
+    "batch_known_approvals", default=None,
+)
+
+
+@contextmanager
+def track_batch_known_approvals(known):
+    token = batch_known_approvals.set(known)
+    try:
+        yield
+    finally:
+        batch_known_approvals.reset(token)
+
+
 PAUSED_BATCH_METADATA = "_omnio_paused_batch"
 SEALED_BATCH_METADATA = "_omnio_sealed_approval_batch"
 RESUME_STEERS_METADATA = "_omnio_approval_resume_steers"
+DELIVERED_STEER_ID_METADATA = "_omnio_approval_resume_steer_id"
 
 
 def tool_batch_tail(messages):
@@ -41,6 +56,28 @@ def tool_batch_tail(messages):
     if not isinstance(anchor, dict) or anchor.get("role") != "assistant" or not anchor.get("tool_calls"):
         return None, []
     return anchor, messages[index + 1:]
+
+
+def without_checkpoint_tool_pairs(messages, checkpoint_messages):
+    """Keep the authoritative checkpoint's calls and discard projected duplicates."""
+    protected = {call["id"] for call in checkpoint_messages[0]["tool_calls"]}
+    prefix = []
+    for row in messages:
+        result_id = row.get("tool_call_id")
+        if row.get("role") == "tool" and isinstance(result_id, str) and result_id in protected:
+            continue
+        calls = row.get("tool_calls")
+        if row.get("role") == "assistant" and isinstance(calls, list):
+            kept = [
+                call for call in calls
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str) or call["id"] not in protected
+            ]
+            if len(kept) != len(calls):
+                if not kept:
+                    continue
+                row = {**row, "tool_calls": kept}
+        prefix.append(row)
+    return prefix
 
 
 @contextmanager

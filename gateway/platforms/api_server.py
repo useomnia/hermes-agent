@@ -94,11 +94,13 @@ except ImportError:
 
 from tools.tool_pause import (
     ApprovalPauseRun,
+    RESUME_STEERS_METADATA,
     bind_approval_pause_run,
+    without_checkpoint_tool_pairs,
 )
 from gateway.approval_pause import (
     contains_pause_metadata, parse_approval_checkpoint, parse_approval_resume,
-    parse_approval_resume_steer, parse_pause_ack, transform_approval_output,
+    parse_approval_resume_steer, parse_pause_ack, transform_approval_output, transform_seeded_approval_outputs,
 )
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -4322,29 +4324,42 @@ class APIServerAdapter(BasePlatformAdapter):
         finally:
             self._approval_pause_waiters.pop(run_id, None)
 
-    async def _prepare_approval_resume(
-        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, steer,
-    ):
+    async def _check_approval_resume(self, session_id, predecessor_turn_id, resume, steer):
         db = await self._ensure_session_db_async()
         if db is None:
             return web.json_response(
-                _openai_error("Session database unavailable", code="session_db_unavailable"),
-                status=503,
+                _openai_error("Session database unavailable", code="session_db_unavailable"), status=503,
             )
+        from hermes_state import PausedApprovalConflict
+
+        try:
+            checkpoint = await asyncio.to_thread(db.get_approval_pause_checkpoint, session_id)
+        except PausedApprovalConflict:
+            checkpoint = None
+        identity = {key: resume[key] for key in ("call_id", "approval_id")}
+        if checkpoint and checkpoint["turn_id"] == predecessor_turn_id and identity in checkpoint["approvals"]:
+            metadata = checkpoint["messages"][0].get("display_metadata") or {}
+            steers = metadata.get(RESUME_STEERS_METADATA, {})
+            if steer is None or steers.get(steer["id"], steer["text"]) == steer["text"]:
+                return None
+        return web.json_response(
+            _openai_error("Approval resume conflicts with the session tail", code="approval_resume_conflict"),
+            status=409,
+        )
+
+    async def _commit_approval_resume(
+        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, steer,
+    ) -> bool:
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return False
         canonical_output = await asyncio.to_thread(
             transform_approval_output, db, session_id, predecessor_turn_id, turn_id, resume,
         )
-        if not await asyncio.to_thread(
+        return await asyncio.to_thread(
             db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
             steer=steer, canonical_output=canonical_output,
-        ):
-            return web.json_response(
-                _openai_error(
-                    "Approval resume conflicts with the session tail", code="approval_resume_conflict",
-                ),
-                status=409,
-            )
-        return None
+        )
 
     async def _approval_pause_session_error(self, session_id):
         db = await self._ensure_session_db_async()
@@ -4599,7 +4614,9 @@ class APIServerAdapter(BasePlatformAdapter):
         from hermes_state import PausedApprovalConflict
 
         try:
-            checkpoint = await asyncio.to_thread(db.get_approval_pause_checkpoint, session_id)
+            checkpoint = await asyncio.to_thread(
+                db.get_approval_pause_checkpoint, session_id, include_resumed=True,
+            )
         except PausedApprovalConflict:
             return _paused_approval_response()
         if checkpoint is None:
@@ -4699,6 +4716,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 checkpoint = parse_approval_checkpoint(body["approval_pause"])
                 if contains_pause_metadata(checkpoint["messages"], allow_pending_steers=True):
                     raise ValueError("Checkpoint cannot contain internal pause metadata")
+                messages = without_checkpoint_tool_pairs(messages, checkpoint["messages"])
             except ValueError as exc:
                 return web.json_response(
                     _openai_error(str(exc), code="invalid_approval_checkpoint"), status=400,
@@ -4719,20 +4737,23 @@ class APIServerAdapter(BasePlatformAdapter):
         from hermes_state import PausedApprovalConflict
 
         try:
+            seed_fingerprint = None
+            if checkpoint is not None:
+                seed_fingerprint = request_fingerprint({"prefix": messages, "pause": checkpoint})
+            if self._api_key:
+                messages = await asyncio.to_thread(transform_seeded_approval_outputs, messages, session_id)
             if checkpoint is None:
                 await asyncio.to_thread(db.replace_messages, session_id, messages)
             else:
                 await asyncio.to_thread(
-                    db.replace_messages, session_id, messages, approval_pause=checkpoint,
+                    db.replace_messages, session_id, messages,
+                    approval_pause=checkpoint, approval_seed_fingerprint=seed_fingerprint,
                 )
         except PausedApprovalConflict:
             return _paused_approval_response()
         except (ValueError, TypeError, OverflowError):
-            if checkpoint is None:
-                raise
-            return web.json_response(
-                _openai_error("Invalid checkpoint rows", code="invalid_approval_checkpoint"), status=400,
-            )
+            code = "invalid_approval_checkpoint" if checkpoint is not None else "invalid_messages"
+            return web.json_response(_openai_error("Invalid session seed rows", code=code), status=400)
         return web.json_response({
             "object": "hermes.session.messages",
             "session_id": session_id,
@@ -8053,7 +8074,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent.add_context_notes(pending)
             return "queued"
 
-    async def _close_run_steering(self, run_id: str, agent: Any = None) -> Optional[str]:
+    async def _close_run_steering(
+        self, run_id: str, agent: Any = None, *, drain_undelivered: bool = True,
+    ) -> Optional[str]:
         """Close steering acceptance and drain the final undelivered artifact."""
         lifecycle = self._run_lifecycles.get(run_id)
         if lifecycle is None:
@@ -8069,6 +8092,8 @@ class APIServerAdapter(BasePlatformAdapter):
             ):
                 return None
             lifecycle["accepting"] = False
+            if not drain_undelivered:
+                return None
             pending = lifecycle.pop("pending", [])
             drain_agent = published_agent or agent
             if drain_agent is not None:
@@ -9204,12 +9229,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=409,
                 )
             if has_resume and (already_reserved is None or recover_queued_resume):
-                error = await self._prepare_approval_resume(
-                    session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint, resume_steer,
-                )
+                error = await self._check_approval_resume(session_id, predecessor_turn_id, resume, resume_steer)
                 if error is not None:
                     return error
-                conversation_history = await self._conversation_history_for_session(session_id)
             try:
                 record, is_new = await self._run_reservation_io(
                     request_profile, "reserve",
@@ -9800,8 +9822,10 @@ class APIServerAdapter(BasePlatformAdapter):
         # Background task outlives the HTTP response (and thus the middleware
         # profile scope). Capture now and re-enter inside the task/executor.
         async def _run_and_close():
+            nonlocal conversation_history
             result: Any = None
             agent: Any = None
+            parked_for_owner = False
             try:
                 def stopping() -> bool:
                     return (
@@ -9825,6 +9849,15 @@ class APIServerAdapter(BasePlatformAdapter):
                             return
                         dispatch_authorized = await _claim_omnio_dispatch(turn_id, run_id)
 
+                resume_conflict = False
+                if has_resume and dispatch_authorized and not stopping():
+                    resumed = await self._commit_approval_resume(
+                        session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint, resume_steer,
+                    )
+                    if resumed:
+                        conversation_history = await self._conversation_history_for_session(session_id)
+                    else:
+                        resume_conflict = True
                 if dispatch_authorized and not stopping():
                     self._set_run_status(run_id, "running")
                 emitter.response_started()
@@ -9847,6 +9880,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 if not dispatch_authorized:
                     await _fail_before_execution(
                         "Omnia did not authorize this run to start", "approval_dispatch_not_authorized",
+                    )
+                    return
+
+                if resume_conflict:
+                    await _fail_before_execution(
+                        "Approval resume conflicts with the session tail", "approval_checkpoint_invalid",
                     )
                     return
 
@@ -10198,20 +10237,24 @@ class APIServerAdapter(BasePlatformAdapter):
                     await asyncio.sleep(0)
                     _close_text_item()
                     _close_reasoning_item()
+                    parked_for_owner = True
                     ack = await self._await_approval_pause_ack(run_id, emitter, approvals)
                     if ack["outcome"] == "closed" or run_id in self._stopping_run_ids:
                         result = {**result, "approval_pauses": {}, "interrupted": True}
                         break
                     if ack["outcome"] == "paused":
                         break
+                    parked_for_owner = False
                     _emit_tool_end(ack["call_id"], "")
                     agent._paused_tool_call_ids = set()
                     execution_history = await self._conversation_history_for_session(session_id)
                     run_pause = ApprovalPauseRun(turn_id, turn_id)
                     no_user = True
-                missed_steer = await self._close_run_steering(run_id, agent)
+                missed_steer = await self._close_run_steering(
+                    run_id, agent, drain_undelivered=not parked_for_owner,
+                )
                 result_pending_steer = (
-                    result.get("pending_steer") if isinstance(result, dict) else None
+                    result.get("pending_steer") if isinstance(result, dict) and not parked_for_owner else None
                 )
                 missed_steer = self._combine_steer_texts(
                     result_pending_steer,
@@ -10370,7 +10413,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     )
             except asyncio.CancelledError:
                 _close_open_tool_calls(agent)
-                missed_steer = await self._close_run_steering(run_id, agent)
+                missed_steer = await self._close_run_steering(
+                    run_id, agent, drain_undelivered=not parked_for_owner,
+                )
                 if missed_steer:
                     emitter.omnio_event(
                         "response.omnio.steer_missed",
@@ -10394,7 +10439,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 # message the other endpoints give a provider auth/credential
                 # failure, instead of falling through to the generic
                 # except-Exception branch below.
-                missed_steer = await self._close_run_steering(run_id, agent)
+                missed_steer = await self._close_run_steering(
+                    run_id, agent, drain_undelivered=not parked_for_owner,
+                )
                 if missed_steer:
                     emitter.omnio_event(
                         "response.omnio.steer_missed",
@@ -10417,7 +10464,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 _legacy_terminal("run.failed", error=error_msg)
             except Exception as exc:
                 _close_open_tool_calls(agent)
-                missed_steer = await self._close_run_steering(run_id, agent)
+                missed_steer = await self._close_run_steering(
+                    run_id, agent, drain_undelivered=not parked_for_owner,
+                )
                 if missed_steer:
                     emitter.omnio_event(
                         "response.omnio.steer_missed",

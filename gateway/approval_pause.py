@@ -4,6 +4,8 @@ import json
 
 from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA, tool_batch_tail
 
+APPROVAL_OUTPUT_METADATA = "_omnio_approval_output"
+
 
 def _identifier(value):
     return isinstance(value, str) and 0 < len(value) <= 255 and value == value.strip() and "\0" not in value
@@ -149,15 +151,59 @@ def transform_approval_output(db, session_id, predecessor_turn_id, turn_id, resu
     call = next(
         item for item in checkpoint["messages"][0]["tool_calls"] if item["id"] == resume["call_id"]
     )
+    return _transform_saved_output(call["function"], resume["output"], session_id, resume["call_id"], turn_id)
+
+
+def _transform_saved_output(function, output, session_id, call_id, turn_id):
     from model_tools import transform_tool_result
 
-    function = call["function"]
     try:
         args = json.loads(function["arguments"])
-    except json.JSONDecodeError:
+    except (KeyError, TypeError, json.JSONDecodeError):
         return None
     return transform_tool_result(
-        function["name"], args, resume["output"],
-        task_id=session_id, session_id=session_id, tool_call_id=resume["call_id"],
+        function["name"], args, output,
+        task_id=session_id, session_id=session_id, tool_call_id=call_id,
         turn_id=turn_id, api_request_id="", duration_ms=0,
     )
+
+
+def transform_seeded_approval_outputs(messages, session_id):
+    """Apply the approval result pipeline to raw outputs from Omnia's projection."""
+    from hermes_cli.plugins import has_hook
+
+    transform = has_hook("transform_tool_result")
+    calls = {}
+    prepared = []
+    for message in messages:
+        for call in message.get("tool_calls") or ():
+            if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                call_id = call.get("id")
+                if isinstance(call_id, str):
+                    calls[call_id] = call["function"]
+        metadata = _pause_display_metadata(message)
+        if message.get("role") == "tool" and metadata.get(APPROVAL_OUTPUT_METADATA) is True:
+            call_id = message.get("tool_call_id")
+            function = calls.get(call_id) if isinstance(call_id, str) else None
+            output = message.get("content")
+            if not isinstance(output, str) or not function or not _identifier(function.get("name")):
+                raise ValueError("Seeded approval output must match an assistant tool call")
+            if transform:
+                transformed = _transform_saved_output(function, output, session_id, call_id, None)
+                if transformed is not None:
+                    output = transformed
+            metadata = {key: value for key, value in metadata.items() if key != APPROVAL_OUTPUT_METADATA}
+            message = {
+                **message,
+                "content": canonical_approval_output(output, function["name"], call_id),
+                "display_metadata": metadata,
+            }
+        prepared.append(message)
+    return prepared
+
+
+def canonical_approval_output(output, tool_name, call_id):
+    from agent.redact import redact_sensitive_text
+    from tools.tool_result_storage import maybe_persist_tool_result
+
+    return maybe_persist_tool_result(redact_sensitive_text(output), tool_name, call_id)

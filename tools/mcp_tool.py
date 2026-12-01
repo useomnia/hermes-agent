@@ -5320,7 +5320,7 @@ class _ServerApprovalFinal(NamedTuple):
     output: str
     meta: dict | None
 
-    def decision(self, approval_id: str) -> tuple[str, str | None]:
+    def decision(self, approval_id: str) -> tuple[str, str | None] | None:
         approval = (self.meta or {}).get("omnia/approval")
         if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
             outcome = approval.get("outcome")
@@ -5329,7 +5329,7 @@ class _ServerApprovalFinal(NamedTuple):
                 return outcome, scope
             if outcome in ("denied", "superseded", "stopped", "not_required"):
                 return outcome, None
-        return "denied", None
+        return None
 
 
 def _parse_approval_challenge(result, call_id):
@@ -5393,7 +5393,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     from mcp.types import ElicitResult
 
     from tools.interrupt import current_execution_scope, interruption_reason, is_interrupted
-    from tools.tool_pause import ToolApprovalPause, approval_pause_run
+    from tools.tool_pause import ToolApprovalPause, approval_pause_run, batch_known_approvals
     from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
 
     def send(state=None, response=None):
@@ -5435,16 +5435,31 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
         return json.dumps({"error": str(exc)})
 
     approval_id, question, scopes = challenge
+    can_pause = (
+        approval_pause_run.get() is not None
+        and current_execution_scope() is None
+        and mcp_tool_can_pause(function_name)
+    )
+    pause = ToolApprovalPause(approval_id, call_id)
+    known = batch_known_approvals.get()
+    if can_pause and known is not None:
+        known[call_id] = pause
     card = ServerToolApproval(function_name, args, call_id, approval_id, question, scopes)
     outcome, scope = "denied", None
     reason = None
     paused = False
+
+    def park():
+        nonlocal paused
+        paused = True
+        return pause
+
     try:
         for _ in range(_MAX_APPROVAL_ROUNDS):
             choice, wait_reason = card.wait()
-            if wait_reason is not None and wait_reason in {"stopped", "no_surface", "script_timeout"}:
+            if wait_reason in {"stopped", "no_surface", "script_timeout"}:
                 reason = wait_reason
-                return server_tool_approval_denial(wait_reason)
+                return park() if can_pause else server_tool_approval_denial(wait_reason)
             # A local wake-up without an answer leaves the decision to Omnia.
             responses = None
             if choice is not None:
@@ -5452,32 +5467,35 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
             result = send(approval_id, responses)
             if isinstance(result, _ServerApprovalFinal):
-                outcome, scope = result.decision(approval_id)
+                decision = result.decision(approval_id)
+                if decision is None and can_pause:
+                    return park()
+                outcome, scope = decision or ("denied", None)
                 return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
             if choice is None:
-                reason = "expired"
-                if wait_reason == "superseded" or card.has_pending_steer():
-                    reason = "superseded"
-                elif (
-                    wait_reason == "expired"
-                    and approval_pause_run.get() is not None
-                    and current_execution_scope() is None
-                    and mcp_tool_can_pause(function_name)
-                    and not is_interrupted()
-                ):
-                    paused = True
-                    return ToolApprovalPause(approval_id, call_id)
+                if can_pause:
+                    return park()
+                reason = "superseded" if wait_reason == "superseded" or card.has_pending_steer() else "expired"
                 return server_tool_approval_denial(reason)
+        if can_pause:
+            return park()
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
+        if can_pause:
+            return park()
         if interruption_reason() == "interrupted" or card.has_pending_steer():
             reason = "superseded"
         raise
     except _InvalidApprovalChallenge as exc:
-        reason = None
+        if can_pause:
+            return park()
         return json.dumps({"error": str(exc)})
+    except Exception:
+        if can_pause:
+            return park()
+        raise
     finally:
         if not paused:
             card.finish(outcome, scope, reason)

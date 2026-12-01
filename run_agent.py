@@ -2980,12 +2980,11 @@ class AIAgent:
         _tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
         if _tracker is not None and _tracker_lock is not None:
             with _tracker_lock:
-                _worker_tids = list(_tracker)
-            for _wtid in _worker_tids:
-                try:
-                    _set_interrupt(True, _wtid)
-                except Exception:
-                    pass
+                for worker_id in _tracker:
+                    try:
+                        _set_interrupt(True, worker_id)
+                    except Exception:
+                        pass
         # Propagate interrupt to any running child agents (subagent delegation)
         with self._active_children_lock:
             children_copy = list(self._active_children)

@@ -56,7 +56,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.tool_approval import ToolApprovalDenial
-from tools.tool_pause import ToolApprovalPause, approval_pause_run
+from tools.tool_pause import ToolApprovalPause, approval_pause_run, track_batch_known_approvals
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -631,15 +631,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         _worker_tid = threading.current_thread().ident
         with agent._tool_worker_threads_lock:
             agent._tool_worker_threads.add(_worker_tid)
-        # Race: if the agent was interrupted between fan-out (which
-        # snapshotted an empty/earlier set) and our registration, apply
-        # the interrupt to our own tid now so is_interrupted() inside
-        # the tool returns True on the next poll.
-        if agent._interrupt_requested:
-            try:
-                _ra()._set_interrupt(True, _worker_tid)
-            except Exception:
-                pass
+            # Worker IDs can be reused after a previous batch was interrupted.
+            _ra()._set_interrupt(agent._interrupt_requested, _worker_tid)
         # Set the activity callback on THIS worker thread so
         # _wait_for_process (terminal commands) can fire heartbeats.
         # The callback is thread-local; the main thread's callback
@@ -731,6 +724,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         futures = []
         future_to_index = {}
         timed_out_indices: set[int] = set()
+        known_approvals = {}
         timeout_s = _resolve_concurrent_tool_timeout()
         deadline = ToolBatchDeadline(timeout_s) if timeout_s is not None else None
         if runnable_calls:
@@ -772,7 +766,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     try:
                         executor = write_executor if i in ordered_writes else parallel_executor
                         assert executor is not None
-                        with bind_tool_batch_deadline(deadline):
+                        with bind_tool_batch_deadline(deadline), track_batch_known_approvals(known_approvals):
                             f = executor.submit(
                                 propagate_context_to_thread(_run_tool),
                                 i, tc, name, args, parsed_calls[i][3],
@@ -857,12 +851,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                         for f in not_done:
                             f.cancel()
                         with agent._tool_worker_threads_lock:
-                            worker_tids = list(agent._tool_worker_threads)
-                        for tid in worker_tids:
-                            try:
-                                _ra()._set_interrupt(True, tid)
-                            except Exception:
-                                pass
+                            for worker_id in agent._tool_worker_threads:
+                                try:
+                                    _ra()._set_interrupt(True, worker_id)
+                                except Exception:
+                                    pass
                         # Let MCP workers cancel their RPC and finish any open card.
                         settling = {
                             f for f in not_done
@@ -932,8 +925,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         r = results[i]
         if i in deferred_indices:
             continue
-        if r is not None and isinstance(r[2], ToolApprovalPause):
-            pauses.append(r[2])
+        pause = known_approvals.get(tc.id) if r is None else r[2]
+        if isinstance(pause, ToolApprovalPause):
+            pauses.append(pause)
             continue
         blocked = False
         is_error = True

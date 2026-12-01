@@ -1317,10 +1317,19 @@ def run_conversation(
             return _finish_approval_pause(agent, messages, conversation_history, pause_run, pauses, 0)
         _require_complete_approval_batch(messages, protected_ids)
         from agent.prompt_builder import format_steer_marker
+        from tools.tool_pause import DELIVERED_STEER_ID_METADATA
 
+        delivered_steer_ids = {
+            (row.get("display_metadata") or {}).get(DELIVERED_STEER_ID_METADATA)
+            for row in messages if row.get("role") == "user"
+        }
         resume_steer_rows = [
-            {"role": "user", "content": format_steer_marker(text)}
-            for text in checkpoint.get("steers", {}).values()
+            {
+                "role": "user", "content": format_steer_marker(text),
+                "display_metadata": {DELIVERED_STEER_ID_METADATA: steer_id},
+            }
+            for steer_id, text in checkpoint.get("steers", {}).items()
+            if steer_id not in delivered_steer_ids
         ]
         resume_notes = []
         resume_input_rows = resume_steer_rows
