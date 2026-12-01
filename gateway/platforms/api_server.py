@@ -97,7 +97,8 @@ from tools.tool_pause import (
     bind_approval_pause_run,
 )
 from gateway.approval_pause import (
-    contains_pause_metadata, parse_approval_checkpoint, parse_approval_resume, parse_pause_ack,
+    contains_pause_metadata, parse_approval_checkpoint, parse_approval_resume,
+    parse_approval_resume_steer, parse_pause_ack, transform_approval_output,
 )
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -4285,7 +4286,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._approval_pause_waiters.pop(run_id, None)
 
     async def _prepare_approval_resume(
-        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
+        self, session_id, predecessor_turn_id, turn_id, resume, fingerprint, steer,
     ):
         db = await self._ensure_session_db_async()
         if db is None:
@@ -4293,8 +4294,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 _openai_error("Session database unavailable", code="session_db_unavailable"),
                 status=503,
             )
+        canonical_output = await asyncio.to_thread(
+            transform_approval_output, db, session_id, predecessor_turn_id, turn_id, resume,
+        )
         if not await asyncio.to_thread(
             db.complete_approval_pause, session_id, predecessor_turn_id, turn_id, resume, fingerprint,
+            steer=steer, canonical_output=canonical_output,
         ):
             return web.json_response(
                 _openai_error(
@@ -4508,7 +4513,12 @@ class APIServerAdapter(BasePlatformAdapter):
         if err:
             return err
         db = await self._ensure_session_db_async()
-        deleted = await asyncio.to_thread(db.delete_session, session_id)
+        from hermes_state import PausedApprovalConflict
+
+        try:
+            deleted = await asyncio.to_thread(db.delete_session, session_id)
+        except PausedApprovalConflict:
+            return _paused_approval_response()
         if deleted:
             from tools.tool_approval import clear_session
 
@@ -4590,7 +4600,12 @@ class APIServerAdapter(BasePlatformAdapter):
             if self._approval_session_busy(session_id, profile, pause_enabled=True):
                 return _paused_approval_response()
             try:
-                sealed = await asyncio.to_thread(db.seal_approval_pause, session_id, predecessor, resume)
+                canonical_output = await asyncio.to_thread(
+                    transform_approval_output, db, session_id, predecessor, predecessor, resume,
+                )
+                sealed = await asyncio.to_thread(
+                    db.seal_approval_pause, session_id, predecessor, resume, canonical_output=canonical_output,
+                )
             except ValueError:
                 return web.json_response(
                     _openai_error("Invalid approval output", code="invalid_approval_resume"), status=400,
@@ -4645,7 +4660,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 return web.json_response(_openai_error("Approval checkpoints require authentication"), status=403)
             try:
                 checkpoint = parse_approval_checkpoint(body["approval_pause"])
-                if contains_pause_metadata(checkpoint["messages"]):
+                if contains_pause_metadata(checkpoint["messages"], allow_pending_steers=True):
                     raise ValueError("Checkpoint cannot contain internal pause metadata")
             except ValueError as exc:
                 return web.json_response(
@@ -7981,16 +7996,21 @@ class APIServerAdapter(BasePlatformAdapter):
             if self._run_lifecycles.get(run_id) is not lifecycle or not lifecycle["accepting"]:
                 return "not_found"
             task = self._active_run_tasks.get(run_id)
-            if task is None or task.done():
+            if task is None or task.done() or run_id in self._stopping_run_ids:
                 return "not_found"
             agent = self._active_run_agents.get(run_id)
-            if agent is None:
-                lifecycle.setdefault("pending_notes", []).extend(notes)
-                return "queued"
             # Codex app-server runs own their history; the tool-batch hook never sees them.
             if getattr(agent, "api_mode", None) == "codex_app_server":
                 return "unsupported"
-            agent.add_context_notes(notes)
+            seen = lifecycle.setdefault("context_note_texts", {})
+            if any(note["id"] in seen and seen[note["id"]] != note["text"] for note in notes):
+                return "conflict"
+            pending = [note for note in notes if note["id"] not in seen]
+            seen.update((note["id"], note["text"]) for note in pending)
+            if agent is None:
+                lifecycle.setdefault("pending_notes", []).extend(pending)
+            elif pending:
+                agent.add_context_notes(pending)
             return "queued"
 
     async def _close_run_steering(self, run_id: str, agent: Any = None) -> Optional[str]:
@@ -8701,6 +8721,16 @@ class APIServerAdapter(BasePlatformAdapter):
         has_resume = "approval_resume" in body
         predecessor_turn_id = body.get("predecessor_turn_id")
         pause_enabled = body.get("approval_pause") is True or has_resume
+        resume_steer = None
+        if "approval_resume_steer" in body:
+            try:
+                if not has_resume:
+                    raise ValueError("Accepted approval steer requires a resume")
+                resume_steer = parse_approval_resume_steer(body["approval_resume_steer"])
+            except ValueError as exc:
+                return web.json_response(
+                    _openai_error(str(exc), code="invalid_approval_resume_steer"), status=400,
+                )
         if has_resume:
             try:
                 resume = parse_approval_resume(resume)
@@ -9133,7 +9163,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
             if has_resume and (already_reserved is None or recover_queued_resume):
                 error = await self._prepare_approval_resume(
-                    session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint,
+                    session_id, predecessor_turn_id, turn_id, resume, idempotency_fingerprint, resume_steer,
                 )
                 if error is not None:
                     return error
@@ -11177,9 +11207,12 @@ class APIServerAdapter(BasePlatformAdapter):
             turn_id = status["turn_id"]
             if db is None:
                 return web.json_response(_openai_error("Session database unavailable"), status=503)
+            canonical_output = await asyncio.to_thread(
+                transform_approval_output, db, status["session_id"], turn_id, turn_id, resolution,
+            )
             if not await asyncio.to_thread(
                 db.complete_approval_pause, status["session_id"], turn_id, turn_id,
-                resolution, digest, continue_parent=True,
+                resolution, digest, continue_parent=True, canonical_output=canonical_output,
             ):
                 return _approval_pause_ack_conflict()
         self._approval_pause_acks.setdefault(run_id, {})[key] = digest
@@ -11302,6 +11335,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
         if notes:
             noted = await self._queue_run_context_notes(run_id, notes)
+            if noted == "conflict":
+                return web.json_response(
+                    _openai_error("Context note ID already carries different text", code="context_note_conflict"),
+                    status=409,
+                )
             if noted == "unsupported":
                 return web.json_response(
                     _openai_error(

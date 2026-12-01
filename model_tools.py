@@ -1164,6 +1164,24 @@ def _uncollapse_bridge_tool_names(
     return sorted(names)
 
 
+def transform_tool_result(tool_name, args, result, **context):
+    """Apply the registered result transformation once before model consumption."""
+    try:
+        from hermes_cli.plugins import has_hook, invoke_hook
+
+        if has_hook("transform_tool_result"):
+            status, error_type, error_message = _tool_result_observer_fields(result)
+            for candidate in invoke_hook(
+                "transform_tool_result", tool_name=tool_name, args=args, result=result,
+                status=status, error_type=error_type, error_message=error_message, **context,
+            ):
+                if isinstance(candidate, str):
+                    return candidate
+    except Exception as exc:
+        logger.debug("transform_tool_result hook error: %s", exc)
+    return result
+
+
 def handle_function_call(
     function_name: str,
     function_args: Dict[str, Any],
@@ -1461,11 +1479,14 @@ def handle_function_call(
                     )
             from hermes_cli.middleware import run_tool_execution_middleware
 
-            from tools.interrupt import current_execution_scope
+            from tools.interrupt import current_execution_scope, is_interrupted
+            from tools.tool_pause import approval_pause_run
 
             execution = current_execution_scope()
 
             def _admitted_dispatch(next_args: Dict[str, Any]) -> Any:
+                if approval_pause_run.get() is not None and is_interrupted():
+                    return json.dumps({"status": "interrupted", "error": "Stopped before tool dispatch."})
                 if execution is not None and not execution.admit():
                     return json.dumps({
                         "status": "interrupted",
@@ -1509,40 +1530,19 @@ def handle_function_call(
             middleware_trace=list(_tool_middleware_trace),
         )
 
-        # Generic tool-result canonicalization seam: plugins receive the
-        # final result string (JSON, usually) and may replace it by
-        # returning a string from transform_tool_result. Runs after
-        # post_tool_call (which stays observational) and before the result
-        # is appended back into conversation context. Fail-open; the first
-        # valid string return wins; non-string returns are ignored.
-        # Gated on has_hook so the no-listener path skips both the result
-        # field derivation and the payload dispatch.
-        try:
-            from hermes_cli.plugins import has_hook, invoke_hook
-            if has_hook("transform_tool_result"):
-                status, error_type, error_message = _tool_result_observer_fields(result)
-                hook_results = invoke_hook(
-                    "transform_tool_result",
-                    tool_name=function_name,
-                    args=function_args,
-                    result=result,
-                    task_id=task_id or "",
-                    session_id=session_id or "",
-                    tool_call_id=tool_call_id or "",
-                    turn_id=turn_id or "",
-                    api_request_id=api_request_id or "",
-                    duration_ms=duration_ms,
-                    status=status,
-                    error_type=error_type,
-                    error_message=error_message,
-                )
-                for hook_result in hook_results:
-                    if isinstance(hook_result, str):
-                        result = hook_result
-                        break
-        except Exception as _hook_err:
-            logger.debug("transform_tool_result hook error: %s", _hook_err)
+        result = transform_tool_result(
+            function_name, function_args, result,
+            task_id=task_id or "", session_id=session_id or "",
+            tool_call_id=tool_call_id or "", turn_id=turn_id or "",
+            api_request_id=api_request_id or "", duration_ms=duration_ms,
+        )
+        if isinstance(result, str) and approval_pause_run.get() is not None:
+            from tools.mcp_tool import mcp_tool_uses_server_approvals
 
+            if mcp_tool_uses_server_approvals(function_name):
+                from agent.redact import redact_sensitive_text
+
+                result = redact_sensitive_text(result)
         return result
 
     except Exception as e:

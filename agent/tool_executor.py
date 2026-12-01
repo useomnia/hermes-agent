@@ -46,6 +46,7 @@ from tools.terminal_tool import (
 from tools.interrupt import ToolBatchDeadline, bind_tool_batch_deadline
 from tools.mcp_tool import (
     MCPBatchTimeoutWithUnknownOutcome,
+    mcp_tool_can_pause,
     mcp_tool_is_read_only,
     mcp_tool_uses_server_approvals,
 )
@@ -55,7 +56,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.tool_approval import ToolApprovalDenial
-from tools.tool_pause import ToolApprovalPause
+from tools.tool_pause import ToolApprovalPause, approval_pause_run
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -654,6 +655,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         start = time.time()
         try:
             try:
+                if agent._interrupt_requested:
+                    return
                 result = agent._invoke_tool(
                     function_name,
                     function_args,
@@ -736,7 +739,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 if mcp_tool_uses_server_approvals(name)
             }
             ordered_writes = {
-                i for i, name in server_approval_calls.items() if not mcp_tool_is_read_only(name)
+                i for i, name in server_approval_calls.items()
+                if not mcp_tool_is_read_only(name) or (approval_pause_run.get() and mcp_tool_can_pause(name))
             }
             progress = deadline.changed if deadline is not None and server_approval_calls else None
             # Parked writes can occupy a worker without holding an MCP lock.
@@ -910,7 +914,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 for executor in (parallel_executor, write_executor):
                     if executor is not None:
                         executor.shutdown(
-                            wait=not abandon_executor,
+                            wait=not abandon_executor or (
+                                approval_pause_run.get() is not None and agent._interrupt_requested
+                            ),
                             cancel_futures=abandon_executor,
                         )
     finally:

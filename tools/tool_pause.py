@@ -27,6 +27,7 @@ approval_pause_run: ContextVar[ApprovalPauseRun | None] = ContextVar(
 
 PAUSED_BATCH_METADATA = "_omnio_paused_batch"
 SEALED_BATCH_METADATA = "_omnio_sealed_approval_batch"
+RESUME_STEERS_METADATA = "_omnio_approval_resume_steers"
 
 
 def tool_batch_tail(messages):

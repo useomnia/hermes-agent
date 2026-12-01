@@ -5361,11 +5361,13 @@ def _parse_approval_challenge(result, call_id):
     return result.request_state, request.params.message, tuple(scopes)
 
 
-def _recover_approval_rpc_transport(server, error: Exception, timeout: float) -> bool:
+def _recover_approval_rpc_transport(
+    server, error: Exception, timeout: float, *, retry_service_unavailable: bool = False,
+) -> bool:
     from mcp.types import REQUEST_TIMEOUT
 
     from tools.interrupt import is_interrupted, tool_batch_deadline_expired
-    from tools.mcp_http_guard import is_request_transport_failure
+    from tools.mcp_http_guard import is_request_service_unavailable, is_request_transport_failure
 
     if (
         isinstance(error, (_MCPBatchDeadlineExpired, InterruptedError))
@@ -5382,6 +5384,7 @@ def _recover_approval_rpc_transport(server, error: Exception, timeout: float) ->
         isinstance(error, TimeoutError)
         or getattr(getattr(error, "error", None), "code", None) == REQUEST_TIMEOUT
         or is_request_transport_failure(error)
+        or (retry_service_unavailable and is_request_service_unavailable(error))
     )
 
 
@@ -5414,7 +5417,10 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             except Exception as exc:
                 if (
                     attempt + 1 == _MAX_APPROVAL_RPC_ATTEMPTS
-                    or not _recover_approval_rpc_transport(server, exc, timeout)
+                    or not _recover_approval_rpc_transport(
+                        server, exc, timeout,
+                        retry_service_unavailable=state is not None and approval_pause_run.get() is not None,
+                    )
                 ):
                     leg.check_deadline()
                     raise
@@ -5458,6 +5464,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                     wait_reason == "expired"
                     and approval_pause_run.get() is not None
                     and current_execution_scope() is None
+                    and mcp_tool_can_pause(function_name)
                     and not is_interrupted()
                 ):
                     paused = True
@@ -6597,6 +6604,11 @@ def mcp_tool_is_read_only(tool_name: str) -> bool:
     """Return whether a registered MCP tool explicitly advertises read-only."""
     with _lock:
         return _mcp_tool_read_only_hints.get(tool_name) is True
+
+
+def mcp_tool_can_pause(tool_name: str) -> bool:
+    """Writes and metered reads share the ordered lane for approval pauses."""
+    return not mcp_tool_is_read_only(tool_name) or bool(mcp_tool_credits_meta(tool_name))
 
 
 def mcp_tool_has_read_only_hint(tool_name: str) -> bool:

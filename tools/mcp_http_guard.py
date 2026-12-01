@@ -123,6 +123,11 @@ def is_request_transport_failure(error: BaseException) -> bool:
     )
 
 
+def is_request_service_unavailable(error: BaseException) -> bool:
+    """Identify a 503 from the MCP HTTP mount, outside a JSON-RPC result."""
+    return (_isolated_failure_data(error) or {}).get("httpStatus") == 503
+
+
 def is_isolated_request_failure(error: BaseException) -> bool:
     """Return True if this tool call's own HTTP request failed (the session is intact)."""
     return _isolated_failure_data(error) is not None

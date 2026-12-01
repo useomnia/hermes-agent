@@ -1,6 +1,8 @@
-"""Wire validation for Omnia approval pause checkpoints."""
+"""Wire validation and result handling for Omnia approval pauses."""
 
-from tools.tool_pause import PAUSED_BATCH_METADATA, SEALED_BATCH_METADATA, tool_batch_tail
+import json
+
+from tools.tool_pause import PAUSED_BATCH_METADATA, RESUME_STEERS_METADATA, SEALED_BATCH_METADATA, tool_batch_tail
 
 
 def _identifier(value):
@@ -16,6 +18,17 @@ def parse_approval_resume(value):
         or not isinstance(value["output"], str)
     ):
         raise ValueError("Invalid approval result")
+    return value
+
+
+def parse_approval_resume_steer(value):
+    if (
+        not isinstance(value, dict) or set(value) != {"id", "text"}
+        or not _identifier(value["id"])
+        or not isinstance(value["text"], str) or not value["text"].strip()
+        or len(value["text"]) > 32_000
+    ):
+        raise ValueError("Invalid accepted approval steer")
     return value
 
 
@@ -77,8 +90,16 @@ def parse_approval_checkpoint(value):
 
     anchor, results = tool_batch_tail(messages)
     call_ids = _batch_call_ids(anchor)
+    metadata = _pause_display_metadata(anchor)
+    if RESUME_STEERS_METADATA in metadata:
+        steers = metadata[RESUME_STEERS_METADATA]
+        if not isinstance(steers, dict):
+            raise ValueError("Invalid pending steers in checkpoint")
+        for steer_id, text in steers.items():
+            parse_approval_resume_steer({"id": steer_id, "text": text})
     if len(messages) != 1 + len(results) or any(
         not _identifier(row.get("tool_call_id")) or not isinstance(row.get("content"), (str, list))
+        or RESUME_STEERS_METADATA in _pause_display_metadata(row)
         for row in results
     ):
         raise ValueError("Invalid result rows in checkpoint")
@@ -88,9 +109,55 @@ def parse_approval_checkpoint(value):
     return {"turn_id": turn_id, "approvals": pending, "deferred": deferred, "messages": messages}
 
 
-def contains_pause_metadata(messages):
-    return any(
-        isinstance(row.get("display_metadata"), dict)
-        and (PAUSED_BATCH_METADATA in row["display_metadata"] or SEALED_BATCH_METADATA in row["display_metadata"])
-        for row in messages
+def _pause_display_metadata(row):
+    metadata = row.get("display_metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def contains_pause_metadata(messages, *, allow_pending_steers=False):
+    keys = {PAUSED_BATCH_METADATA, SEALED_BATCH_METADATA}
+    if not allow_pending_steers:
+        keys.add(RESUME_STEERS_METADATA)
+    return any(keys.intersection(_pause_display_metadata(row)) for row in messages)
+
+
+def transform_approval_output(db, session_id, predecessor_turn_id, turn_id, resume):
+    """Apply plugins outside the SQLite write lock to a verified open call."""
+    from hermes_cli.plugins import has_hook
+
+    if not has_hook("transform_tool_result"):
+        return None
+    from hermes_state import PausedApprovalConflict
+
+    try:
+        checkpoint = db.get_approval_pause_checkpoint(session_id)
+    except PausedApprovalConflict:
+        # The append transaction reports this as an exact-batch conflict.
+        return None
+    if checkpoint is None or checkpoint["turn_id"] != predecessor_turn_id:
+        return None
+    if not any(
+        item["call_id"] == resume["call_id"] and item["approval_id"] == resume["approval_id"]
+        for item in checkpoint["approvals"]
+    ):
+        return None
+    call = next(
+        item for item in checkpoint["messages"][0]["tool_calls"] if item["id"] == resume["call_id"]
+    )
+    from model_tools import transform_tool_result
+
+    function = call["function"]
+    try:
+        args = json.loads(function["arguments"])
+    except json.JSONDecodeError:
+        return None
+    return transform_tool_result(
+        function["name"], args, resume["output"],
+        task_id=session_id, session_id=session_id, tool_call_id=resume["call_id"],
+        turn_id=turn_id, api_request_id="", duration_ms=0,
     )

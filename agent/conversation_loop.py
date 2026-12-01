@@ -1163,6 +1163,16 @@ def _resume_approval_batch(agent, messages, checkpoint, effective_task_id):
     return None
 
 
+def _shrink_approval_resume_request(api_messages, protected_ids):
+    for index, row in enumerate(api_messages):
+        if [call["id"] for call in row.get("tool_calls", [])] == protected_ids:
+            prefix = api_messages[:index]
+            latest_user = next((msg for msg in reversed(prefix) if msg["role"] == "user"), None)
+            retained = [msg for msg in prefix if msg["role"] == "system" or msg is latest_user]
+            return retained + api_messages[index:]
+    return api_messages
+
+
 def _require_complete_approval_batch(messages, expected_ids):
     from collections import Counter
     from tools.tool_pause import tool_batch_tail
@@ -1306,6 +1316,14 @@ def run_conversation(
         if pauses:
             return _finish_approval_pause(agent, messages, conversation_history, pause_run, pauses, 0)
         _require_complete_approval_batch(messages, protected_ids)
+        from agent.prompt_builder import format_steer_marker
+
+        resume_steer_rows = [
+            {"role": "user", "content": format_steer_marker(text)}
+            for text in checkpoint.get("steers", {}).values()
+        ]
+        resume_notes = []
+        resume_input_rows = resume_steer_rows
 
     if continuation and messages and not protect_resume:
         _assistant_idx = next(
@@ -1792,6 +1810,14 @@ def run_conversation(
             continuation_prefill_index += int(bool(effective_system))
         elif continuation:
             continuation_prefill_index = len(api_messages)
+        if protect_resume:
+            _require_complete_approval_batch(api_messages, protected_ids)
+            resume_notes.extend(agent._drain_pending_context_notes())
+            resume_input_rows = [
+                *(context_note_message(note["text"]) for note in resume_notes),
+                *resume_steer_rows,
+            ]
+            api_messages.extend(resume_input_rows)
         api_messages = insert_ephemeral_messages(
             api_messages,
             agent.prefill_messages,
@@ -1823,8 +1849,6 @@ def run_conversation(
         # results before sending to the API.  Runs unconditionally — not
         # gated on context_compressor — so orphans from session loading or
         # manual message manipulation are always caught.
-        if protect_resume:
-            _require_complete_approval_batch(api_messages, protected_ids)
         api_messages = agent._sanitize_api_messages(api_messages)
 
         # Drop thinking-only assistant turns (reasoning but no visible
@@ -4351,6 +4375,12 @@ def run_conversation(
                         **({"pending_steer": _leftover_steer} if _leftover_steer else {}),
                     }
                 
+                if protect_resume and (status_code == 413 or classified.reason == FailoverReason.context_overflow):
+                    reduced = _shrink_approval_resume_request(api_messages, protected_ids)
+                    if len(reduced) < len(api_messages):
+                        api_messages = reduced
+                        continue
+
                 # Check for 413 payload-too-large BEFORE generic 4xx handler.
                 # A 413 is a payload-size error — the correct response is to
                 # compress history and retry, not abort immediately.
@@ -5662,13 +5692,31 @@ def run_conversation(
             agent._persist_session(messages, conversation_history)
             break
 
+        if pause_run is not None and agent._interrupt_requested:
+            interrupted = True
+            _turn_exit_reason = "interrupted_by_user"
+            break
+
         try:
             _transport = agent._get_transport()
             _normalize_kwargs = {}
             if agent.api_mode == "anthropic_messages":
                 _normalize_kwargs["strip_tool_prefix"] = agent._is_anthropic_oauth
             normalized = _transport.normalize_response(response, **_normalize_kwargs)
-            protect_resume = False
+            if protect_resume:
+                durable_inputs = [
+                    {**row, "content": agent._redact_message_content(row["content"])}
+                    for row in resume_input_rows
+                ]
+                agent._session_db.accept_approval_resume(
+                    agent.session_id, pause_run.turn_id, durable_inputs,
+                )
+                saved_batch.get("display_metadata", {}).pop(PAUSED_BATCH_METADATA, None)
+                messages.extend(resume_input_rows)
+                conversation_history = [*(conversation_history or []), *resume_input_rows]
+                protect_resume = False
+                if resume_notes and agent.context_notes_callback is not None:
+                    agent.context_notes_callback(resume_notes)
             assistant_message = normalized
             finish_reason = normalized.finish_reason
             

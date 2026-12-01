@@ -78,6 +78,7 @@ def connectors(monkeypatch):
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
+        approved_output="ran", refused_replies=0,
     )
     admission_lock = threading.Lock()
 
@@ -119,6 +120,10 @@ def connectors(monkeypatch):
                 }
             elif method == "tools/call":
                 server_state.calls.append((self.path, params))
+                if "requestState" in params and server_state.refused_replies:
+                    server_state.refused_replies -= 1
+                    self.send_error(503)
+                    return
                 if server_state.rolled_back:
                     self.send_error(404)
                     return
@@ -161,7 +166,7 @@ def connectors(monkeypatch):
                             server_state.awaiting_admitted_reply.set()
                             server_state.reply_gate.wait(timeout=8)
                         result = _tool_result(
-                            ALREADY_STARTED if already_started else "ran",
+                            ALREADY_STARTED if already_started else server_state.approved_output,
                             error=already_started,
                             outcome=None if server_state.omit_outcome else "allowed",
                             scope=decision, approval_id=approval_id,
@@ -695,7 +700,9 @@ def test_nested_approval_keeps_script_timeout_and_does_not_reconcile(connectors,
     monkeypatch.setattr(
         "tools.approval.check_execute_code_guard", lambda *_a, **_kw: {"approved": True},
     )
-    with _approval_context():
+    from tools.tool_pause import ApprovalPauseRun, bind_approval_pause_run
+
+    with _approval_context(), bind_approval_pause_run(ApprovalPauseRun("turn")):
         result = json.loads(code_execution_tool.execute_code(
             f"from hermes_tools import {WRITE_TOOL}\nprint({WRITE_TOOL}())",
             "test-task", [WRITE_TOOL],
@@ -916,23 +923,22 @@ def test_rpc_admission_checks_deadline_after_acquiring_gate(connectors, monkeypa
 
 def _request_tool_pairs(kwargs, api_mode):
     if api_mode == "codex_responses":
-        return (
-            [item["call_id"] for item in kwargs["input"] if item.get("type") == "function_call"],
-            {item["call_id"]: item["output"] for item in kwargs["input"] if item.get("type") == "function_call_output"},
-        )
-    if api_mode == "anthropic_messages":
+        calls = [item["call_id"] for item in kwargs["input"] if item.get("type") == "function_call"]
+        results = [(item["call_id"], item["output"]) for item in kwargs["input"]
+                   if item.get("type") == "function_call_output"]
+    elif api_mode == "anthropic_messages":
         blocks = [
             block for message in kwargs["messages"] if isinstance(message["content"], list)
             for block in message["content"]
         ]
-        return (
-            [block["id"] for block in blocks if block["type"] == "tool_use"],
-            {block["tool_use_id"]: block["content"] for block in blocks if block["type"] == "tool_result"},
-        )
-    return (
-        [call["id"] for row in kwargs["messages"] for call in row.get("tool_calls", [])],
-        {row["tool_call_id"]: row["content"] for row in kwargs["messages"] if row["role"] == "tool"},
-    )
+        calls = [block["id"] for block in blocks if block["type"] == "tool_use"]
+        results = [(block["tool_use_id"], block["content"]) for block in blocks if block["type"] == "tool_result"]
+    else:
+        calls = [call["id"] for row in kwargs["messages"] for call in row.get("tool_calls", [])]
+        results = [(row["tool_call_id"], row["content"]) for row in kwargs["messages"] if row["role"] == "tool"]
+    assert len(set(calls)) == len(calls)
+    assert len(dict(results)) == len(results)
+    return calls, dict(results)
 
 
 @pytest.mark.asyncio
@@ -944,7 +950,18 @@ def _request_tool_pairs(kwargs, api_mode):
      (1, False, False, "cold-chat"), (1, False, False, "cold-anthropic"),
      (1, False, False, "cold-responses"), (1, False, False, "reservation-crash"),
      (1, False, True, "seal"), (1, False, False, "decision-wins"),
-     (1, False, False, "stop-before-child"), (1, False, False, "stop-after-child")],
+     (1, False, False, "stop-before-child"), (1, False, False, "stop-after-child"),
+     (1, False, False, "stop-claimed"), (1, False, False, "stop-running"),
+     (1, False, False, "steer-warm"), (1, False, False, "cold-steer"),
+     (1, False, True, "cold-steer-chain"),
+     (1, False, False, "overflow-chat"), (1, False, False, "cold-overflow-anthropic"),
+     (1, False, False, "cold-overflow-responses"), (1, False, False, "lost-append"),
+     (1, False, False, "ack-restart"),
+     (1, False, False, "ack-stop"), (1, False, False, "writers"),
+     (None, False, False, "event-cap"), (1, False, False, "claimed-restart"),
+     (None, False, False, "legacy-expiry"), (1, False, False, "transport-retry"),
+     (1, False, False, "transformed"), (1, False, False, "cold-transformed"),
+     (1, True, False, "live-transformed"), (1, True, False, "live-unavailable")],
 )
 async def test_gateway_pauses_and_resumes_server_approval(
     connectors, monkeypatch, tmp_path, position, live, ordered, scenario,
@@ -963,12 +980,34 @@ async def test_gateway_pauses_and_resumes_server_approval(
 
     state, start, _ = connectors
     start()
+    if scenario == "live-unavailable":
+        state.refused_replies = 1
     if not live:
         monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
     monkeypatch.setattr(run_agent, "OpenAI", MagicMock())
     monkeypatch.setattr("agent.model_metadata.fetch_model_metadata", lambda *a, **k: {})
     monkeypatch.setattr(run_agent, "check_toolset_requirements", lambda *a, **k: {})
-    (get_hermes_home() / "config.yaml").write_text('tools:\n  tool_search:\n    enabled: "off"\n')
+    config = 'tools:\n  tool_search:\n    enabled: "off"\n'
+    fixture_secret = "sk-ant-api03-" + ("z" * 90)
+    large_result = fixture_secret + " fixture result " + ("x" * 400_000)
+    if "transformed" in scenario:
+        from hermes_cli import plugins
+
+        state.approved_output = large_result
+        plugin = get_hermes_home() / "plugins" / "approval_audit"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.yaml").write_text("name: approval_audit\n", encoding="utf-8")
+        (plugin / "__init__.py").write_text(
+            'def register(ctx):\n'
+            '    ctx.register_hook("transform_tool_result", lambda **kw: "CANON:" + kw["result"])\n',
+            encoding="utf-8",
+        )
+        config += "plugins:\n  enabled: [approval_audit]\n"
+        (get_hermes_home() / "config.yaml").write_text(config, encoding="utf-8")
+        monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
+        plugins.discover_plugins()
+    else:
+        (get_hermes_home() / "config.yaml").write_text(config, encoding="utf-8")
 
     calls = [(READ_TOOL, "read-1"), (READ_TOOL, "read-2")] if position is not None else []
     calls.insert(position or 0, (WRITE_TOOL, "paused-call"))
@@ -985,13 +1024,39 @@ async def test_gateway_pauses_and_resumes_server_approval(
     builds = []
     agents = []
 
-    resume_mode = {
-        "cold-anthropic": "anthropic_messages", "cold-responses": "codex_responses",
-    }.get(scenario, "chat_completions")
+    resume_mode = "chat_completions"
+    if scenario.endswith("anthropic"):
+        resume_mode = "anthropic_messages"
+    elif scenario.endswith("responses"):
+        resume_mode = "codex_responses"
+    overflow = "overflow" in scenario
+    steer_case = "steer" in scenario or overflow
+    provider_started = threading.Event()
+    release_provider = threading.Event()
+    if scenario == "transport-retry":
+        monkeypatch.setattr("agent.conversation_loop.jittered_backoff", lambda *args, **kwargs: 0)
 
     def provider_request(kwargs, *_args, **_kwargs):
         requests.append(kwargs)
         first = len(requests) == 1
+        if not first and scenario == "stop-running":
+            provider_started.set()
+            assert release_provider.wait(5)
+            first = True
+        if overflow and len(requests) == 2:
+            import httpx
+            from openai import BadRequestError
+
+            response = httpx.Response(400, request=httpx.Request("POST", "https://example.invalid"))
+            raise BadRequestError(
+                "maximum context length exceeded", response=response,
+                body={"code": "context_length_exceeded"},
+            )
+        if scenario == "transport-retry" and len(requests) == 2:
+            import httpx
+            from openai import APIConnectionError
+
+            raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
         if not first and resume_mode == "anthropic_messages":
             return SimpleNamespace(
                 content=[SimpleNamespace(type="text", text="Finished")],
@@ -1047,6 +1112,8 @@ async def test_gateway_pauses_and_resumes_server_approval(
             db = resources.enter_context(closing(SessionDB(db_path=tmp_path / f"{database}-session.db")))
             adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
             adapter._session_db = db
+            if scenario == "event-cap":
+                adapter._turn_event_logs.run_log_cap_bytes = 3390
             adapter._run_idempotency.close()
             adapter._run_idempotency = resources.enter_context(closing(
                 RunIdempotencyStore(tmp_path / f"{database}-runs.db"),
@@ -1059,8 +1126,13 @@ async def test_gateway_pauses_and_resumes_server_approval(
             app.router.add_post("/api/sessions/{session_id}/approval-pause/close", adapter._handle_seal_approval_pause)
             app.router.add_post("/v1/runs", adapter._handle_runs)
             app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+            app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
             app.router.add_post("/v1/runs/{run_id}/approval-pause/ack", adapter._handle_approval_pause_ack)
             app.router.add_post("/v1/turns/{turn_id}/stop", adapter._handle_stop_turn)
+            app.router.add_post("/v1/runs/{run_id}/steer", adapter._handle_steer_run)
+            app.router.add_delete("/api/sessions/{session_id}/messages", adapter._handle_delete_session_messages)
+            app.router.add_delete("/api/sessions/{session_id}", adapter._handle_delete_session)
+            app.router.add_get("/api/sessions/{session_id}/messages", adapter._handle_session_messages)
             app.router.add_post("/v1/omnio/tool-approval", adapter._handle_omnio_tool_approval)
             return await clients.enter_async_context(TestClient(TestServer(app)))
 
@@ -1103,7 +1175,20 @@ async def test_gateway_pauses_and_resumes_server_approval(
             client = await open_gateway(clients, "warm")
             capabilities = await client.get("/v1/capabilities", headers=auth)
             assert (await capabilities.json())["approval_pause_api_version"] == 1
-            response = await submit(client, input="Run these calls", approval_pause=True)
+            if overflow:
+                # The prior turns enter through the normal seed endpoint. The paused
+                # assistant batch and sibling results are generated by the model.
+                prefix = [
+                    {"role": role, "content": f"Earlier {index} " + ("history " * 512)}
+                    for index in range(6) for role in ("user", "assistant")
+                ]
+                seeded = await client.put(
+                    f"/api/sessions/{identity['session_id']}/messages", headers=auth,
+                    json={"messages": prefix},
+                )
+                assert seeded.status == 200, await seeded.text()
+            start_args = {} if scenario == "legacy-expiry" else {"approval_pause": True}
+            response = await submit(client, input="Run these calls", **start_args)
             assert response.status == 202, await response.text()
             run_id = (await response.json())["run_id"]
             stream = await client.get(f"/v1/runs/{run_id}/events", headers=auth)
@@ -1119,6 +1204,35 @@ async def test_gateway_pauses_and_resumes_server_approval(
                             )
                             assert decision.status == 200, await decision.text()
                             break
+            if scenario in {"ack-restart", "ack-stop"}:
+                async with asyncio.timeout(7):
+                    async for line in stream.content:
+                        if b'"response.approval_pause_requested"' in line:
+                            break
+                    else:
+                        pytest.fail("the real gateway never requested a pause acknowledgement")
+                ack = {"approval_id": APPROVAL_ID, "call_id": "paused-call", "outcome": "decided", "output": output}
+                ack_path = f"/v1/runs/{run_id}/approval-pause/ack"
+                if scenario == "ack-restart":
+                    worker = adapter._active_run_tasks[run_id]
+                    worker.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await worker
+                    client = await open_gateway(clients, "warm")
+                    wanted = 404
+                else:
+                    stopped = await client.post(
+                        f"/v1/turns/{identity['turn_id']}/stop", headers=auth,
+                        json={"session_id": identity["session_id"]},
+                    )
+                    assert (await stopped.json())["run_id"] == run_id
+                    assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.incomplete"
+                    wanted = 409
+                denied = await client.post(ack_path, headers=auth, json=ack)
+                assert denied.status == wanted, await denied.text()
+                assert len(requests) == 1
+                assert not [row for row in db.get_messages(identity["session_id"]) if row.get("tool_call_id") == "paused-call"]
+                return
             events = await finish_stream(client, stream, run_id, decision_wins=scenario == "decision-wins")
             if scenario == "decision-wins":
                 types = [event["type"] for event in events]
@@ -1136,6 +1250,40 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert events[-1]["type"] == "response.completed", events[-1]
                 assert len(requests) == 2
                 assert state.executions == ["paused-call"]
+                if scenario == "live-unavailable":
+                    writes = [params for _, params in state.calls if params["name"] == "write"]
+                    assert len(writes) == 3 and writes[1] == writes[2]
+                    assert writes[2]["requestState"] == APPROVAL_ID
+                if scenario == "live-transformed":
+                    result = _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"]
+                    assert "CANON:" in result
+                    assert fixture_secret not in result and len(result) < 10_000
+                    saved, = [
+                        row["content"] for row in db.get_messages(identity["session_id"])
+                        if row["tool_call_id"] == "paused-call"
+                    ]
+                    assert saved == result
+                return
+
+            if scenario == "legacy-expiry":
+                assert events[-1]["type"] == "response.incomplete", events
+                assert not any(event["type"].startswith("response.approval_pause") for event in events)
+                assert len(requests) == 1
+                return
+
+            if scenario == "event-cap":
+                assert events[-1]["type"] == "response.failed", events
+                assert events[-1]["response"]["error"]["code"] == "log_cap_exceeded"
+                assert all(
+                    event.get("item", {}).get("call_id") != "paused-call"
+                    for event in events if event["type"] == "response.output_item.done"
+                )
+                assert [row["role"] for row in db.get_messages(identity["session_id"])] == ["user", "assistant"]
+                exported = await client.get(
+                    f"/api/sessions/{identity['session_id']}/approval-pause", headers=auth,
+                )
+                assert exported.status == 200 and (await exported.json())["turn_id"] == identity["turn_id"]
+                assert len(requests) == 1
                 return
 
             assert events[-1]["type"] == "response.paused", events[-1]
@@ -1165,8 +1313,44 @@ async def test_gateway_pauses_and_resumes_server_approval(
             )
             assert seed.status == 409, await seed.text()
 
+            if scenario == "writers":
+                from hermes_state import PausedApprovalConflict
+
+                sid = identity["session_id"]
+                rows = db.get_messages(sid, include_inactive=True)
+                first_user = next(row["id"] for row in rows if row["role"] == "user")
+                for writer, args in (
+                    (db.rewind_to_message, (sid, first_user)),
+                    (db.restore_rewound, (sid, first_user)),
+                    (db.archive_and_compact, (sid, [{"role": "user", "content": "summary"}])),
+                    (db.clear_messages, (sid,)),
+                    (db.delete_sessions, ([sid],)),
+                    (db.export_session, (sid,)),
+                    (db.set_latest_user_api_content, (sid, "Run these calls", "rewritten")),
+                ):
+                    with pytest.raises(PausedApprovalConflict):
+                        writer(*args)
+                    assert db.get_messages(sid, include_inactive=True) == rows
+                for path in (f"/api/sessions/{sid}/messages?from={first_user}", f"/api/sessions/{sid}"):
+                    refused = await client.delete(path, headers=auth)
+                    assert refused.status == 409, await refused.text()
+                public = await client.get(f"/api/sessions/{sid}/messages", headers=auth)
+                assert public.status == 200
+                assert "_omnio_paused_batch" not in await public.text()
+                assert db.get_messages(sid, include_inactive=True) == rows
+                copied = db.import_sessions([{"id": "public-import", "messages": rows}])
+                assert not copied["ok"]
+                assert db.get_session("public-import") is None
             payload = {"approval_id": APPROVAL_ID, "call_id": "paused-call", "output": output}
             child = {"turn_id": "child-turn", "predecessor_turn_id": identity["turn_id"]}
+            steer_text = "Compare the retained records by date"
+            if steer_case:
+                output = '{"status":"not_run","reason":"steered"}'
+                payload["output"] = output
+                child["approval_resume_steer"] = {"id": "browser-steer-id", "text": steer_text}
+            if "transformed" in scenario:
+                payload["output"] = large_result
+
             if scenario == "seal":
                 close_path = f"/api/sessions/{identity['session_id']}/approval-pause/close"
                 close = {"predecessor_turn_id": identity["turn_id"], "approval_resume": payload}
@@ -1185,6 +1369,24 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert [[call["id"] for call in row["tool_calls"]] for row in rows if row["tool_calls"]] == [
                     [call_id for _, call_id in calls if call_id != "deferred-write"],
                 ]
+                closed_history = db.get_messages_as_conversation(identity["session_id"])
+                for row in closed_history:
+                    row.pop("display_metadata", None)
+                client = await open_gateway(clients, "cold-closed")
+                seeded = await client.put(
+                    f"/api/sessions/{identity['session_id']}/messages", headers=auth,
+                    json={"messages": closed_history},
+                )
+                assert seeded.status == 200
+                stale_child = await submit(client, approval_resume=payload, **child)
+                assert stale_child.status == 409
+                fresh = await submit(client, input="Next question", turn_id="next-turn")
+                assert fresh.status == 202
+                fresh_id = (await fresh.json())["run_id"]
+                stream = await client.get(f"/v1/runs/{fresh_id}/events", headers=auth)
+                assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.completed"
+                assert _request_tool_pairs(requests[-1], resume_mode)[1]["paused-call"] == output
+                assert state.calls == before
                 return
 
             if scenario.startswith("cold-"):
@@ -1195,7 +1397,7 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 checkpoint = await exported.json()
                 assert checkpoint["turn_id"] == identity["turn_id"]
                 assert tool_ids(checkpoint["messages"]) == sibling_ids
-                prior_history = db.get_messages_as_conversation(identity["session_id"])[:1]
+                prior_history = db.get_messages_as_conversation(identity["session_id"])[:-len(checkpoint["messages"])]
                 client = await open_gateway(clients, "cold")
                 missing = await submit(client, approval_resume=payload, **child)
                 assert missing.status == 409, await missing.text()
@@ -1219,10 +1421,12 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 blocked = await submit(client, input="new user message", turn_id="next-turn")
                 assert blocked.status == 409, await blocked.text()
 
-            if scenario == "reservation-crash":
+            if scenario in {"reservation-crash", "lost-append"}:
                 reservation_io = adapter._run_reservation_io
 
                 async def lose_process_after_reservation(profile, method, *args, **kwargs):
+                    if method == "reserve" and scenario == "lost-append":
+                        raise RuntimeError("Injected loss after append before reservation")
                     result = await reservation_io(profile, method, *args, **kwargs)
                     if method == "reserve":
                         raise RuntimeError("Injected loss after durable reservation")
@@ -1232,7 +1436,10 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 lost = await submit(client, approval_resume=payload, **child)
                 assert lost.status == 500, await lost.text()
                 persisted = adapter._run_idempotency.get(child["turn_id"])
-                assert persisted.status == "queued"
+                if scenario == "reservation-crash":
+                    assert persisted.status == "queued"
+                else:
+                    assert persisted is None
                 assert len(requests) == len(builds) == 1
                 client = await open_gateway(clients, "warm")
 
@@ -1244,26 +1451,65 @@ async def test_gateway_pauses_and_resumes_server_approval(
             assert no_auth.status == 401, await no_auth.text()
             wrong_call = await submit(client, approval_resume={**payload, "call_id": "read-1"}, **child)
             assert wrong_call.status == 409, await wrong_call.text()
-            if scenario in {"stop-before-child", "stop-after-child"}:
+            if scenario == "claimed-restart":
+                reservation_io = adapter._run_reservation_io
+
+                class ProcessLost(BaseException):
+                    pass
+
+                async def lose_process_after_claim(profile, method, *args, **kwargs):
+                    result = await reservation_io(profile, method, *args, **kwargs)
+                    if method == "claim_queued_run":
+                        assert result
+                        raise ProcessLost()
+                    return result
+
+                monkeypatch.setattr(adapter, "_run_reservation_io", lose_process_after_claim)
+                response = await submit(client, approval_resume=payload, **child)
+                assert response.status == 202, await response.text()
+                child_id = (await response.json())["run_id"]
+                worker = adapter._active_run_tasks[child_id]
+                with pytest.raises(ProcessLost):
+                    await worker
+                client = await open_gateway(clients, "warm")
+                retry = await submit(client, approval_resume=payload, **child)
+                assert retry.status == 202
+                assert await retry.json() == {"run_id": child_id, "status": "failed", "idempotent": True}
+                assert len(requests) == 1
+                assert state.calls == before
+                assert [row["content"] for row in db.get_messages(identity["session_id"])
+                        if row["tool_call_id"] == "paused-call"] == [output]
+                return
+
+            if scenario in {"stop-before-child", "stop-after-child", "stop-claimed", "stop-running"}:
                 stop_path = f"/v1/turns/{child['turn_id']}/stop"
                 stop_body = {"session_id": identity["session_id"]}
                 active_id = None
-                if scenario == "stop-after-child":
+                if scenario != "stop-before-child":
                     claim_ready = asyncio.Event()
                     release_claim = asyncio.Event()
                     reservation_io = adapter._run_reservation_io
 
                     async def hold_claim(profile, method, *args, **kwargs):
-                        if method == "claim_queued_run":
-                            claim_ready.set()
-                            await release_claim.wait()
+                        if method != "claim_queued_run":
+                            return await reservation_io(profile, method, *args, **kwargs)
+                        if scenario == "stop-claimed":
+                            claimed = await reservation_io(profile, method, *args, **kwargs)
+                        claim_ready.set()
+                        await release_claim.wait()
+                        if scenario == "stop-claimed":
+                            return claimed
                         return await reservation_io(profile, method, *args, **kwargs)
 
-                    monkeypatch.setattr(adapter, "_run_reservation_io", hold_claim)
+                    if scenario != "stop-running":
+                        monkeypatch.setattr(adapter, "_run_reservation_io", hold_claim)
                     child_response = await submit(client, approval_resume=payload, **child)
                     assert child_response.status == 202, await child_response.text()
                     active_id = (await child_response.json())["run_id"]
-                    await asyncio.wait_for(claim_ready.wait(), 5)
+                    if scenario == "stop-running":
+                        assert await asyncio.to_thread(provider_started.wait, 5)
+                    else:
+                        await asyncio.wait_for(claim_ready.wait(), 5)
                 try:
                     stopped = await client.post(stop_path, headers=auth, json=stop_body)
                     assert stopped.status == 200, await stopped.text()
@@ -1272,9 +1518,12 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 finally:
                     if active_id is not None:
                         release_claim.set()
+                        release_provider.set()
                 if active_id is not None:
                     stream = await client.get(f"/v1/runs/{active_id}/events", headers=auth)
                     assert frames(await asyncio.wait_for(stream.text(), 7))[-1]["type"] == "response.incomplete"
+                    halted = await client.get(f"/v1/runs/{active_id}", headers=auth)
+                    assert (await halted.json())["status"] == "cancelled"
                 client = await open_gateway(clients, "warm")
                 replay = await client.post(stop_path, headers=auth, json=stop_body)
                 assert replay.status == 200 and await replay.json() == verdict
@@ -1282,12 +1531,24 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 assert conflict.status == 409, await conflict.text()
                 delayed = await submit(client, approval_resume=payload, **child)
                 assert delayed.status == 409 and (await delayed.json())["error"]["code"] == "turn_stopped"
-                assert len(requests) == len(builds) == 1
+                assert len(requests) == len(builds) == (2 if scenario == "stop-running" else 1)
                 assert state.calls == before
                 target_rows = [row for row in db.get_messages(identity["session_id"]) if row["tool_call_id"] == "paused-call"]
                 assert [row["content"] for row in target_rows] == ([output] if active_id is not None else [])
                 return
 
+            if overflow:
+                note_gate = asyncio.Event()
+                claim_ready = asyncio.Event()
+                reservation_io = adapter._run_reservation_io
+
+                async def hold_for_note(profile, method, *args, **kwargs):
+                    if method == "claim_queued_run":
+                        claim_ready.set()
+                        await note_gate.wait()
+                    return await reservation_io(profile, method, *args, **kwargs)
+
+                monkeypatch.setattr(adapter, "_run_reservation_io", hold_for_note)
             response, duplicate = await asyncio.gather(*[
                 submit(client, approval_resume=payload, **child) for _ in range(2)
             ])
@@ -1295,6 +1556,17 @@ async def test_gateway_pauses_and_resumes_server_approval(
             resumed_id = (await response.json())["run_id"]
             assert (await duplicate.json())["run_id"] == resumed_id
             assert resumed_id != run_id
+            if overflow:
+                try:
+                    await asyncio.wait_for(claim_ready.wait(), 5)
+                    note = {"id": "resume-note", "text": "Records are in UTC"}
+                    for _ in range(2):
+                        posted = await client.post(
+                            f"/v1/runs/{resumed_id}/steer", headers=auth, json={"notes": [note]},
+                        )
+                        assert posted.status == 200, await posted.text()
+                finally:
+                    note_gate.set()
             if scenario == "reservation-crash":
                 assert resumed_id == persisted.run_id
             resumed = await client.get(f"/v1/runs/{resumed_id}/events", headers=auth)
@@ -1309,6 +1581,19 @@ async def test_gateway_pauses_and_resumes_server_approval(
                     "deferred-write", "deferred-write",
                 ]
                 before = list(state.calls)
+                if scenario == "cold-steer-chain":
+                    exported = await client.get(checkpoint_path, headers=auth)
+                    assert exported.status == 200
+                    checkpoint = await exported.json()
+                    assert checkpoint["turn_id"] == child["turn_id"]
+                    assert db.get_messages_as_conversation(identity["session_id"])[0]["role"] == "user"
+                    prior_history = db.get_messages_as_conversation(identity["session_id"])[:-len(checkpoint["messages"])]
+                    client = await open_gateway(clients, "cold-second")
+                    installed = await client.put(
+                        history_path, headers=auth,
+                        json={"messages": prior_history, "approval_pause": checkpoint},
+                    )
+                    assert installed.status == 200, await installed.text()
                 resolved = await submit(
                     client, approval_resume={
                         "approval_id": "approval-deferred-write", "call_id": "deferred-write", "output": "second real result",
@@ -1320,20 +1605,45 @@ async def test_gateway_pauses_and_resumes_server_approval(
                 resume_events = frames(await asyncio.wait_for(second.text(), 7))
                 sibling_ids.add("deferred-write")
             assert resume_events[-1]["type"] == "response.completed", resume_events[-1]
-            retry = await submit(client, approval_resume=payload, **child)
-            assert retry.status == 202, await retry.text()
-            assert (await retry.json())["run_id"] == resumed_id
-            conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, **child)
-            assert conflict.status == 409, await conflict.text()
+            if scenario != "cold-steer-chain":
+                retry = await submit(client, approval_resume=payload, **child)
+                assert retry.status == 202, await retry.text()
+                assert (await retry.json())["run_id"] == resumed_id
+                conflict = await submit(client, approval_resume={**payload, "output": "wrong"}, **child)
+                assert conflict.status == 409, await conflict.text()
             assert state.calls == before
-            assert len(requests) == len(builds) == 2
+            assert len(requests) == (3 if overflow or scenario == "transport-retry" else 2)
             durable = db.get_messages(identity["session_id"])
-            assert [row["content"] for row in durable if row["role"] == "user"] == ["Run these calls"]
-            assert [row["content"] for row in durable if row["tool_call_id"] == "paused-call"] == [payload["output"]]
+            users = [row["content"] for row in durable if row["role"] == "user"]
+            assert users.count("Run these calls") == 1
+            if steer_case:
+                assert sum(steer_text in text for text in users) == 1
+                assert json.dumps(requests[-1]).count(steer_text) == 1
+                provider_rows = builds[-1]
+                result_index = next(i for i, row in enumerate(provider_rows) if row.get("tool_call_id") == "paused-call")
+                steer_index = next(i for i, row in enumerate(provider_rows) if steer_text in str(row.get("content", "")))
+                assert result_index < steer_index
+                changed = await submit(client, approval_resume=payload, **{
+                    **child, "approval_resume_steer": {"id": "browser-steer-id", "text": "changed"},
+                })
+                assert changed.status == 409, await changed.text()
+            if overflow:
+                assert [event["type"] for event in resume_events].count("response.omnio.context_notes") == 1
+                assert json.dumps(requests[-1]).count("Records are in UTC") == 1
+                assert len(json.dumps(requests[-1])) < len(json.dumps(requests[-2]))
+                assert _request_tool_pairs(requests[-2], resume_mode) == _request_tool_pairs(requests[-1], resume_mode)
+            result_rows = [row["content"] for row in durable if row["tool_call_id"] == "paused-call"]
+            result, = result_rows
+            if "transformed" in scenario:
+                assert result.count("CANON:") == 1
+                assert fixture_secret not in result
+                assert len(result) < 10_000
+            else:
+                assert result == payload["output"]
             assert [
                 row["content"] for row in json.loads(snapshot.read_text())["messages"]
                 if row.get("tool_call_id") == "paused-call"
-            ] == [payload["output"]]
+            ] == [result]
             assert _request_tool_pairs(requests[-1], resume_mode) == (
                 [call_id for _, call_id in calls],
                 {row["tool_call_id"]: row["content"] for row in durable if row["role"] == "tool"},

@@ -3613,7 +3613,7 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     an interrupted run keeps them, and the run reports them as delivered. A
     steer follows as the tail row, where its interrupt hand-back expects it.
     """
-    if num_tool_msgs <= 0 or not messages:
+    if num_tool_msgs <= 0 or not messages or paused_batch_checkpoint(messages):
         return
     tail = messages[max(len(messages) - num_tool_msgs, 0):]
     if not any(isinstance(msg, dict) and msg.get("role") == "tool" for msg in tail):
