@@ -613,8 +613,8 @@ def make_tool_result_message(
     approval_metadata = None
     if approval_call is not None:
         content, approval_metadata = approval_call.result(content, result_available=result_available)
-    # Pending notes are Hermes-authored. Terminal replies are framed on
-    # serialization so both live and rehydrated replies are framed once.
+    # Pending approval notes are authored locally. Live connector replies
+    # use the ordinary tool-result framing.
     wrapped = content if approval_metadata else _maybe_wrap_untrusted(name, content)
     message = {
         "role": "tool",

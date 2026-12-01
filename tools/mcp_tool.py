@@ -5485,11 +5485,8 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
         interruption = interruption_reason()
         if interruption == "timeout" or tool_batch_deadline_expired():
             reason = "outcome_unknown"
-        else:
-            if approval_call is not None:
-                approval_call.cancel()
-            if interruption == "interrupted" or card.has_pending_steer():
-                reason = "superseded"
+        elif interruption == "interrupted" or card.has_pending_steer():
+            reason = "superseded"
         raise
     except _InvalidApprovalChallenge as exc:
         reason = "outcome_unknown"

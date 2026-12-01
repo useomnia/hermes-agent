@@ -810,7 +810,7 @@ def test_transport_resend_is_bounded(connectors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    "once", "deny", "unanswered", "http_503", "reconnect_refused", "stopped", "steered", "log_cap",
+    "once", "deny", "unanswered", "http_503", "reconnect_refused", "stopped", "steered", "log_cap", "a19",
 ])
 async def test_known_approval_failure_keeps_result_replaceable(
     connectors, batch_agent, tmp_path, monkeypatch, outcome,
@@ -837,7 +837,7 @@ async def test_known_approval_failure_keeps_result_replaceable(
 
         monkeypatch.setattr(mcp_tool, "_run_on_mcp_loop", fail_reply)
         monkeypatch.setattr(mcp_tool, "_signal_reconnect_and_wait", lambda *args, **kwargs: False)
-    elif outcome == "unanswered":
+    elif outcome in {"unanswered", "a19"}:
         state.approval_legs_to_drop = 2
     elif outcome in {"once", "deny"}:
         state.drop_replies["retry"] = 2
@@ -895,12 +895,14 @@ async def test_known_approval_failure_keeps_result_replaceable(
             assert len(state.calls) == 1
             return
         if outcome == "log_cap":
-            assert "interrupted" in saved["content"]
+            assert result["status"] == "approval_pending"
+            assert "Check the current state before repeating the call." in result["note"]
             assert state.reply_recorded.wait(timeout=2)
         else:
             assert result["status"] == "approval_pending"
             assert "The outcome is unknown" in result["note"]
-            assert "Do not repeat the call" in result["note"]
+            assert "Check the current state before repeating the call." in result["note"]
+            assert "arrive later" not in result["note"]
             assert saved["content"] == messages[-1]["content"]
             assert "<untrusted_tool_result" not in saved["content"]
             assert saved["display_metadata"]["_omnio_approval_placeholder"] is True
@@ -921,12 +923,16 @@ async def test_known_approval_failure_keeps_result_replaceable(
                 is_interaction_tool=lambda _: False,
             ) == ("ok", {"tail": "user", "closed": []})
             assert db.get_messages(SESSION)[-2] == saved
-        if outcome not in {"once", "deny", "log_cap"}:
+        if outcome in {"once", "deny", "log_cap"}:
+            assert "write-call" in state.recorded_outputs
+        if outcome != "a19":
             return
 
-        # The connector handler recorded its actual output before losing the
-        # reply. The host delivers those bytes through the real v4 HTTP route.
-        output = state.recorded_outputs["write-call"]
+        # Both reply legs failed before admission. An unused recorded Allow
+        # can run in recovery, whose output arrives on the v4 HTTP route.
+        assert state.decisions["write-call"] == "once"
+        assert not state.executions and not state.recorded_outputs
+        output = json.dumps({"result": state.write_output})
         adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
         adapter._session_db = db
         adapter._run_idempotency.close()
@@ -994,8 +1000,8 @@ def test_parallel_deadline_grace_cannot_lose_pending_approval(connectors, batch_
         events.get(timeout=3)
 
 
-@pytest.mark.parametrize("content_mode", ["normal", "preview", "redacted", "redacted_read"])
-def test_live_reply_is_in_the_same_turns_model_receipt(
+@pytest.mark.parametrize("content_mode", ["preview", "redacted", "redacted_read"])
+def test_live_approval_preserves_transformed_result(
     connectors, batch_agent, tmp_path, monkeypatch, content_mode,
 ):
     state, start, events = connectors
@@ -1035,7 +1041,6 @@ def test_live_reply_is_in_the_same_turns_model_receipt(
         "function": {"name": tool_name, "parameters": {"type": "object"}},
     }]
     batch_agent.valid_tool_names = {tool_name}
-    batch_agent.approval_context_callback = MagicMock()
     tool_call = SimpleNamespace(
         id="write-call", type="function",
         function=SimpleNamespace(name=tool_name, arguments=json.dumps(ARGS)),
@@ -1066,25 +1071,20 @@ def test_live_reply_is_in_the_same_turns_model_receipt(
                 assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
                 assert _record_and_reply(state, "once")
             assert turn.result(timeout=5)["final_response"] == "Done"
-        batch_agent.approval_context_callback.assert_called_once_with([APPROVAL_ID])
         [sent] = [
             row for row in provider.call_args.kwargs["messages"] if row["role"] == "tool"
         ]
-        assert sent["content"].count("<untrusted_tool_result ") == 1
         [saved] = [row for row in db.get_messages(SESSION) if row["role"] == "tool"]
         assert saved["content"] in sent["content"]
         if content_mode == "preview":
             assert "[Truncated: tool response was" in saved["content"]
-            assert len(saved["content"]) < 256
-            assert state.write_output not in sent["content"]
-        elif content_mode in {"redacted", "redacted_read"}:
-            assert json.loads(saved["content"]) == {"result": "[redacted]"}
+            assert sent["content"].count("<untrusted_tool_result ") == 1
+            assert len(saved["content"]) < len(state.write_output)
             assert state.write_output not in sent["content"]
         else:
-            assert saved["content"] == state.recorded_outputs["write-call"]
-        assert saved["display_metadata"] == {
-            "_omnio_approval_placeholder": False, "_omnio_approval_result_id": APPROVAL_ID,
-        }
+            assert json.loads(saved["content"]) == {"result": "[redacted]"}
+            assert state.write_output not in sent["content"]
+        assert saved["display_metadata"] is None
     finally:
         db.close()
 
@@ -1112,6 +1112,7 @@ def test_nested_pending_approval_promises_no_later_delivery(connectors):
         result = call.result(timeout=3)
     assert result["status"] == "approval_pending"
     assert "The outcome is unknown" in result["note"]
+    assert "Check the current state before repeating the call." in result["note"]
     assert "arrive later" not in result["note"]
     assert "<untrusted_tool_result" not in result["note"]
 

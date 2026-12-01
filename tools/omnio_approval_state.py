@@ -69,15 +69,16 @@ class ServerApprovalCall:
         if ident is None:
             return content, None
         if result_available and terminal_reply:
-            return content, {"_omnio_approval_placeholder": False, "_omnio_approval_result_id": ident}
+            return content, None
         if result_available and cancelled:
             return content, {"_omnio_approval_placeholder": True}
 
-        note = "The approval ended before its result was recorded. The outcome is unknown."
-        if not self.call_id.startswith("nested_"):
-            note += " If the action runs, its result will arrive later."
         return json.dumps({
-            "status": "approval_pending", "note": f"{note} Do not repeat the call.",
+            "status": "approval_pending",
+            "note": (
+                "The approval ended before its result was recorded. The outcome is unknown. "
+                "Check the current state before repeating the call."
+            ),
         }), {"_omnio_approval_placeholder": True}
 
 
