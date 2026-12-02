@@ -284,6 +284,36 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
     raise ValueError("continuation.close.kind must be interrupted, answer or approval")
 
 
+def _run_nested_server_approval(agent, close, history, task_id):
+    """Retry the kept connector call without rerunning its interrupted script."""
+    from agent.context_notes import context_note_message
+    from tools.mcp_tool import mcp_tool_uses_server_approvals
+    from tools.tool_approval import (
+        reset_continuation_server_approvals,
+        set_continuation_server_approvals,
+    )
+
+    gated = close["gated"]
+    name = gated["tool"]
+    if not mcp_tool_uses_server_approvals(name):
+        return [*history, context_note_message("The saved connector is unavailable. The call did not start.")]
+    call_id = close["tool_call_id"]
+    token = set_continuation_server_approvals({call_id: close["approval_id"]})
+    try:
+        result = agent._invoke_tool(name, gated["arguments"], task_id, call_id, messages=history)
+    finally:
+        reset_continuation_server_approvals(token)
+    try:
+        reply = json.loads(result)
+    except (TypeError, ValueError):
+        reply = {}
+    if isinstance(reply, dict) and "result" in reply and "error" not in reply:
+        note = "The saved connector call completed. The enclosing script stayed interrupted."
+    else:
+        note = "The saved connector call did not confirm success. Check its outcome before trying again."
+    return [*history, context_note_message(note)]
+
+
 def _boot_mark(name: str) -> None:
     """Stamp an API-server boot checkpoint without making timing load-bearing."""
     try:
@@ -4153,24 +4183,25 @@ class APIServerAdapter(BasePlatformAdapter):
             else None
         )
         if (
-            not server_approval
-            and expired is None
+            expired is None
             and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
             and close.get("gated") is not None
         ):
-            # A replacement sandbox never saw the wait expire; the host kept
-            # the gated call instead.
+            # The host can recover the kept call even on a replacement sandbox.
             expired = (close["gated"]["tool"], close["gated"]["arguments"])
         if expired is not None:
             nested_name, nested_arguments = expired
-            # The enclosing script was cut short by the expiry and stays open;
-            # close it as interrupted so the model can decide to run it again.
             if close["scope"] == "deny":
                 note = (
                     f"After its approval request timed out, the user declined `{nested_name}`. "
                     "It was not performed."
+                )
+            elif server_approval:
+                note = (
+                    f"The user approved the saved `{nested_name}` call inside the interrupted script. "
+                    "The continuation replays that connector call only."
                 )
             else:
                 note = (
@@ -4178,19 +4209,18 @@ class APIServerAdapter(BasePlatformAdapter):
                     "It has not run yet. The approval applies to the same arguments if the call is still needed."
                 )
             status, info = await asyncio.to_thread(_close, {"kind": "interrupted"}, note)
-            if status == "ok":
-                if close["scope"] != "deny":
-                    record_late_approval(
-                        grant_session_key,
-                        nested_name,
-                        nested_arguments,
-                        close["scope"],
-                    )
+            if status == "ok" and not server_approval and close["scope"] != "deny":
+                record_late_approval(
+                    grant_session_key,
+                    nested_name,
+                    nested_arguments,
+                    close["scope"],
+                )
         if status == "ok":
             saved_notes = info.get("notes") or []
             if len(saved_notes) > len(notes or []):
                 note = saved_notes[-1]
-                if info.get("replayed") and close and close.get("scope") != "deny" and close.get("gated"):
+                if not server_approval and info.get("replayed") and close and close.get("scope") != "deny" and close.get("gated"):
                     record_late_approval(
                         grant_session_key, close["gated"]["tool"],
                         close["gated"]["arguments"], close["scope"],
@@ -4206,6 +4236,8 @@ class APIServerAdapter(BasePlatformAdapter):
                     entry = {**entry, "kind": "answer", "choice": close["content"]}
                 elif call_id == target_id and close.get("kind") == "approval":
                     entry = {**entry, "kind": "approval", "choice": close["scope"]}
+                    if note and server_approval and close["scope"] != "deny":
+                        entry["nested_server_approval"] = close
                 closed.append(entry)
             return None, note, closed
         code = {
@@ -9712,13 +9744,20 @@ class APIServerAdapter(BasePlatformAdapter):
                                         user_message, effective_task_id
                                     )
                                 )
+                                continued_history = conversation_history
+                                for closed_call in continuation_closed:
+                                    nested_approval = closed_call.get("nested_server_approval")
+                                    if nested_approval is not None and not agent._interrupt_requested:
+                                        continued_history = _run_nested_server_approval(
+                                            agent, nested_approval, continued_history, effective_task_id
+                                        )
                                 r = agent.run_conversation(
                                     user_message=(
                                         expanded_message
                                         if expanded_message is not None
                                         else user_message
                                     ),
-                                    conversation_history=conversation_history,
+                                    conversation_history=continued_history,
                                     task_id=effective_task_id,
                                     **({"continuation": True} if continuation else {}),
                                 )

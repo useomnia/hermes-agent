@@ -788,6 +788,59 @@ async def test_late_nested_deny_uses_the_kept_call_without_granting_it(adapter, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["once", "deny"])
+async def test_nested_server_close_replays_only_the_saved_connector(adapter, db, monkeypatch, scope):
+    from tools import mcp_tool
+
+    nested_id = "nested_x1_0"
+    approval_id = "d3ff2892-8d0d-4b22-99a1-ba1af8cce221"
+    tool_name = "mcp__connectors__write"
+    calls = []
+    monkeypatch.setattr(
+        mcp_tool, "mcp_tool_uses_server_approvals", lambda name: name == tool_name
+    )
+
+    def invoke(tool, arguments, _task_id, call_id, *, messages):
+        assert tool_approval.continuation_server_approval_id(call_id) == approval_id
+        calls.append((tool, arguments, call_id))
+        return json.dumps({"result": "private connector response"})
+
+    db.append_message(SESSION, "user", "write it")
+    db.append_message(SESSION, "assistant", "", tool_calls=[_call("x1", "execute_code")])
+    db.append_message(SESSION, "tool", "timed out", tool_call_id="x1", tool_name="execute_code")
+    agent = _agent()
+    agent._interrupt_requested = False
+    agent._invoke_tool.side_effect = invoke
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post(
+                "/v1/runs",
+                headers=AUTH,
+                json=_continue({
+                    "kind": "approval",
+                    "tool_call_id": nested_id,
+                    "scope": scope,
+                    "approval_id": approval_id,
+                    "tool": tool_name,
+                    "arguments": {"id": 7},
+                }),
+            )
+            await _wait_for_run(agent)
+
+    assert response.status == 202
+    if scope == "once":
+        assert calls == [(tool_name, {"id": 7}, nested_id)]
+        note = agent.run_conversation.call_args.kwargs["conversation_history"][-1]["content"]
+        assert "saved connector call completed" in note
+        assert "private connector response" not in note
+    else:
+        assert calls == []
+        assert "declined" in agent.run_conversation.call_args.kwargs["conversation_history"][-1]["content"]
+    grant_key = adapter._scoped_tool_approval_session_key(SESSION, adapter._effective_request_profile())
+    assert not tool_approval.consume_once_approval(grant_key, nested_id, tool_name, {"id": 7})
+
+
+@pytest.mark.asyncio
 async def test_late_approval_for_an_unknown_call_is_refused(adapter, db):
     db.append_message(SESSION, "user", "write it")
     db.append_message(SESSION, "assistant", "all done")
