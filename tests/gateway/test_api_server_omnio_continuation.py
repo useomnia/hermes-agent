@@ -789,7 +789,11 @@ async def test_late_nested_deny_uses_the_kept_call_without_granting_it(adapter, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["once", "deny"])
-async def test_nested_server_close_replays_only_the_saved_connector(adapter, db, monkeypatch, scope):
+@pytest.mark.parametrize("restored_close_note", [False, True])
+async def test_nested_server_close_replays_only_the_saved_connector(
+    adapter, db, monkeypatch, scope, restored_close_note,
+):
+    from agent.context_notes import context_note_message
     from tools import mcp_tool
 
     nested_id = "nested_x1_0"
@@ -808,6 +812,10 @@ async def test_nested_server_close_replays_only_the_saved_connector(adapter, db,
     db.append_message(SESSION, "user", "write it")
     db.append_message(SESSION, "assistant", "", tool_calls=[_call("x1", "execute_code")])
     db.append_message(SESSION, "tool", "timed out", tool_call_id="x1", tool_name="execute_code")
+    if restored_close_note:
+        db.append_message(
+            SESSION, "user", context_note_message("The approval close was recorded.")["content"]
+        )
     agent = _agent()
     agent._interrupt_requested = False
     agent._invoke_tool.side_effect = invoke

@@ -6902,6 +6902,15 @@ class SessionDB:
                         if receipt.get("request_key") != request_key:
                             return "conflict", {"reason": "continuation_notes_changed"}
                         return "ok", {**receipt["info"], "replayed": True}
+            if kind == "approval" and close.get("approval_id"):
+                # A replacement can restore app facts from a close that ran
+                # before its connector was admitted. Those facts are not input.
+                from agent.context_notes import is_context_note_only
+
+                while rows and rows[-1]["role"] == "user" and is_context_note_only(
+                    self._decode_content(rows[-1]["content"])
+                ):
+                    rows.pop()
             assistant_idx = next(
                 (
                     idx
