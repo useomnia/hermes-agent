@@ -181,7 +181,7 @@ def _complete_brand_setup_succeeded(function_result: Any) -> bool:
 
 
 # 3: continuations carry durable application notes after their closing results.
-TURN_CONTINUATION_API_VERSION = 3
+TURN_CONTINUATION_API_VERSION = 4
 _CONTINUATION_APPROVAL_SCOPES = frozenset({"once", "session", "always", "deny"})
 _CONTINUATION_INTERRUPTED_RESULT = json.dumps(
     {
@@ -250,11 +250,19 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             "content": json.dumps(result, ensure_ascii=False),
         }
     if kind == "approval":
-        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments"}:
+        if not set(close) <= {"kind", "tool_call_id", "scope", "tool", "arguments", "approval_id"}:
             raise ValueError("unexpected field in an approval close")
         scope = close.get("scope")
         if scope not in _CONTINUATION_APPROVAL_SCOPES:
             raise ValueError("continuation.close.scope must be once, session, always or deny")
+        approval_id = close.get("approval_id")
+        if approval_id is not None:
+            if not isinstance(approval_id, str) or scope == "session":
+                raise ValueError("invalid server approval close")
+            try:
+                approval_id = str(uuid.UUID(approval_id))
+            except ValueError as exc:
+                raise ValueError("continuation.close.approval_id must be a UUID") from exc
         # The gated call as the host kept it while the card was open, for a
         # session that no longer remembers what the approval asked.
         gated = None
@@ -270,6 +278,7 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
             "scope": scope,
             # A late deny leaves the model the same result a live deny does.
             "content": str(_denial_result("deny")) if scope == "deny" else None,
+            **({"approval_id": approval_id} if approval_id else {}),
             **({"gated": gated} if gated is not None else {}),
         }
     raise ValueError("continuation.close.kind must be interrupted, answer or approval")
@@ -4133,16 +4142,19 @@ class APIServerAdapter(BasePlatformAdapter):
         note: Optional[str] = None
         # A gated call nested inside execute_code has no call of its own in
         # history; the gate remembered what it asked when the wait expired.
+        server_approval = bool(close and close.get("approval_id"))
         expired = (
             take_expired_approval(grant_session_key, close["tool_call_id"])
-            if status == "not_found"
+            if not server_approval
+            and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None
             and close.get("kind") == "approval"
             else None
         )
         if (
-            expired is None
+            not server_approval
+            and expired is None
             and status == "not_found"
             and info.get("reason") == "unknown_call"
             and close is not None

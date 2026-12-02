@@ -377,6 +377,33 @@ def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
     assert state.executions == (["write-call"] if decision == "once" else [])
 
 
+@pytest.mark.parametrize("decision", ["once", "deny", None])
+def test_resumed_server_approval_sends_its_record_without_another_card(connectors, decision):
+    state, start, events = connectors
+    start()
+    state.approval_ids["write-call"] = APPROVAL_ID
+    if decision:
+        state.decisions["write-call"] = decision
+    token = tool_approval.set_continuation_server_approvals({"write-call": APPROVAL_ID})
+    try:
+        result = _invoke()
+    finally:
+        tool_approval.reset_continuation_server_approvals(token)
+
+    expected = {
+        "once": {"result": "ran"},
+        "deny": {"error": "The user denied this action."},
+        None: {"error": "The saved approval did not authorize this call."},
+    }
+    assert result == expected[decision]
+    assert len(state.calls) == 1
+    _, params = state.calls[0]
+    assert params["requestState"] == APPROVAL_ID
+    assert "inputResponses" not in params
+    assert events.empty()
+    assert state.executions == (["write-call"] if decision == "once" else [])
+
+
 @pytest.mark.parametrize("scopes", [(), ("once",), ("always",), ("always", "once")])
 def test_card_offers_only_scopes_supported_by_omnia(connectors, scopes):
     state, start, events = connectors

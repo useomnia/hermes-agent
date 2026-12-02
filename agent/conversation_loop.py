@@ -1257,6 +1257,7 @@ def run_conversation(
                 else {}
             )
             pending_calls = []
+            server_approvals = {}
             for _call in _assistant["tool_calls"]:
                 if not isinstance(_call, dict):
                     continue
@@ -1282,11 +1283,36 @@ def run_conversation(
                     rehydrate_resolved_approval,
                 )
 
-                if not rehydrate_resolved_approval(
+                _raw_arguments = _arguments if isinstance(_arguments, str) else "{}"
+                approval_id = (
+                    _durable_grant.get("approval_id") if isinstance(_durable_grant, dict) else None
+                )
+                if approval_id:
+                    from agent.tool_dispatch_helpers import make_tool_result_message
+                    from tools.mcp_tool import mcp_tool_uses_server_approvals
+                    from tools.tool_approval import resolve_approval_target
+
+                    try:
+                        _parsed_args = json.loads(_raw_arguments)
+                    except (TypeError, ValueError):
+                        _parsed_args = None
+                    _target_name, _ = resolve_approval_target(_name, _parsed_args)
+                    if (
+                        _durable_grant.get("tool_name") != _name
+                        or _durable_grant.get("arguments") != _raw_arguments
+                        or not mcp_tool_uses_server_approvals(_target_name)
+                    ):
+                        messages.append(make_tool_result_message(
+                            _name, '{"error": "The saved server approval cannot be used."}',
+                            _call_id, effect_disposition="none",
+                        ))
+                        continue
+                    server_approvals[_call_id] = approval_id
+                elif not rehydrate_resolved_approval(
                     get_current_tool_approval_session_key(),
                     _call_id,
                     _name,
-                    _arguments if isinstance(_arguments, str) else "{}",
+                    _raw_arguments,
                     _durable_grant,
                 ):
                     continue
@@ -1300,9 +1326,18 @@ def run_conversation(
                     )
                 )
             if pending_calls:
-                agent._execute_tool_calls(
-                    SimpleNamespace(tool_calls=pending_calls), messages, effective_task_id
+                from tools.tool_approval import (
+                    reset_continuation_server_approvals,
+                    set_continuation_server_approvals,
                 )
+
+                approval_token = set_continuation_server_approvals(server_approvals)
+                try:
+                    agent._execute_tool_calls(
+                        SimpleNamespace(tool_calls=pending_calls), messages, effective_task_id
+                    )
+                finally:
+                    reset_continuation_server_approvals(approval_token)
             # Notes are durable on the call block while an approved call is
             # pending. They enter model history only after every result exists.
             resolved_ids = {

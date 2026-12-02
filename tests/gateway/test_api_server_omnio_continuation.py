@@ -484,6 +484,17 @@ class TestParseContinuation:
         )
         assert close["content"] is None
 
+    def test_server_approval_preserves_exact_record_id(self):
+        approval_id = "d3ff2892-8d0d-4b22-99a1-ba1af8cce221"
+        close = _parse_continuation({
+            "close": {
+                "kind": "approval", "tool_call_id": "w1", "scope": "once",
+                "approval_id": approval_id,
+            }
+        })
+        assert close["approval_id"] == approval_id
+        assert close["content"] is None
+
     def test_approval_carries_the_gated_call_the_host_kept(self):
         close = _parse_continuation(
             {

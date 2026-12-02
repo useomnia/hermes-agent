@@ -6950,7 +6950,10 @@ class SessionDB:
                 if grants_call and target_id in grants:
                     # The grant may already have been consumed: the approved
                     # call then has its real result, which is not a conflict.
-                    same = grants[target_id].get("scope") == close.get("scope")
+                    same = (
+                        grants[target_id].get("scope") == close.get("scope")
+                        and grants[target_id].get("approval_id") == close.get("approval_id")
+                    )
                     if not same:
                         return "conflict", {"replayed": True}
                     return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
@@ -6980,6 +6983,10 @@ class SessionDB:
                         raw_arguments = (call.get("function") or {}).get("arguments")
                         grants[call_id] = {
                             "scope": close.get("scope"),
+                            **(
+                                {"approval_id": close["approval_id"]}
+                                if close.get("approval_id") else {}
+                            ),
                             "tool_name": _call_name(call),
                             "arguments": (
                                 raw_arguments if isinstance(raw_arguments, str) else "{}"
