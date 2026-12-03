@@ -192,7 +192,10 @@ def connectors(monkeypatch):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
             if method == "tools/call" and params["name"] == "read":
                 server_state.read_arrived.set()
 
@@ -1020,3 +1023,191 @@ def test_rpc_admission_checks_deadline_after_acquiring_gate(connectors, monkeypa
         assert call.result(timeout=3)["status"] == "timeout"
 
     assert len(state.calls) == int(after_card)
+
+
+@pytest.mark.parametrize("steer_at", ["guard_dispatch", "connect_failure", "gateway_failure"])
+def test_fresh_write_fences_steer_until_an_attempt_may_have_landed(
+    connectors, monkeypatch, steer_at,
+):
+    state, start, events = connectors
+    start()
+    steered = False
+    requests = []
+    httpx = mcp_tool.sdk_httpx()
+    send = httpx.AsyncClient.send
+    _, guard = mcp_tool._servers["connectors"]._http_tool_call_guard
+    guarded_call = guard.call
+
+    async def steer_inside_guard(factory):
+        async def dispatch():
+            nonlocal steered
+            steered = True
+            return await factory()
+
+        return await guarded_call(dispatch)
+
+    async def steer_on_failure(client, request, **kwargs):
+        nonlocal steered
+        if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
+            requests.append(request)
+            if len(requests) == 1 and steer_at != "guard_dispatch":
+                steered = True
+                if steer_at == "connect_failure":
+                    raise httpx.ConnectError("failed before connecting", request=request)
+                return httpx.Response(502, request=request)
+        return await send(client, request, **kwargs)
+
+    if steer_at == "guard_dispatch":
+        monkeypatch.setattr(guard, "call", steer_inside_guard)
+    monkeypatch.setattr(httpx.AsyncClient, "send", steer_on_failure)
+    token = tool_approval.register_tool_approval_notify(
+        SURFACE, events.put, grant_session_key=SESSION, has_pending_steer=lambda: steered,
+    )
+    try:
+        # A challenge on the retry can be reconciled even while a steer is pending.
+        monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+        assert _invoke()["status"] == "approval_skipped"
+    finally:
+        tool_approval.unregister_tool_approval_notify(SURFACE, token)
+
+    expected_posts = {"guard_dispatch": 0, "connect_failure": 1, "gateway_failure": 3}
+    assert len(requests) == expected_posts[steer_at]
+    assert len(state.calls) == (2 if steer_at == "gateway_failure" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", ["steer", "batch_deadline", "stop"])
+async def test_resend_without_reply_keeps_approval_open_unless_stopped(
+    connectors, batch_agent, monkeypatch, wake,
+):
+    from tools import interrupt
+
+    state, start, _ = connectors
+    start()
+    deadline = interrupt.ToolBatchDeadline(30)
+    now = time.monotonic()
+    monkeypatch.setattr(interrupt, "time", SimpleNamespace(monotonic=lambda: now))
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._active_run_agents[SURFACE] = batch_agent
+    progress = []
+    recover = mcp_tool._recover_approval_rpc_transport
+    resend_requests = []
+
+    def wake_after_failure(server, error, timeout):
+        nonlocal now
+        if wake == "stop":
+            # Observe the actual Stop after the HTTP failure wakes this worker.
+            assert adapter._interrupt_run(SURFACE, "Stop requested via API")
+        else:
+            assert batch_agent.steer("Use the existing results.")
+            if wake == "batch_deadline":
+                now += 60
+        return recover(server, error, timeout)
+
+    def invoke():
+        batch_agent._execution_thread_id = threading.get_ident()
+        try:
+            with interrupt.bind_tool_batch_deadline(deadline):
+                return _invoke()
+        finally:
+            interrupt.clear_current_thread_interrupt()
+
+    def record(_type, **event):
+        progress.append(event)
+        if event.get("status") == "running":
+            assert _record_and_reply(state, "once")
+
+    httpx = mcp_tool.sdk_httpx()
+    send = httpx.AsyncClient.send
+
+    async def fail_resend(client, request, **kwargs):
+        if request.method == "POST":
+            params = json.loads(request.content).get("params", {})
+            if "requestState" in params:
+                resend_requests.append(params)
+                if wake == "stop":
+                    return httpx.Response(502, request=request)
+                raise httpx.ConnectError("failed before connecting", request=request)
+        return await send(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fail_resend)
+    monkeypatch.setattr(mcp_tool, "_recover_approval_rpc_transport", wake_after_failure)
+    token = adapter._register_run_tool_approval_surface(
+        SURFACE, SESSION, asyncio.get_running_loop(), record, ("write-call",), set(),
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(invoke), 4)
+    finally:
+        if token is not None:
+            tool_approval.unregister_tool_approval_notify(SURFACE, token)
+
+    assert len(resend_requests) == (2 if wake == "steer" else 1)
+    assert all(params["requestState"] == APPROVAL_ID for params in resend_requests)
+    assert len(state.calls) == 1
+    if wake == "stop":
+        assert progress[-1]["interaction"] == {"disposition": "supersede"}
+        assert not getattr(batch_agent, "_omnio_skip_persist_tool_call_ids", set())
+        assert batch_agent._interrupt_message == "Stop requested via API"
+    else:
+        assert progress[-1]["interaction"] == {"timed_out": True}
+        assert batch_agent._omnio_skip_persist_tool_call_ids == {"write-call"}
+
+
+@pytest.mark.parametrize("timeout_source", ["worker", "sdk", "before_admission"])
+def test_resend_timeout_preserves_uncertainty_after_connect_error(
+    connectors, monkeypatch, timeout_source,
+):
+    state, start, events = connectors
+    start(timeout=0.5)
+    state.reply_gate = threading.Event()
+    httpx = mcp_tool.sdk_httpx()
+    send = httpx.AsyncClient.send
+    retry_requests = []
+    before_admission = timeout_source == "before_admission"
+
+    async def fail_retry(client, request, **kwargs):
+        if request.method == "POST":
+            params = json.loads(request.content).get("params", {})
+            if "requestState" in params and (
+                before_admission or state.awaiting_admitted_reply.is_set()
+            ):
+                retry_requests.append(params)
+                raise httpx.ConnectError("failed before connecting", request=request)
+        return await send(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fail_retry)
+    server = mcp_tool._servers["connectors"]
+    if timeout_source == "sdk":
+        monkeypatch.setattr(server.session, "_session_read_timeout_seconds", 0.2)
+    if before_admission:
+        _, guard = server._http_tool_call_guard
+        guarded_call = guard.call
+        block_resend = True
+
+        async def hold_first_resend(factory):
+            nonlocal block_resend
+            if block_resend and state.calls:
+                block_resend = False
+                await asyncio.Event().wait()
+            return await guarded_call(factory)
+
+        monkeypatch.setattr(guard, "call", hold_first_resend)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        try:
+            events.get(timeout=3)
+            assert _record_and_reply(state, "once")
+            result = call.result(timeout=3)
+        finally:
+            state.reply_gate.set()
+
+    assert len(retry_requests) == 1
+    if before_admission:
+        assert len(state.calls) == 1
+        assert state.executions == []
+        assert "outcome_uncertain" not in result
+    else:
+        assert retry_requests == [state.calls[-1][1]]
+        assert state.executions == ["write-call"]
+        assert result.get("outcome_uncertain") is True
+    assert events.get(timeout=1)["interaction"] == {"timed_out": True}

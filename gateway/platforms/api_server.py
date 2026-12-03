@@ -8159,6 +8159,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return register_tool_approval_notify(
             run_id, _tool_interaction_notify, grant_session_key=grant_session_key,
             on_waiting=on_waiting, has_pending_steer=has_pending_steer,
+            stop_requested=lambda: run_id in self._stopping_run_ids,
         )
 
     def _make_run_custom_event_callback(

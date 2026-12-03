@@ -136,6 +136,7 @@ class _ApprovalSurface:
     notify: Callable[[dict], None]
     on_waiting: Callable[[], None] | None
     has_pending_steer: Callable[[], bool] | None
+    stop_requested: Callable[[], bool] | None
 
     def __call__(self, event: dict) -> None:
         self.notify(event)
@@ -493,13 +494,14 @@ def register_tool_approval_notify(
     grant_session_key: str | None = None,
     on_waiting: Callable[[], None] | None = None,
     has_pending_steer: Callable[[], bool] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> object | None:
     """Register a chat surface and its server-owned approval callbacks."""
     if not surface_key:
         return None
     surface = cb
-    if on_waiting is not None or has_pending_steer is not None:
-        surface = _ApprovalSurface(cb, on_waiting, has_pending_steer)
+    if on_waiting is not None or has_pending_steer is not None or stop_requested is not None:
+        surface = _ApprovalSurface(cb, on_waiting, has_pending_steer, stop_requested)
     token = _wait_registry.register_surface(surface_key, surface)
     with _lock:
         _surface_grant_sessions[surface_key] = (
@@ -989,6 +991,14 @@ class ServerToolApproval:
 
     def has_pending_steer(self) -> bool:
         return _surface_has_pending_steer(self._notify)
+
+    def stop_requested(self) -> bool:
+        surface = self._notify
+        return (
+            isinstance(surface, _ApprovalSurface)
+            and surface.stop_requested is not None
+            and surface.stop_requested()
+        )
 
     def wait(self) -> tuple[str | None, str | None]:
         from tools.interrupt import ToolExecutionScope, pause_tool_batch_deadline
