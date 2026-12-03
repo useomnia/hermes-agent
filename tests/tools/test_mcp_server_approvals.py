@@ -78,7 +78,7 @@ def connectors(monkeypatch):
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
-        reconcile_failures=0, hold_initial=False,
+        reconcile_failures=0, answer_failures=0, hold_initial=False,
     )
     admission_lock = threading.Lock()
 
@@ -126,6 +126,10 @@ def connectors(monkeypatch):
                     and "inputResponses" not in params
                 ):
                     server_state.reconcile_failures -= 1
+                    self.send_error(502)
+                    return
+                if server_state.answer_failures and "inputResponses" in params:
+                    server_state.answer_failures -= 1
                     self.send_error(502)
                     return
                 if server_state.rolled_back:
@@ -430,19 +434,30 @@ def test_expired_approval_keeps_the_call_open(connectors, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_timeout_reconciliation_leaves_the_call_open(
-    connectors, batch_agent, monkeypatch,
+@pytest.mark.parametrize("answer", [None, "once", "deny"])
+async def test_failed_resend_leaves_the_call_open(
+    connectors, batch_agent, monkeypatch, answer,
 ):
     state, start, _ = connectors
     start()
-    state.reconcile_failures = 2
-    monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+    if answer is None:
+        state.reconcile_failures = 2
+        monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+    else:
+        # Omnia recorded the answer, but Hermes never delivered the resend.
+        state.answer_failures = 2
+        state.decisions["write-call"] = answer
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     adapter._active_run_agents[SURFACE] = batch_agent
     progress = []
+
+    def record(_type, **event):
+        progress.append(event)
+        if answer is not None and event.get("status") == "running":
+            assert _reply(answer)
+
     token = adapter._register_run_tool_approval_surface(
-        SURFACE, SESSION, asyncio.get_running_loop(),
-        lambda _type, **event: progress.append(event), ("write-call",), set(),
+        SURFACE, SESSION, asyncio.get_running_loop(), record, ("write-call",), set(),
     )
     try:
         result = await asyncio.wait_for(asyncio.to_thread(_invoke), 4)
@@ -450,8 +465,10 @@ async def test_failed_timeout_reconciliation_leaves_the_call_open(
         if token is not None:
             tool_approval.unregister_tool_approval_notify(SURFACE, token)
 
-    (_, first), (_, reconcile), (_, retry) = state.calls
-    assert retry == reconcile == {**first, "requestState": APPROVAL_ID}
+    (_, first), (_, resend), (_, retry) = state.calls
+    assert retry == resend
+    assert resend["requestState"] == APPROVAL_ID
+    assert {k: v for k, v in resend.items() if k not in ("requestState", "inputResponses")} == first
     assert result["outcome_uncertain"] is True
     assert progress[-1]["interaction"] == {"timed_out": True}
     assert batch_agent._interrupt_requested
@@ -662,7 +679,8 @@ def test_batch_executor_resumes_its_deadline_during_the_reply_rpc(
             assert _record_and_reply(state, "once")
             assert state.awaiting_admitted_reply.wait(timeout=2)
             result = batch.result(timeout=3.5)
-            assert events.get(timeout=1)["interaction"] == {"answered": "deny", "timed_out": False}
+            # Omnia ran the write but its reply never arrived, so the card stays unresolved.
+            assert events.get(timeout=1)["interaction"] == {"timed_out": True}
             assert events.empty()
         finally:
             state.reply_gate.set()

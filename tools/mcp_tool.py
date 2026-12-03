@@ -5461,10 +5461,14 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
+            delivered = False
             try:
                 result = send(approval_id, responses)
+                delivered = True
             finally:
-                if choice is None:
+                # Without Omnia's reply, the call stays unresolved even if the
+                # user answered: Omnia may hold that answer, or never got it.
+                if choice is None or not delivered:
                     reason = (
                         "superseded" if wait_reason == "superseded" or card.has_pending_steer()
                         else "expired"
