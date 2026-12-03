@@ -34,11 +34,13 @@ from __future__ import annotations
 
 import contextvars
 from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
 import os
 import threading
+import time
 from typing import Callable, Optional
 
 from tools.approval import get_current_session_key
@@ -47,6 +49,7 @@ from tools.mcp_tool import (
     mcp_tool_credits_meta,
     mcp_tool_has_read_only_hint,
     mcp_tool_is_read_only,
+    mcp_tool_uses_server_approvals,
 )
 from tools.omnio_approval_state import (
     CONNECTORS_TOOL_PREFIXES,
@@ -120,10 +123,29 @@ _ANY_TOOL_CALL = "\x00any"
 # in-process: approval events deliberately never carry them to a client.
 _EXPIRED_APPROVALS: "OrderedDict[tuple[str, str], tuple[str, dict]]" = OrderedDict()
 _EXPIRED_APPROVALS_MAX = 256
+
+
+@dataclass(frozen=True)
+class _ApprovalWait:
+    tool: str
+    server_scopes: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class _ApprovalSurface:
+    notify: Callable[[dict], None]
+    on_waiting: Callable[[], None] | None
+    has_pending_steer: Callable[[], bool] | None
+    stop_requested: Callable[[], bool] | None
+
+    def __call__(self, event: dict) -> None:
+        self.notify(event)
+
+
 # Mechanical surface/wait state stays isolated from the user-input gate by this
-# module's own registry instance. The waiter payload is the gated tool name.
+# module's own registry instance.
 _wait_registry: BlockingWaitRegistry[
-    str, Callable[[dict], None], str
+    str, Callable[[dict], None], _ApprovalWait
 ] = BlockingWaitRegistry()
 # surface_key -> (ownership token, conversation grant key). This lets the
 # conversation-scoped resolve endpoint locate the exact run-owned waiter.
@@ -470,11 +492,17 @@ def register_tool_approval_notify(
     cb: Callable[[dict], None],
     *,
     grant_session_key: str | None = None,
+    on_waiting: Callable[[], None] | None = None,
+    has_pending_steer: Callable[[], bool] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> object | None:
-    """Register one run-owned chat surface and its conversation grant scope."""
+    """Register a chat surface and its server-owned approval callbacks."""
     if not surface_key:
         return None
-    token = _wait_registry.register_surface(surface_key, cb)
+    surface = cb
+    if on_waiting is not None or has_pending_steer is not None or stop_requested is not None:
+        surface = _ApprovalSurface(cb, on_waiting, has_pending_steer, stop_requested)
+    token = _wait_registry.register_surface(surface_key, surface)
     with _lock:
         _surface_grant_sessions[surface_key] = (
             token,
@@ -538,12 +566,12 @@ def await_tool_approval(
     """
     notified_surface: Callable[[dict], None] | None = None
 
-    def notify(cb: Callable[[dict], None] | None) -> None:
+    def notify(surface: Callable[[dict], None] | None) -> None:
         nonlocal notified_surface
-        if cb is None:
+        if surface is None:
             raise RuntimeError("tool-approval surface has no notify callback")
-        cb(interaction_event)
-        notified_surface = cb
+        surface(interaction_event)
+        notified_surface = surface
 
     from tools.interrupt import current_execution_scope
 
@@ -554,7 +582,7 @@ def await_tool_approval(
             tool_call_id,
             _approval_timeout(),
             "waiting for tool approval",
-            payload=function_name,
+            payload=_ApprovalWait(function_name),
             on_parked=notify,
             cancelled=execution.is_cancelled if execution is not None else None,
         )
@@ -574,6 +602,29 @@ def await_tool_approval(
             session_key, function_name, tool_call_id, notified_surface,
         )
     return result
+
+
+def _surface_has_pending_steer(surface: Callable[[dict], None] | None) -> bool:
+    return (
+        isinstance(surface, _ApprovalSurface)
+        and surface.has_pending_steer is not None
+        and surface.has_pending_steer()
+    )
+
+
+def server_tool_approval_has_pending_steer() -> bool:
+    """Check the current run's steer before starting a new server-approved write."""
+    return _surface_has_pending_steer(
+        _wait_registry.surface_value(get_current_tool_approval_surface_key()),
+    )
+
+
+def supersede_server_tool_approvals(surface_key: str, *, stopped: bool = False) -> bool:
+    """Release parked server-owned approvals for Stop or steer."""
+    return _wait_registry.release_matching(
+        surface_key, lambda waiter: waiter is not None and waiter.server_scopes is not None,
+        completion_reason="stopped" if stopped else "superseded",
+    )
 
 
 def _legacy_surface_key_for_waiter(
@@ -634,6 +685,7 @@ def resolve_tool_approval(
         if surface_key is not None
         else _legacy_surface_key_for_waiter(session_key, tool_call_id)
     )
+    waiter = _wait_registry.waiter_payload(resolved_surface_key, tool_call_id)
     if surface_key is not None:
         if not surface_key or not tool_call_id:
             return False
@@ -642,19 +694,37 @@ def resolve_tool_approval(
         if owner is not None and owner[1] != session_key:
             return False
         if owner is not None:
-            waiting_tool = _wait_registry.waiter_payload(surface_key, tool_call_id)
-            if waiting_tool is not None and waiting_tool != function_name:
+            if waiter is not None and waiter.tool != function_name:
                 return False
         elif scope not in {"session", "always"}:
             # Run cleanup removes the surface after a timeout. A late durable
             # grant still belongs to the authenticated conversation namespace,
             # but no one-shot/denial decision can target a vanished waiter.
             return False
+
+    def commit_decision(entry: BlockingWaitEntry[str, _ApprovalWait]) -> None:
+        # Commit the completed-event outcome before releasing the executor
+        # worker. Once signalled, that worker can finish the tool and consume
+        # this value immediately.
+        with _lock:
+            _decisions[(resolved_surface_key, entry.tool_call_id)] = scope
+
+    if waiter is None and mcp_tool_uses_server_approvals(function_name):
+        return False
+    if waiter is not None and waiter.server_scopes is not None:
+        if not surface_key or not tool_call_id:
+            return False
+        if scope == "skip":
+            return _wait_registry.resolve(
+                resolved_surface_key, tool_call_id, None,
+                completion_reason="superseded",
+            )
+        if scope not in waiter.server_scopes:
+            return False
+        return _wait_registry.resolve(resolved_surface_key, tool_call_id, scope)
+
     if scope in {"session", "always"}:
-        approval_tool = (
-            _wait_registry.waiter_payload(resolved_surface_key, tool_call_id)
-            or function_name
-        )
+        approval_tool = waiter.tool if waiter is not None else function_name
         try:
             credit_gated = is_credit_gated_tool(approval_tool)
         except Exception:
@@ -668,13 +738,6 @@ def resolve_tool_approval(
     if scope == "always":
         for tool_name in approved_tools:
             record_always_approval(tool_name)
-
-    def commit_decision(entry: BlockingWaitEntry[str, str]) -> None:
-        # Commit the completed-event outcome before releasing the executor
-        # worker. Once signalled, that worker can finish the tool and consume
-        # this value immediately.
-        with _lock:
-            _decisions[(resolved_surface_key, entry.tool_call_id)] = scope
 
     return _wait_registry.resolve(
         resolved_surface_key,
@@ -897,6 +960,121 @@ def _credit_cost_sentence(descriptor: dict, cost: dict) -> str:
     return "This call spends credits."
 
 
+class ServerToolApproval:
+    """One card that stays open until Omnia settles the call."""
+
+    def __init__(
+        self, function_name: str, function_args: dict, tool_call_id: str,
+        approval_id: str, question: str, scopes: tuple[str, ...],
+    ):
+        self.tool = function_name
+        self.call_id = tool_call_id
+        self.surface = get_current_tool_approval_surface_key()
+        self.scopes = (*scopes, "deny")
+        options = {"once": "Allow once", "always": "Always allow", "deny": "Deny"}
+        self.event = _tool_approval_event(
+            function_name, function_args, tool_call_id, self.surface, question,
+            [options[scope] for scope in self.scopes], self.scopes,
+        )
+        self.event["interaction"]["approval"]["approval_id"] = approval_id
+        self._notify: Callable[[dict], None] | None = None
+        self._expires_at = time.monotonic() + _approval_timeout()
+
+    def _on_parked(self, surface: Callable[[dict], None] | None) -> None:
+        if surface is None:
+            raise RuntimeError("tool-approval surface has no notify callback")
+        if self._notify is None:
+            surface(self.event)
+            self._notify = surface
+        if isinstance(surface, _ApprovalSurface) and surface.on_waiting is not None:
+            surface.on_waiting()
+
+    def has_pending_steer(self) -> bool:
+        return _surface_has_pending_steer(self._notify)
+
+    def stop_requested(self) -> bool:
+        surface = self._notify
+        return (
+            isinstance(surface, _ApprovalSurface)
+            and surface.stop_requested is not None
+            and surface.stop_requested()
+        )
+
+    def wait(self) -> tuple[str | None, str | None]:
+        from tools.interrupt import ToolExecutionScope, pause_tool_batch_deadline
+
+        execution = ToolExecutionScope(threading.Event())
+        try:
+            with pause_tool_batch_deadline():
+                choice, reason = _wait_registry.wait(
+                    self.surface, self.call_id, self._expires_at - time.monotonic(),
+                    "waiting for tool approval",
+                    payload=_ApprovalWait(self.tool, self.scopes),
+                    on_parked=self._on_parked, cancelled=execution.is_cancelled,
+                )
+        except Exception:
+            logger.warning("tool-approval notify failed", exc_info=True)
+            return None, "no_surface"
+        consume_tool_approval_completion_reason(self.surface, self.call_id)
+        if reason == "cancelled" and execution.termination_reason() == "timeout":
+            return None, "script_timeout"
+        if reason == "no_surface" and self._notify is not None:
+            return None, "cancelled"
+        return choice, reason
+
+    def finish(self, outcome: str, scope: str | None, reason: str | None) -> None:
+        choice = None
+        if reason is None:
+            # The protocol records a decision, independent of the local wake-up scope.
+            choice = {"allowed": scope, "denied": "deny"}.get(outcome)
+        superseded = reason in {"stopped", "superseded"} or (
+            reason is None and outcome in {"stopped", "superseded"}
+        )
+        _emit_tool_approval_completion(
+            self.tool, self.call_id, self._notify, choice,
+            timed_out=None if superseded else reason in {"expired", "script_timeout"},
+            superseded=superseded,
+        )
+
+
+def server_tool_approval_denial(reason: str) -> ToolApprovalDenial:
+    if reason == "no_surface":
+        return _denial_result(None, status="approval_error")
+    if reason in {"stopped", "superseded"}:
+        return ToolApprovalDenial(json.dumps({
+            "status": "approval_skipped",
+            "error": "This approval was superseded before the action ran.",
+        }))
+    return _denial_result(None)
+
+
+def _tool_approval_event(
+    function_name: str, function_args: Optional[dict], tool_call_id: str,
+    surface_key: str, question: str, options: list[str], option_scopes: list[str] | tuple[str, ...],
+) -> dict:
+    return {
+        "tool": function_name,
+        "toolCallId": tool_call_id,
+        "status": "running",
+        "interaction": {
+            "kind": "approval",
+            "question": question,
+            "options": list(options),
+            "approval": {
+                "tool": function_name,
+                "tool_call_id": tool_call_id,
+                "surface_id": surface_key,
+                "option_scopes": list(option_scopes),
+                "skip_scope": True,
+            },
+        },
+        "pending_call": {
+            "tool": function_name,
+            "arguments": dict(function_args) if isinstance(function_args, dict) else {},
+        },
+    }
+
+
 def maybe_require_tool_approval(
     function_name: str,
     tool_call_id: str = "",
@@ -918,6 +1096,8 @@ def maybe_require_tool_approval(
     if execution is not None and not tool_call_id:
         return _denial_result(None, status="approval_error")
     credits_descriptor = mcp_tool_credits_meta(function_name)
+    if credits_descriptor is None and mcp_tool_uses_server_approvals(function_name):
+        return None
     grant_session_key = get_current_tool_approval_session_key()
     surface_key = get_current_tool_approval_surface_key()
     if consume_once_approval(
@@ -944,34 +1124,12 @@ def maybe_require_tool_approval(
             f"{_credit_cost_sentence(credits_descriptor, cost)}"
         )
 
-    approval: dict[str, object] = {
-        "tool": function_name,
-        "tool_call_id": tool_call_id or "",
-        "surface_id": surface_key,
-        "option_scopes": list(option_scopes),
-        "skip_scope": True,
-    }
+    interaction_event = _tool_approval_event(
+        function_name, function_args, tool_call_id, surface_key,
+        question, options, option_scopes,
+    )
     if credits_descriptor is not None:
-        approval["cost"] = cost
-
-    interaction_event = {
-        "tool": function_name,
-        "toolCallId": tool_call_id or "",
-        "status": "running",
-        "interaction": {
-            "kind": "approval",
-            "question": question,
-            "options": list(options),
-            "approval": approval,
-        },
-        # The call waiting on this decision, so a host that keeps it while the
-        # card is open can rebuild exactly this call on another sandbox. It
-        # never travels inside the card itself.
-        "pending_call": {
-            "tool": function_name,
-            "arguments": dict(function_args) if isinstance(function_args, dict) else {},
-        },
-    }
+        interaction_event["interaction"]["approval"]["cost"] = cost
 
     choice = await_tool_approval(
         surface_key, function_name, interaction_event, tool_call_id or "",
@@ -1024,11 +1182,25 @@ def _complete_tool_approval(
     """Close the approval itself, including calls without a top-level tool item."""
     decision = consume_tool_approval_decision(surface_key, tool_call_id)
     reason = consume_tool_approval_completion_reason(surface_key, tool_call_id)
+    _emit_tool_approval_completion(
+        function_name, tool_call_id, notify, decision, timed_out=reason == "expired",
+    )
+
+
+def _emit_tool_approval_completion(
+    function_name: str, tool_call_id: str,
+    notify: Callable[[dict], None] | None, decision: str | None,
+    *, timed_out: bool | None, superseded: bool = False,
+) -> None:
     if notify is None:
         return
-    interaction: dict[str, object] = {"timed_out": reason == "expired"}
+    interaction: dict[str, object] = {}
+    if timed_out is not None:
+        interaction["timed_out"] = timed_out
     if decision is not None:
         interaction["answered"] = decision
+    if superseded:
+        interaction["disposition"] = "supersede"
     try:
         notify({
             "tool": function_name,

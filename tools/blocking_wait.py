@@ -251,6 +251,22 @@ class BlockingWaitRegistry(Generic[ResultT, SurfaceT, PayloadT]):
                 entry.event.set()
         return True
 
+    def release_matching(
+        self, session_key: str, matches: Callable[[PayloadT | None], bool],
+        *, completion_reason: str,
+    ) -> bool:
+        """Release matching waits with a completion reason and no answer."""
+        with self._lock:
+            queue = self._waits.get(session_key, [])
+            released = [entry for entry in queue if matches(entry.payload)]
+            for entry in released:
+                entry.completion_reason = completion_reason
+                queue.remove(entry)
+            if not queue:
+                self._waits.pop(session_key, None)
+        self._signal(released)
+        return bool(released)
+
     def waiter_payload(
         self, session_key: str, tool_call_id: str = ""
     ) -> PayloadT | None:

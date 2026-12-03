@@ -43,6 +43,12 @@ from agent.tool_dispatch_helpers import (
 from tools.terminal_tool import (
     get_active_env,
 )
+from tools.interrupt import ToolBatchDeadline, bind_tool_batch_deadline
+from tools.mcp_tool import (
+    MCPBatchTimeoutWithUnknownOutcome,
+    mcp_tool_is_read_only,
+    mcp_tool_uses_server_approvals,
+)
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
     maybe_persist_tool_result,
@@ -709,16 +715,36 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         future_to_index = {}
         timed_out_indices: set[int] = set()
         timeout_s = _resolve_concurrent_tool_timeout()
-        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+        deadline = ToolBatchDeadline(timeout_s) if timeout_s is not None else None
         if runnable_calls:
-            max_workers = min(len(runnable_calls), _MAX_TOOL_WORKERS)
+            server_approval_calls = {
+                i: name for i, _, name, _ in runnable_calls
+                if mcp_tool_uses_server_approvals(name)
+            }
+            ordered_writes = {
+                i for i, name in server_approval_calls.items() if not mcp_tool_is_read_only(name)
+            }
+            progress = deadline.changed if deadline is not None and server_approval_calls else None
+            # Parked writes can occupy a worker without holding an MCP lock.
+            # Keep them in model order on one worker and reserve the rest of
+            # the batch's existing worker limit for eligible parallel work.
+            write_workers = 1 if ordered_writes else 0
+            max_workers = min(
+                len(runnable_calls) - len(ordered_writes),
+                _MAX_TOOL_WORKERS - write_workers,
+            )
             # Daemon workers: an interrupted/timed-out batch is abandoned with
             # shutdown(wait=False), but stdlib ThreadPoolExecutor workers are
             # non-daemon and registered in concurrent.futures' atexit hook,
             # which joins them unconditionally — so one wedged tool thread
             # would block interpreter exit forever (multi-minute CLI exits).
             from tools.daemon_pool import DaemonThreadPoolExecutor
-            executor = DaemonThreadPoolExecutor(max_workers=max_workers)
+            parallel_executor = (
+                DaemonThreadPoolExecutor(max_workers=max_workers) if max_workers else None
+            )
+            write_executor = (
+                DaemonThreadPoolExecutor(max_workers=write_workers) if write_workers else None
+            )
             abandon_executor = False
             try:
                 for submit_index, (i, tc, name, args) in enumerate(runnable_calls):
@@ -726,9 +752,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     # _approval_session_key) AND thread-local approval/sudo
                     # callbacks into the worker thread; clears callbacks on exit.
                     try:
-                        f = executor.submit(
-                            propagate_context_to_thread(_run_tool), i, tc, name, args, parsed_calls[i][3]
-                        )
+                        executor = write_executor if i in ordered_writes else parallel_executor
+                        assert executor is not None
+                        with bind_tool_batch_deadline(deadline):
+                            f = executor.submit(
+                                propagate_context_to_thread(_run_tool),
+                                i, tc, name, args, parsed_calls[i][3],
+                            )
                     except RuntimeError as submit_error:
                         if not _is_interpreter_shutdown_submit_error(submit_error):
                             raise
@@ -755,6 +785,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                                     middleware_trace,
                                 )
                         break
+                    if progress is not None:
+                        f.add_done_callback(lambda _future: progress.set())
                     futures.append(f)
                     future_to_index[f] = i
 
@@ -764,28 +796,25 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 # so we don't block indefinitely when the user sends /stop
                 # or a new message during concurrent tool execution.
                 _conc_start = time.time()
+                _last_heartbeat = 0
                 _interrupt_logged = False
                 while True:
-                    wait_timeout = 5.0
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            done, not_done = set(), {
-                                f for f in futures if not f.done()
-                            }
-                        else:
-                            wait_timeout = min(wait_timeout, remaining)
-                            done, not_done = concurrent.futures.wait(
-                                futures, timeout=wait_timeout,
-                            )
+                    if progress is not None:
+                        progress.clear()
+                    remaining = deadline.remaining() if deadline is not None else None
+                    wait_timeout = 5.0 if remaining is None else min(5.0, remaining)
+                    if progress is None:
+                        _, not_done = concurrent.futures.wait(futures, timeout=wait_timeout)
                     else:
-                        done, not_done = concurrent.futures.wait(
-                            futures, timeout=wait_timeout,
-                        )
+                        # Waking on pause and resume lets a short remaining
+                        # budget expire without waiting through a heartbeat.
+                        if any(not future.done() for future in futures):
+                            progress.wait(timeout=wait_timeout)
+                        not_done = {future for future in futures if not future.done()}
                     if not not_done:
                         break
 
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if deadline is not None and deadline.remaining() == 0:
                         abandon_executor = True
                         timed_out_indices = {
                             future_to_index[f]
@@ -812,6 +841,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                                 _ra()._set_interrupt(True, tid)
                             except Exception:
                                 pass
+                        # Let MCP workers cancel their RPC and finish any open card.
+                        settling = {
+                            f for f in not_done
+                            if f.running() and future_to_index[f] in server_approval_calls
+                        }
+                        if settling:
+                            concurrent.futures.wait(settling, timeout=1.0)
                         break
 
                     # Check for interrupt — the per-thread interrupt signal
@@ -836,8 +872,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                         break
 
                     _conc_elapsed = int(time.time() - _conc_start)
-                    # Heartbeat every ~30s (6 × 5s poll intervals)
-                    if _conc_elapsed > 0 and _conc_elapsed % 30 < 6:
+                    if _conc_elapsed >= _last_heartbeat + 30:
+                        _last_heartbeat = _conc_elapsed
                         _still_running = [
                             parsed_calls[future_to_index[f]][1]
                             for f in not_done
@@ -853,10 +889,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 # cancel_futures drops queued-but-unstarted work. A wedged tool
                 # thread is left running detached — the deliberate tradeoff vs.
                 # deadlocking the whole batch. Normal completion joins (wait=True).
-                executor.shutdown(
-                    wait=not abandon_executor,
-                    cancel_futures=abandon_executor,
-                )
+                for executor in (parallel_executor, write_executor):
+                    if executor is not None:
+                        executor.shutdown(
+                            wait=not abandon_executor,
+                            cancel_futures=abandon_executor,
+                        )
     finally:
         if spinner:
             # Build a summary message for the spinner stop
@@ -868,6 +906,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     for i, (tc, name, args, middleware_trace, block_result, blocked_by_guardrail) in enumerate(parsed_calls):
         r = results[i]
         blocked = False
+        is_error = True
         # A worker can finish and write results[i] in the window between the
         # deadline snapshot (timed_out_indices, taken from not_done) and this
         # loop. Prefer that real result over a fabricated timeout message — the
@@ -876,6 +915,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         if i in timed_out_indices and r is None:
             suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
             function_result = f"Error executing tool '{name}': timed out after {suffix}"
+            if mcp_tool_uses_server_approvals(name):
+                function_result += ". The tool outcome is unknown."
             effect_disposition = "unknown"
             _emit_terminal_post_tool_call(
                 agent,
@@ -927,6 +968,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 effect_disposition = "none"
             elif isinstance(function_result, ToolApprovalDenial):
                 effect_disposition = "none"
+            elif isinstance(function_result, MCPBatchTimeoutWithUnknownOutcome):
+                effect_disposition = "unknown"
 
             if not blocked:
                 function_result = agent._append_guardrail_observation(

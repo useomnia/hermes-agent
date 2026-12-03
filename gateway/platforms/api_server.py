@@ -60,7 +60,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -7980,9 +7980,14 @@ class APIServerAdapter(BasePlatformAdapter):
 
     def _supersede_steered_question(self, run_id: str, agent) -> bool:
         """Let accepted input release a question without stopping other work."""
+        from tools.tool_approval import supersede_server_tool_approvals
         from tools.user_input import supersede_user_input
 
-        if self._active_run_agents.get(run_id) is not agent or agent._has_pending_steer() is not True:
+        if (
+            agent is None
+            or self._active_run_agents.get(run_id) is not agent
+            or agent._has_pending_steer() is not True
+        ):
             return False
 
         def commit(call_id: str) -> None:
@@ -8001,7 +8006,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "response": None, "action": "supersede",
             }
 
-        return supersede_user_input(run_id, commit)
+        superseded_approval = supersede_server_tool_approvals(run_id)
+        return supersede_user_input(run_id, commit) or superseded_approval
 
     def _interrupt_run(
         self,
@@ -8011,6 +8017,8 @@ class APIServerAdapter(BasePlatformAdapter):
         failure_reason: Optional[str] = None,
     ) -> bool:
         """Use the one cooperative interrupt path for user stops and log caps."""
+        from tools.tool_approval import supersede_server_tool_approvals
+
         agent = self._active_run_agents.get(run_id)
         task = self._active_run_tasks.get(run_id)
         if agent is None and task is None:
@@ -8025,6 +8033,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent.interrupt(message)
             except Exception:
                 pass
+        supersede_server_tool_approvals(run_id, stopped=True)
         return True
 
     def _handle_run_log_cap_exceeded(self, run_id: str) -> None:
@@ -8103,6 +8112,56 @@ class APIServerAdapter(BasePlatformAdapter):
                 "(tool_call_id=%s)", event.get("toolCallId"), exc_info=True,
             )
 
+    def _register_run_tool_approval_surface(
+        self,
+        run_id: str,
+        grant_session_key: str,
+        loop: "asyncio.AbstractEventLoop",
+        event_cb: Callable[..., None],
+        started_tool_calls: Iterable[str],
+        ended_tool_calls: set[str],
+    ) -> object | None:
+        from tools.tool_approval import register_tool_approval_notify
+
+        def _tool_interaction_notify(interaction_event: Dict[str, Any]) -> None:
+            event = copy.deepcopy(interaction_event) if isinstance(
+                interaction_event, dict
+            ) else {}
+            tool_name = event.pop("tool", None)
+            event_cb(
+                "tool.progress",
+                tool_name=str(tool_name or ""),
+                **event,
+            )
+            approval_call_id = event.get("toolCallId")
+            self._interrupt_for_expired_tool_approval(
+                self._active_run_agents.get(run_id),
+                event,
+                ()
+                if approval_call_id in started_tool_calls
+                else [
+                    call_id
+                    for call_id in list(started_tool_calls)
+                    if call_id not in ended_tool_calls
+                ],
+            )
+
+        def on_waiting() -> None:
+            loop.call_soon_threadsafe(
+                self._supersede_steered_question, run_id,
+                self._active_run_agents.get(run_id),
+            )
+
+        def has_pending_steer() -> bool:
+            agent = self._active_run_agents.get(run_id)
+            return agent is not None and agent._has_pending_steer() is True
+
+        return register_tool_approval_notify(
+            run_id, _tool_interaction_notify, grant_session_key=grant_session_key,
+            on_waiting=on_waiting, has_pending_steer=has_pending_steer,
+            stop_requested=lambda: run_id in self._stopping_run_ids,
+        )
+
     def _make_run_custom_event_callback(
         self,
         emitter: TurnEventEmitter,
@@ -8144,12 +8203,15 @@ class APIServerAdapter(BasePlatformAdapter):
             tool_call_id: str,
             choice: Any,
             timed_out: Any,
+            disposition: Any,
         ) -> None:
             fields: Dict[str, Any] = {"tool_call_id": tool_call_id}
             if choice is not missing and choice is not None:
                 fields["choice"] = _redact_response_extension_value(choice)
             if timed_out is not missing:
                 fields["timed_out"] = bool(timed_out)
+            if disposition == "supersede":
+                fields["disposition"] = disposition
             emitter.omnio_event(
                 "response.omnio.interaction_completed",
                 **fields,
@@ -8195,7 +8257,9 @@ class APIServerAdapter(BasePlatformAdapter):
             answered = kwargs.get("answered", missing)
             timed_out = kwargs.get("timedOut", kwargs.get("timed_out", missing))
             completed = kwargs.get("completed") is True
+            disposition = None
             if isinstance(interaction, dict):
+                disposition = interaction.get("disposition")
                 if answered is missing:
                     answered = interaction.get("answered", missing)
                 if timed_out is missing:
@@ -8213,6 +8277,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         raw_call_id,
                         answered,
                         timed_out,
+                        disposition,
                     )
                 except RuntimeError:
                     pass
@@ -9227,29 +9292,6 @@ class APIServerAdapter(BasePlatformAdapter):
             except RuntimeError:
                 pass
 
-        def _tool_interaction_notify(interaction_event: Dict[str, Any]) -> None:
-            event = copy.deepcopy(interaction_event) if isinstance(
-                interaction_event, dict
-            ) else {}
-            tool_name = event.pop("tool", None)
-            event_cb(
-                "tool.progress",
-                tool_name=str(tool_name or ""),
-                **event,
-            )
-            approval_call_id = event.get("toolCallId")
-            self._interrupt_for_expired_tool_approval(
-                self._active_run_agents.get(run_id),
-                event,
-                ()
-                if approval_call_id in started_tool_calls
-                else [
-                    call_id
-                    for call_id in list(started_tool_calls)
-                    if call_id not in ended_tool_calls
-                ],
-            )
-
         def _emit_tool_end(
             tool_call_id: str,
             tool_name: str,
@@ -9626,14 +9668,9 @@ class APIServerAdapter(BasePlatformAdapter):
                                         self._supersede_steered_question, run_id, agent,
                                     ),
                                 )
-                                tool_approval_notify_token = (
-                                    register_tool_approval_notify(
-                                        tool_approval_surface_key,
-                                        _tool_interaction_notify,
-                                        grant_session_key=(
-                                            tool_approval_grant_session_key
-                                        ),
-                                    )
+                                tool_approval_notify_token = self._register_run_tool_approval_surface(
+                                    run_id, tool_approval_grant_session_key, loop,
+                                    event_cb, started_tool_calls, ended_tool_calls,
                                 )
                             with tool_approval_registration_lock:
                                 cancelled_before_publish = (

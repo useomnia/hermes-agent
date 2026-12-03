@@ -43,6 +43,74 @@ _execution_scope: ContextVar["ToolExecutionScope | None"] = ContextVar(
 )
 
 
+class ToolBatchDeadline:
+    """A batch wall-clock budget that excludes time spent waiting for approval."""
+
+    def __init__(self, timeout: float):
+        self._deadline = time.monotonic() + timeout
+        self._paused_at: float | None = None
+        self._waiters = 0
+        self._lock = threading.Lock()
+        self.changed = threading.Event()
+
+    def remaining(self) -> float | None:
+        with self._lock:
+            if self._paused_at is not None:
+                return None
+            return max(0, self._deadline - time.monotonic())
+
+    @contextmanager
+    def pause(self):
+        with self._lock:
+            now = time.monotonic()
+            active = self._paused_at is not None or now < self._deadline
+            if active:
+                if self._paused_at is None:
+                    self._paused_at = now
+                    self.changed.set()
+                self._waiters += 1
+        try:
+            yield
+        finally:
+            if active:
+                with self._lock:
+                    self._waiters -= 1
+                    if self._waiters == 0 and self._paused_at is not None:
+                        self._deadline += time.monotonic() - self._paused_at
+                        self._paused_at = None
+                        self.changed.set()
+
+
+_tool_batch_deadline: ContextVar[ToolBatchDeadline | None] = ContextVar(
+    "tool_batch_deadline", default=None,
+)
+
+
+@contextmanager
+def bind_tool_batch_deadline(deadline: ToolBatchDeadline | None):
+    token = _tool_batch_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _tool_batch_deadline.reset(token)
+
+
+def tool_batch_deadline_expired() -> bool:
+    deadline = _tool_batch_deadline.get()
+    return deadline is not None and deadline.remaining() == 0
+
+
+@contextmanager
+def pause_tool_batch_deadline():
+    deadline = _tool_batch_deadline.get()
+    # Scripts have their own execution budget and cannot pause it.
+    if deadline is None or current_execution_scope() is not None:
+        yield
+    else:
+        with deadline.pause():
+            yield
+
+
 class ToolExecutionScope:
     """Fence nested dispatch when its owning script stops or expires.
 
