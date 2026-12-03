@@ -5453,7 +5453,11 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     from mcp.types import ElicitResult
 
     from tools.interrupt import is_interrupted, tool_batch_deadline_expired
-    from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
+    from tools.tool_approval import (
+        ServerToolApproval,
+        continuation_server_approval_id,
+        server_tool_approval_denial,
+    )
 
     may_write = not mcp_tool_is_read_only(function_name)
 
@@ -5502,9 +5506,12 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 return result
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
-    result = send()
+    resumed_approval_id = continuation_server_approval_id(call_id)
+    result = send(resumed_approval_id)
     if isinstance(result, _ServerApprovalFinal):
         return result.output
+    if resumed_approval_id is not None:
+        return json.dumps({"error": "The saved approval did not authorize this call."})
     try:
         challenge = _parse_approval_challenge(result, call_id)
     except _InvalidApprovalChallenge as exc:

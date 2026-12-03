@@ -1909,6 +1909,39 @@ def _same_answer(stored: Any, content: Any) -> bool:
     return stored_answer is not None and stored_answer == _answer_response(content)
 
 
+
+def _is_legacy_seed_approval_result(
+    result: sqlite3.Row, target: Dict[str, Any], close: Dict[str, Any],
+    interrupted_content: str,
+) -> bool:
+    """Recognize the synthetic tool row written by older cold seeds."""
+    kept = close.get("gated")
+    if result["tool_name"] is not None or not close.get("approval_id") or not kept:
+        return False
+
+    function = target["function"]
+    name = function["name"]
+    if kept["tool"] != name:
+        return False
+    try:
+        arguments = json.loads(function.get("arguments"))
+    except (ValueError, TypeError):
+        return False
+    if json.dumps(arguments, sort_keys=True) != json.dumps(kept["arguments"], sort_keys=True):
+        return False
+
+    content = result["content"]
+    if not isinstance(content, str):
+        return False
+    if content in (interrupted_content, "timed out"):
+        return True
+    lead = "] ran in an earlier sandbox session -> "
+    name_prefix, marker, suffix = content.partition(lead)
+    if not marker or not re.fullmatch(r"(?:completed|failed)(?: in [0-9]+s)?, output not retained", suffix):
+        return False
+    elision_suffix = lead[1:] + suffix
+    return name_prefix == "[" + name[:197 - len(elision_suffix)]
+
 class SessionDB:
     """
     SQLite-backed session storage with FTS5 search.
@@ -6887,7 +6920,7 @@ class SessionDB:
 
         def _do(conn):
             rows = conn.execute(
-                "SELECT id, role, content, tool_call_id, tool_calls, display_metadata "
+                "SELECT id, role, content, tool_call_id, tool_calls, tool_name, display_metadata "
                 "FROM messages WHERE session_id = ? AND active = 1 "
                 "AND role IN ('user', 'assistant', 'tool') ORDER BY id",
                 (session_id,),
@@ -6902,19 +6935,30 @@ class SessionDB:
                         if receipt.get("request_key") != request_key:
                             return "conflict", {"reason": "continuation_notes_changed"}
                         return "ok", {**receipt["info"], "replayed": True}
-            assistant_idx = next(
-                (
-                    idx
-                    for idx in range(len(rows) - 1, -1, -1)
-                    if rows[idx]["role"] != "tool"
-                ),
-                None,
-            )
-            if assistant_idx is None:
+            from agent.context_notes import NOTE_AWARE_CLOSE_KEY, is_context_note_only, tool_batch_boundary
+
+            def _is_app_note(row):
+                return (
+                    row["role"] == "user"
+                    and is_context_note_only(self._decode_content(row["content"]))
+                )
+
+            assistant_idx = tool_batch_boundary(rows, _is_app_note)
+            if (
+                assistant_idx < 0
+                or rows[assistant_idx]["role"] != "assistant"
+                or not rows[assistant_idx]["tool_calls"]
+            ):
+                # App facts are transparent only at a tool-call boundary.
+                assistant_idx = tool_batch_boundary(rows, lambda _row: False)
+            if assistant_idx < 0:
                 return "not_resumable", {"reason": "orphan_tool_results"}
+            batch_results = [
+                row for row in rows[assistant_idx + 1:] if not _is_app_note(row)
+            ]
             anchor = rows[assistant_idx]
             if anchor["role"] == "user":
-                if assistant_idx != len(rows) - 1:
+                if batch_results:
                     return "not_resumable", {"reason": "orphan_tool_results"}
                 if kind not in (None, "interrupted"):
                     return "not_found", {"reason": "no_pending_call"}
@@ -6925,10 +6969,10 @@ class SessionDB:
             call_ids = [call.get("id") for call in calls if isinstance(call.get("id"), str)]
             results = {
                 row["tool_call_id"]: row
-                for row in rows[assistant_idx + 1:]
+                for row in batch_results
                 if row["tool_call_id"] in call_ids
             }
-            if len(results) != len(rows) - assistant_idx - 1:
+            if len(results) != len(batch_results):
                 return "not_resumable", {"reason": "foreign_tool_results"}
             unresolved = [call for call in calls if call.get("id") not in results]
             metadata = self._decode_display_metadata(anchor["display_metadata"]) or {}
@@ -6950,11 +6994,26 @@ class SessionDB:
                 if grants_call and target_id in grants:
                     # The grant may already have been consumed: the approved
                     # call then has its real result, which is not a conflict.
-                    same = grants[target_id].get("scope") == close.get("scope")
+                    same = (
+                        grants[target_id].get("scope") == close.get("scope")
+                        and grants[target_id].get("approval_id") == close.get("approval_id")
+                    )
                     if not same:
                         return "conflict", {"replayed": True}
                     return _with_notes(conn, anchor, {"replayed": True}, deferred=existing is None)
-                if existing is not None:
+                if (
+                    existing is not None and grants_call
+                    and _is_legacy_seed_approval_result(existing, target, close, stored_interrupted)
+                ):
+                    # The kept MCP request goes through exact admission at
+                    # the server, including its receipt for an already-used ID.
+                    conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (existing["id"],))
+                    conn.execute(
+                        "UPDATE sessions SET message_count = message_count - 1 WHERE id = ?",
+                        (session_id,),
+                    )
+                    unresolved.append(target)
+                elif existing is not None:
                     same = not grants_call and (
                         existing["content"] == self._encode_content(close.get("content"))
                         or (
@@ -6972,6 +7031,11 @@ class SessionDB:
             elif kind is None and unresolved:
                 return "not_resumable", {"reason": "unresolved_calls"}
 
+            note_aware_close = bool(unresolved) and len(batch_results) < len(rows) - assistant_idx - 1
+            if note_aware_close:
+                # Row IDs are append-only transcript cursors. Keep the logical
+                # position with the batch, including when there is no grant.
+                metadata[NOTE_AWARE_CLOSE_KEY] = True
             closed: List[str] = []
             for call in unresolved:
                 call_id = call["id"]
@@ -6980,16 +7044,16 @@ class SessionDB:
                         raw_arguments = (call.get("function") or {}).get("arguments")
                         grants[call_id] = {
                             "scope": close.get("scope"),
+                            **(
+                                {"approval_id": close["approval_id"]}
+                                if close.get("approval_id") else {}
+                            ),
                             "tool_name": _call_name(call),
                             "arguments": (
                                 raw_arguments if isinstance(raw_arguments, str) else "{}"
                             ),
                         }
                         metadata["_omnio_resolved_approvals"] = grants
-                        conn.execute(
-                            "UPDATE messages SET display_metadata = ? WHERE id = ?",
-                            (self._encode_display_metadata(metadata), anchor["id"]),
-                        )
                     else:
                         _append_tool(
                             conn,
@@ -7001,6 +7065,11 @@ class SessionDB:
                     continue
                 _append_tool(conn, call_id, _call_name(call), stored_interrupted)
                 closed.append(call_id)
+            if note_aware_close or (unresolved and grants):
+                conn.execute(
+                    "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                    (self._encode_display_metadata(metadata), anchor["id"]),
+                )
             # Read the metadata after granting approval so adding notes cannot
             # overwrite the durable grant written in this transaction.
             anchor = conn.execute(
@@ -7799,6 +7868,9 @@ class SessionDB:
             if include_ancestors and self._is_duplicate_replayed_user_message(messages, msg):
                 continue
             messages.append(msg)
+        from agent.context_notes import order_closed_batch_notes
+
+        order_closed_batch_notes(messages)
         # DEFENSE-IN-DEPTH against background-review session pollution: a forked
         # skill/memory review that (in older builds, before the _persist_disabled
         # fix) shared the parent's session_id wrote its harness turn into this

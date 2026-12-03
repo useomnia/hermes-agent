@@ -404,6 +404,23 @@ def resolve_approval_target(
     return underlying_name, underlying_args
 
 
+_continuation_server_approvals: contextvars.ContextVar[dict[str, str] | None] = (
+    contextvars.ContextVar("continuation_server_approvals", default=None)
+)
+
+
+def set_continuation_server_approvals(approvals: dict[str, str]):
+    return _continuation_server_approvals.set(approvals)
+
+
+def reset_continuation_server_approvals(token):
+    _continuation_server_approvals.reset(token)
+
+
+def continuation_server_approval_id(tool_call_id: str) -> str | None:
+    return (_continuation_server_approvals.get() or {}).get(tool_call_id)
+
+
 def rehydrate_resolved_approval(
     session_key: str,
     tool_call_id: str,
