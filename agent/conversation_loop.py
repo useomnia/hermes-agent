@@ -39,7 +39,12 @@ from agent.conversation_compression import (
     conversation_history_after_compression,
 )
 from agent.context_engine import automatic_compaction_status_message
-from agent.context_notes import context_note_message, is_context_note_only
+from agent.context_notes import (
+    context_note_message,
+    is_context_note_only,
+    is_context_note_row,
+    tool_batch_boundary,
+)
 from agent.display import (
     KawaiiSpinner,
     build_tool_preview,
@@ -1223,23 +1228,23 @@ def run_conversation(
     # be re-executed blindly.
     _continuation_boundary_tool_call_ids = set()
     if continuation and messages:
-        _assistant_idx = next(
-            (
-                _idx
-                for _idx in range(len(messages) - 1, -1, -1)
-                if isinstance(messages[_idx], dict)
-                and messages[_idx].get("role") == "assistant"
-                and messages[_idx].get("tool_calls")
-            ),
-            None,
-        )
-        if _assistant_idx is not None and all(
-            isinstance(_message, dict) and _message.get("role") == "tool"
-            for _message in messages[_assistant_idx + 1:]
+        _assistant_idx = tool_batch_boundary(messages, is_context_note_row)
+        if (
+            _assistant_idx >= 0
+            and messages[_assistant_idx].get("role") == "assistant"
+            and messages[_assistant_idx].get("tool_calls")
         ):
             from types import SimpleNamespace
 
             _assistant = messages[_assistant_idx]
+            saved_notes = [
+                message for message in messages[_assistant_idx + 1:]
+                if is_context_note_row(message)
+            ]
+            messages[_assistant_idx + 1:] = [
+                message for message in messages[_assistant_idx + 1:]
+                if not is_context_note_row(message)
+            ]
             _continuation_boundary_tool_call_ids = {
                 _call.get("id")
                 for _call in _assistant["tool_calls"]
@@ -1338,6 +1343,15 @@ def run_conversation(
                     )
                 finally:
                     reset_continuation_server_approvals(approval_token)
+            if saved_notes:
+                after_results = next(
+                    (
+                        index for index in range(_assistant_idx + 1, len(messages))
+                        if messages[index].get("role") != "tool"
+                    ),
+                    len(messages),
+                )
+                messages[after_results:after_results] = saved_notes
             # Notes are durable on the call block while an approved call is
             # pending. They enter model history only after every result exists.
             resolved_ids = {
@@ -1347,11 +1361,18 @@ def run_conversation(
             }
             if _continuation_boundary_tool_call_ids <= resolved_ids:
                 receipts = (_metadata or {}).get("_omnio_continuation_notes", {})
-                pending_notes = [note for receipt in receipts.values() if receipt.get("deferred")
-                                 for note in receipt["notes"]]
+                pending_notes = [
+                    context_note_message(note)
+                    for receipt in receipts.values() if receipt.get("deferred")
+                    for note in receipt["notes"]
+                ]
                 if pending_notes:
-                    messages.extend(context_note_message(note) for note in pending_notes)
-                    agent._persist_session(messages, conversation_history)
+                    # An earlier run may have saved the notes before it lost its reply.
+                    already_closed = _continuation_boundary_tool_call_ids <= _resolved_call_ids
+                    saved_texts = [row["content"] for row in saved_notes[-len(pending_notes):]]
+                    if not already_closed or saved_texts != [row["content"] for row in pending_notes]:
+                        messages.extend(pending_notes)
+                        agent._persist_session(messages, conversation_history)
 
     # A no-user continuation has no current user boundary. Keep its transient
     # state after the closed history, never before an old user request (which

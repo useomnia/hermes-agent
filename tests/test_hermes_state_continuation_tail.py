@@ -210,6 +210,42 @@ class TestApproval:
         db.append_message("s1", "tool", "written", tool_call_id="w1", tool_name="mcp_write")
         assert close(db, approval) == ("ok", {"replayed": True})
 
+    @pytest.mark.parametrize(
+        ("result", "tool_name", "kept_arguments", "expected"),
+        [
+            ("interrupted", None, {"x": 1}, "ok"),
+            ("elided", None, {"x": 1}, "ok"),
+            ("elided", "mcp__connectors__write", {"x": 1}, "conflict"),
+            ("elided", None, {"x": 2}, "conflict"),
+            ("real", None, {"x": 1}, "conflict"),
+        ],
+    )
+    def test_exact_server_allow_reopens_only_an_old_cold_seed_placeholder(
+        self, db, result, tool_name, kept_arguments, expected,
+    ):
+        name = "mcp__connectors__write"
+        content = {
+            "interrupted": INTERRUPTED,
+            "elided": f"[{name}] ran in an earlier sandbox session -> completed in 1s, output not retained",
+            "real": '{"result":"written"}',
+        }[result]
+        assistant_calls(db, _call("w1", name, '{"x":1}'))
+        db.append_message("s1", "tool", content, tool_call_id="w1", tool_name=tool_name)
+
+        status, _ = close(db, {
+            "kind": "approval", "scope": "once", "tool_call_id": "w1",
+            "approval_id": "d3ff2892-8d0d-4b22-99a1-ba1af8cce221",
+            "gated": {"tool": name, "arguments": kept_arguments},
+        })
+
+        assert status == expected
+        if status == "ok":
+            assert tool_rows(db) == []
+            assert self._grants(db)["w1"]["approval_id"] == "d3ff2892-8d0d-4b22-99a1-ba1af8cce221"
+        else:
+            assert tool_rows(db) == [("w1", content)]
+            assert self._grants(db) is None
+
     def test_different_scope_conflicts(self, db):
         assistant_calls(db, _call("w1", "mcp_write"))
         close(db, {"kind": "approval", "tool_call_id": "w1", "scope": "once", "content": None})

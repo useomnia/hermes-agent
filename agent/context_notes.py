@@ -53,3 +53,39 @@ def is_context_note_only(content: object) -> bool:
             return False
         content = content.lstrip()
     return not content
+
+
+def tool_batch_boundary(messages, is_note) -> int:
+    """Find the preceding message across a suffix of results and app notes."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message["role"] != "tool" and not is_note(message):
+            return index
+    return -1
+
+
+def is_context_note_row(message: dict) -> bool:
+    return message["role"] == "user" and is_context_note_only(message.get("content"))
+
+
+def order_approval_context_notes(messages: list[dict]) -> None:
+    """Project saved app notes after their approval batch's tool results."""
+    start = None
+    for index, message in enumerate(messages):
+        if message["role"] == "tool" or is_context_note_row(message):
+            continue
+        if start is not None:
+            _order_approval_batch(messages, start, index)
+        metadata = message.get("display_metadata") or {}
+        start = (
+            index + 1
+            if message["role"] == "assistant" and isinstance(metadata, dict)
+            and metadata.get("_omnio_resolved_approvals")
+            else None
+        )
+    if start is not None:
+        _order_approval_batch(messages, start, len(messages))
+
+
+def _order_approval_batch(messages: list[dict], start: int, end: int) -> None:
+    messages[start:end] = sorted(messages[start:end], key=is_context_note_row)

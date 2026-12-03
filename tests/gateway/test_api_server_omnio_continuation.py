@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -385,6 +386,46 @@ async def test_late_answer_sends_context_notes_after_the_tool_result(
         assert sent[3]["content"].endswith('<ag-ui-shared-state>{"form":"latest"}</ag-ui-shared-state>')
     else:
         assert sent[3]["content"] == note_text
+
+
+@pytest.mark.asyncio
+async def test_late_server_approval_runs_before_a_saved_app_note(adapter, db, monkeypatch):
+    from agent.context_notes import context_note_message
+    from tools import mcp_tool
+
+    name = "mcp__connectors__write"
+    approval_id = "d3ff2892-8d0d-4b22-99a1-ba1af8cce221"
+    outcome = '{"result": "written"}'
+    calls = []
+
+    def invoke(tool, arguments, _task_id, *, tool_call_id, **_kwargs):
+        calls.append((
+            tool, arguments, tool_approval.continuation_server_approval_id(tool_call_id)
+        ))
+        return outcome
+
+    def is_server_approval(tool):
+        return tool == name
+
+    monkeypatch.setattr(mcp_tool, "mcp_tool_uses_server_approvals", is_server_approval)
+    monkeypatch.setattr(tool_approval, "mcp_tool_uses_server_approvals", is_server_approval)
+    monkeypatch.setattr("run_agent.handle_function_call", invoke)
+    db.append_message(SESSION, "user", "Write it.")
+    db.append_message(SESSION, "assistant", "", tool_calls=[_call("w1", name, '{"id":7}')])
+    note = context_note_message("Project Alpha changed.")["content"]
+    db.append_message(SESSION, "user", note, display_kind="context_note")
+    sent = await _capture_run_model_messages(adapter, db, monkeypatch, _continue({
+        "kind": "approval", "tool_call_id": "w1", "scope": "once",
+        "approval_id": approval_id,
+    }))
+
+    assert calls == [(name, {"id": 7}, approval_id)]
+    assert [message["role"] for message in sent] == ["user", "assistant", "tool", "user"]
+    assert sent[-2]["content"] == outcome
+    assert sent[-1]["content"] == note
+    assert [(row["role"], row["content"]) for row in db.get_messages_as_conversation(SESSION)][2:4] == [
+        ("tool", outcome), ("user", note),
+    ]
 
 
 @pytest.mark.asyncio
@@ -846,6 +887,49 @@ async def test_nested_server_close_replays_only_the_saved_connector(
         assert "declined" in agent.run_conversation.call_args.kwargs["conversation_history"][-1]["content"]
     grant_key = adapter._scoped_tool_approval_session_key(SESSION, adapter._effective_request_profile())
     assert not tool_approval.consume_once_approval(grant_key, nested_id, tool_name, {"id": 7})
+
+
+@pytest.mark.asyncio
+async def test_nested_connector_outcome_survives_provider_failure(adapter, db, monkeypatch):
+    from tools import mcp_tool
+
+    tool = "mcp__connectors__write"
+    monkeypatch.setattr(mcp_tool, "mcp_tool_uses_server_approvals", lambda name: name == tool)
+    db.append_message(SESSION, "user", "Write it.")
+    db.append_message(SESSION, "assistant", "", tool_calls=[_call("x1", "execute_code")])
+    db.append_message(SESSION, "tool", "timed out", tool_call_id="x1", tool_name="execute_code")
+    agent = _agent()
+    agent._interrupt_requested = False
+    agent._invoke_tool.return_value = '{"result":"written"}'
+
+    def fail_provider(**kwargs):
+        with closing(SessionDB(db_path=db.db_path)) as reopened:
+            before_provider.extend(reopened.get_messages_as_conversation(SESSION))
+        return {"error": "Provider unavailable", "failed": True}
+
+    before_provider = []
+    agent.run_conversation.side_effect = fail_provider
+    async with TestClient(TestServer(_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            response = await client.post("/v1/runs", headers=AUTH, json=_continue({
+                "kind": "approval", "tool_call_id": "nested_x1_0", "scope": "once",
+                "approval_id": "d3ff2892-8d0d-4b22-99a1-ba1af8cce221",
+                "tool": tool, "arguments": {"id": 7},
+            }))
+            assert response.status == 202, await response.text()
+            run_id = (await response.json())["run_id"]
+            stream = await client.get(f"/v1/runs/{run_id}/events", headers=AUTH)
+            events = _sse_events(await stream.text())
+
+    outcome = "The saved connector call completed. The enclosing script stayed interrupted."
+    assert before_provider[-1]["role"] == "user"
+    assert outcome in before_provider[-1]["content"]
+    assert sum(outcome in (row["content"] or "") for row in db.get_messages(SESSION)) == 1
+    assert any(
+        event["type"] == "response.omnio.context_notes"
+        and event["notes"][0]["text"] == outcome
+        for event in events
+    )
 
 
 @pytest.mark.asyncio

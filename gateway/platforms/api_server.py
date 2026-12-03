@@ -286,7 +286,6 @@ def _parse_continuation(value: Any) -> Optional[Dict[str, Any]]:
 
 def _run_nested_server_approval(agent, close, history, task_id):
     """Retry the kept connector call without rerunning its interrupted script."""
-    from agent.context_notes import context_note_message
     from tools.mcp_tool import mcp_tool_uses_server_approvals
     from tools.tool_approval import (
         reset_continuation_server_approvals,
@@ -296,7 +295,7 @@ def _run_nested_server_approval(agent, close, history, task_id):
     gated = close["gated"]
     name = gated["tool"]
     if not mcp_tool_uses_server_approvals(name):
-        return [*history, context_note_message("The saved connector is unavailable. The call did not start.")]
+        return "The saved connector is unavailable. The call did not start."
     call_id = close["tool_call_id"]
     token = set_continuation_server_approvals({call_id: close["approval_id"]})
     try:
@@ -308,10 +307,8 @@ def _run_nested_server_approval(agent, close, history, task_id):
     except (TypeError, ValueError):
         reply = {}
     if isinstance(reply, dict) and "result" in reply and "error" not in reply:
-        note = "The saved connector call completed. The enclosing script stayed interrupted."
-    else:
-        note = "The saved connector call did not confirm success. Check its outcome before trying again."
-    return [*history, context_note_message(note)]
+        return "The saved connector call completed. The enclosing script stayed interrupted."
+    return "The saved connector call did not confirm success. Check its outcome before trying again."
 
 
 def _boot_mark(name: str) -> None:
@@ -4469,6 +4466,8 @@ class APIServerAdapter(BasePlatformAdapter):
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
         """GET /api/sessions/{session_id}/messages."""
+        from agent.context_notes import order_approval_context_notes
+
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -4479,6 +4478,7 @@ class APIServerAdapter(BasePlatformAdapter):
         db = await self._ensure_session_db_async()
         resolved_id = await asyncio.to_thread(db.resolve_resume_session_id, session_id)
         messages = await asyncio.to_thread(db.get_messages, resolved_id)
+        order_approval_context_notes(messages)
         return web.json_response({
             "object": "list",
             "session_id": resolved_id,
@@ -9748,9 +9748,21 @@ class APIServerAdapter(BasePlatformAdapter):
                                 for closed_call in continuation_closed:
                                     nested_approval = closed_call.get("nested_server_approval")
                                     if nested_approval is not None and not agent._interrupt_requested:
-                                        continued_history = _run_nested_server_approval(
+                                        from agent.context_notes import context_note_message
+
+                                        db = self._ensure_session_db()
+                                        if db is None:
+                                            raise RuntimeError("Cannot persist the saved connector outcome")
+                                        outcome = _run_nested_server_approval(
                                             agent, nested_approval, continued_history, effective_task_id
                                         )
+                                        row = context_note_message(outcome)
+                                        db.append_message(
+                                            explicit_session_id, row["role"], row["content"],
+                                            display_kind="context_note",
+                                        )
+                                        continued_history = [*continued_history, row]
+                                        _context_notes_cb([{"text": outcome}])
                                 r = agent.run_conversation(
                                     user_message=(
                                         expanded_message
