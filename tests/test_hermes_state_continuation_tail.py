@@ -1,6 +1,7 @@
 """SessionDB.close_continuation_tail: making a saved tail resumable without a user message."""
 
 import json
+from contextlib import closing
 
 import pytest
 
@@ -214,6 +215,9 @@ class TestApproval:
         ("result", "tool_name", "kept_arguments", "expected"),
         [
             ("interrupted", None, {"x": 1}, "ok"),
+            ("timed_out", None, {"x": 1}, "ok"),
+            ("timed_out", "mcp__connectors__write", {"x": 1}, "conflict"),
+            ("timed_out", None, {"x": 2}, "conflict"),
             ("elided", None, {"x": 1}, "ok"),
             ("elided", "mcp__connectors__write", {"x": 1}, "conflict"),
             ("elided", None, {"x": 2}, "conflict"),
@@ -226,11 +230,16 @@ class TestApproval:
         name = "mcp__connectors__write"
         content = {
             "interrupted": INTERRUPTED,
+            "timed_out": "timed out",
             "elided": f"[{name}] ran in an earlier sandbox session -> completed in 1s, output not retained",
             "real": '{"result":"written"}',
         }[result]
         assistant_calls(db, _call("w1", name, '{"x":1}'))
         db.append_message("s1", "tool", content, tool_call_id="w1", tool_name=tool_name)
+        if result == "timed_out":
+            from agent.context_notes import context_note_message
+
+            db.append_message("s1", "user", context_note_message("Project changed.")["content"])
 
         status, _ = close(db, {
             "kind": "approval", "scope": "once", "tool_call_id": "w1",
@@ -278,6 +287,56 @@ class TestApproval:
 
 
 class TestContextNotes:
+    def test_close_cannot_cross_a_new_user_request(self, db):
+        from agent.context_notes import context_note_message
+
+        assistant_calls(db, _call("c1", "mcp__connectors__write"))
+        db.append_message("s1", "user", "do something else")
+        db.append_message("s1", "user", context_note_message("Project changed.")["content"])
+        deny = {"kind": "approval", "tool_call_id": "c1", "scope": "deny",
+                "approval_id": "approval-1", "content": "denied"}
+        assert close(db, deny) == ("not_found", {"reason": "no_pending_call"})
+        assert tool_rows(db) == []
+
+    def test_denial_written_by_an_older_gateway_survives_history_repair(self, db):
+        from agent.context_notes import context_note_message
+        from tools.tool_approval import _denial_result
+
+        tool = "mcp__connectors__write"
+        assistant_calls(db, _call("c1", tool))
+        db.append_message("s1", "user", context_note_message("Project changed.")["content"])
+        deny = _denial_result("deny")
+        db.append_message("s1", "tool", deny, tool_name=tool, tool_call_id="c1")
+        history = db.get_messages_as_conversation("s1", repair_alternation=True)
+        assert [(row["role"], row["content"]) for row in history[2:3]] == [("tool", deny)]
+
+    @pytest.mark.parametrize("kind", ["approval", "interrupted", "answer"])
+    def test_existing_notes_follow_close_results_on_reload(self, db, kind):
+        from agent.context_notes import context_note_message
+
+        tool = "request_user_input" if kind == "answer" else "mcp__connectors__write"
+        assistant_calls(db, _call("c1", tool), _call("sibling", "terminal"))
+        note = context_note_message("Project changed.")["content"]
+        db.append_message("s1", "user", note, display_kind="context_note")
+        step = {
+            "approval": {"kind": "approval", "tool_call_id": "c1", "scope": "deny",
+                         "approval_id": "approval-1", "content": "denied"},
+            "interrupted": {"kind": "interrupted"},
+            "answer": {"kind": "answer", "tool_call_id": "c1", "content": "Blue"},
+        }[kind]
+        assert close(db, step)[0] == "ok"
+        db.append_message("s1", "user", "new request")
+        with closing(SessionDB(db_path=db.db_path)) as reopened:
+            history = reopened.get_messages_as_conversation("s1")
+            repaired = reopened.get_messages_as_conversation("s1", repair_alternation=True)
+        assert [row["role"] for row in history] == [
+            "user", "assistant", "tool", "tool", "user", "user",
+        ]
+        assert history[-2]["content"] == note
+        assert [row["tool_call_id"] for row in repaired if row["role"] == "tool"] == [
+            "c1", "sibling",
+        ]
+
     @pytest.mark.parametrize("tail", ["user", "answered", "interrupted", "denied", "resolved"])
     def test_notes_follow_the_closed_tail(self, db, tail):
         from agent.context_notes import context_note_message

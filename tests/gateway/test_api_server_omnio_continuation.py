@@ -584,6 +584,7 @@ async def test_capabilities_advertise_continuation(adapter):
         response = await client.get("/v1/capabilities", headers=AUTH)
         body = await response.json()
     assert body["turn_continuation_api_version"] == TURN_CONTINUATION_API_VERSION
+    assert body["features"]["run_note_aware_continuation_close"] == {"apiVersion": 1}
 
 
 @pytest.mark.asyncio
@@ -830,9 +831,9 @@ async def test_late_nested_deny_uses_the_kept_call_without_granting_it(adapter, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["once", "deny"])
-@pytest.mark.parametrize("restored_close_note", [False, True])
+@pytest.mark.parametrize("tail", ["closed", "closed_with_note", "open_with_note"])
 async def test_nested_server_close_replays_only_the_saved_connector(
-    adapter, db, monkeypatch, scope, restored_close_note,
+    adapter, db, monkeypatch, scope, tail,
 ):
     from agent.context_notes import context_note_message
     from tools import mcp_tool
@@ -852,8 +853,9 @@ async def test_nested_server_close_replays_only_the_saved_connector(
 
     db.append_message(SESSION, "user", "write it")
     db.append_message(SESSION, "assistant", "", tool_calls=[_call("x1", "execute_code")])
-    db.append_message(SESSION, "tool", "timed out", tool_call_id="x1", tool_name="execute_code")
-    if restored_close_note:
+    if tail != "open_with_note":
+        db.append_message(SESSION, "tool", "timed out", tool_call_id="x1", tool_name="execute_code")
+    if tail != "closed":
         db.append_message(
             SESSION, "user", context_note_message("The approval close was recorded.")["content"]
         )
@@ -877,6 +879,14 @@ async def test_nested_server_close_replays_only_the_saved_connector(
             await _wait_for_run(agent)
 
     assert response.status == 202
+    history = agent.run_conversation.call_args.kwargs["conversation_history"]
+    assert [row["role"] for row in history[:3]] == ["user", "assistant", "tool"]
+    assert history[2]["tool_call_id"] == "x1"
+    if tail == "open_with_note":
+        assert json.loads(history[2]["content"])["status"] == "interrupted"
+    with closing(SessionDB(db_path=db.db_path)) as reopened:
+        restored = reopened.get_messages_as_conversation(SESSION, repair_alternation=True)
+    assert [row["role"] for row in restored[:3]] == ["user", "assistant", "tool"]
     if scope == "once":
         assert calls == [(tool_name, {"id": 7}, nested_id)]
         note = agent.run_conversation.call_args.kwargs["conversation_history"][-1]["content"]

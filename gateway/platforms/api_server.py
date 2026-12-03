@@ -3821,6 +3821,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_submission": True,
                 "run_ag_ui_state": True,
                 "run_continuation_notes": True,
+                "run_note_aware_continuation_close": {"apiVersion": 1},
                 "run_slash_commands": True,
                 "run_structured_output": True,
                 "run_compaction_snapshots": True,
@@ -4466,7 +4467,7 @@ class APIServerAdapter(BasePlatformAdapter):
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
         """GET /api/sessions/{session_id}/messages."""
-        from agent.context_notes import order_approval_context_notes
+        from agent.context_notes import order_closed_batch_notes
 
         auth_err = self._check_auth(request)
         if auth_err:
@@ -4478,7 +4479,7 @@ class APIServerAdapter(BasePlatformAdapter):
         db = await self._ensure_session_db_async()
         resolved_id = await asyncio.to_thread(db.resolve_resume_session_id, session_id)
         messages = await asyncio.to_thread(db.get_messages, resolved_id)
-        order_approval_context_notes(messages)
+        order_closed_batch_notes(messages)
         return web.json_response({
             "object": "list",
             "session_id": resolved_id,
