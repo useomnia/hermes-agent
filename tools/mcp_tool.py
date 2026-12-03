@@ -4604,7 +4604,7 @@ def _write_outcome_unknown(
         from tools.mcp_http_guard import outcome_may_be_unknown
     except ImportError:  # pragma: no cover - httpx is supplied by the MCP SDK
         return None
-    if not outcome_may_be_unknown(exc):
+    if not isinstance(exc, _ApprovalRPCOutcomeUnknown) and not outcome_may_be_unknown(exc):
         return None
     return json.dumps({
         "error": _TRANSPORT_OUTCOME_UNCERTAIN_MSG.format(
@@ -5289,6 +5289,14 @@ class _InvalidApprovalChallenge(ValueError):
     pass
 
 
+class _ApprovalRPCOutcomeUnknown(RuntimeError):
+    """The failed RPC leg had an earlier attempt with an uncertain outcome."""
+
+
+class _ApprovalRPCSuperseded(InterruptedError):
+    """A steer superseded a new write before RPC admission."""
+
+
 class _MCPBatchDeadlineExpired(TimeoutError):
     def __init__(self, *, admitted: bool):
         super().__init__("MCP batch deadline expired")
@@ -5390,10 +5398,14 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     from mcp.types import ElicitResult
 
     from tools.interrupt import interruption_reason, is_interrupted
+    from tools.mcp_http_guard import outcome_may_be_unknown
     from tools.tool_approval import ServerToolApproval, server_tool_approval_denial
+
+    may_write = not mcp_tool_is_read_only(function_name)
 
     def send(state=None, response=None):
         leg = _ApprovalRPCLeg()
+        earlier_uncertain_error = None
         for attempt in range(_MAX_APPROVAL_RPC_ATTEMPTS):
             interrupted = is_interrupted()
             leg.check_deadline()
@@ -5406,17 +5418,24 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                         input_responses=response,
                         request_state=state,
                         approval_leg=leg,
+                        skip_if_steered=may_write and state is None and attempt == 0,
                     ),
                     timeout=timeout,
                     approval_leg=leg,
                 )
+            except InterruptedError:
+                raise
             except Exception as exc:
                 if (
                     attempt + 1 == _MAX_APPROVAL_RPC_ATTEMPTS
                     or not _recover_approval_rpc_transport(server, exc, timeout)
                 ):
                     leg.check_deadline()
+                    if earlier_uncertain_error is not None and not outcome_may_be_unknown(exc):
+                        raise _ApprovalRPCOutcomeUnknown(_exc_str(earlier_uncertain_error)) from exc
                     raise
+                if may_write and outcome_may_be_unknown(exc):
+                    earlier_uncertain_error = exc
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
     result = send()
@@ -5442,16 +5461,21 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
-            result = send(approval_id, responses)
+            try:
+                result = send(approval_id, responses)
+            finally:
+                if choice is None:
+                    reason = (
+                        "superseded" if wait_reason == "superseded" or card.has_pending_steer()
+                        else "expired"
+                    )
             if isinstance(result, _ServerApprovalFinal):
                 outcome, scope = result.decision(approval_id)
+                reason = None
                 return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
-            if choice is None:
-                reason = "expired"
-                if wait_reason == "superseded" or card.has_pending_steer():
-                    reason = "superseded"
+            if reason is not None:
                 return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
     except InterruptedError:
@@ -5459,7 +5483,6 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             reason = "superseded"
         raise
     except _InvalidApprovalChallenge as exc:
-        reason = None
         return json.dumps({"error": str(exc)})
     finally:
         card.finish(outcome, scope, reason)
@@ -5556,7 +5579,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 return json.dumps({"error": "MCP server approval requires a tool call ID"})
             origin_meta["omnia/toolCallId"] = call_id
 
-        async def _call(*, approval_leg: _ApprovalRPCLeg | None = None, **round_fields):
+        async def _call(
+            *, approval_leg: _ApprovalRPCLeg | None = None, skip_if_steered: bool = False,
+            **round_fields,
+        ):
             _mark_server_call_started(server)
             # Only a tool that is still registered to this exact server and
             # explicitly advertises ``readOnlyHint: true`` may bypass the
@@ -5582,6 +5608,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             )
             capture_callback_context = not (parallel_read or server_approvals)
             async with context:
+                if skip_if_steered:
+                    from tools.tool_approval import server_tool_approval_has_pending_steer
+
+                    if server_tool_approval_has_pending_steer():
+                        raise _ApprovalRPCSuperseded
                 # Snapshot the agent's context so an elicitation callback
                 # triggered during this call (fired on the MCP recv loop
                 # task, which doesn't inherit our contextvars) can replay
@@ -5754,6 +5785,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return ToolApprovalDenial(json.dumps({
                 "status": "timeout", "error": "MCP batch deadline expired before RPC admission",
             }))
+        except _ApprovalRPCSuperseded:
+            from tools.tool_approval import server_tool_approval_denial
+
+            return server_tool_approval_denial("superseded")
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:

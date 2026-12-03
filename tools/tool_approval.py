@@ -602,6 +602,21 @@ def await_tool_approval(
     return result
 
 
+def _surface_has_pending_steer(surface: Callable[[dict], None] | None) -> bool:
+    return (
+        isinstance(surface, _ApprovalSurface)
+        and surface.has_pending_steer is not None
+        and surface.has_pending_steer()
+    )
+
+
+def server_tool_approval_has_pending_steer() -> bool:
+    """Check the current run's steer before starting a new server-approved write."""
+    return _surface_has_pending_steer(
+        _wait_registry.surface_value(get_current_tool_approval_surface_key()),
+    )
+
+
 def supersede_server_tool_approvals(surface_key: str, *, stopped: bool = False) -> bool:
     """Release parked server-owned approvals for Stop or steer."""
     return _wait_registry.release_matching(
@@ -973,12 +988,7 @@ class ServerToolApproval:
             surface.on_waiting()
 
     def has_pending_steer(self) -> bool:
-        surface = self._notify
-        return (
-            isinstance(surface, _ApprovalSurface)
-            and surface.has_pending_steer is not None
-            and surface.has_pending_steer()
-        )
+        return _surface_has_pending_steer(self._notify)
 
     def wait(self) -> tuple[str | None, str | None]:
         from tools.interrupt import ToolExecutionScope, pause_tool_batch_deadline

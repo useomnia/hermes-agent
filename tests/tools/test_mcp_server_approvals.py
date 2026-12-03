@@ -78,6 +78,7 @@ def connectors(monkeypatch):
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
+        reconcile_failures=0, hold_initial=False,
     )
     admission_lock = threading.Lock()
 
@@ -119,6 +120,14 @@ def connectors(monkeypatch):
                 }
             elif method == "tools/call":
                 server_state.calls.append((self.path, params))
+                if (
+                    server_state.reconcile_failures
+                    and "requestState" in params
+                    and "inputResponses" not in params
+                ):
+                    server_state.reconcile_failures -= 1
+                    self.send_error(502)
+                    return
                 if server_state.rolled_back:
                     self.send_error(404)
                     return
@@ -132,7 +141,8 @@ def connectors(monkeypatch):
                         call_id, APPROVAL_ID if not server_state.approval_ids else f"approval-{call_id}",
                     )
                     if server_state.pending_reply_gate is not None and (
-                        "inputResponses" in params
+                        (server_state.hold_initial and "requestState" not in params)
+                        or "inputResponses" in params
                         or (server_state.hold_reconcile and "requestState" in params)
                     ):
                         server_state.awaiting_pending_reply.set()
@@ -417,6 +427,35 @@ def test_expired_approval_keeps_the_call_open(connectors, monkeypatch):
     (_, first), (_, reconcile) = state.calls
     assert reconcile == {**first, "requestState": APPROVAL_ID}
     assert not _reply("once")
+
+
+@pytest.mark.asyncio
+async def test_failed_timeout_reconciliation_leaves_the_call_open(
+    connectors, batch_agent, monkeypatch,
+):
+    state, start, _ = connectors
+    start()
+    state.reconcile_failures = 2
+    monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._active_run_agents[SURFACE] = batch_agent
+    progress = []
+    token = adapter._register_run_tool_approval_surface(
+        SURFACE, SESSION, asyncio.get_running_loop(),
+        lambda _type, **event: progress.append(event), ("write-call",), set(),
+    )
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(_invoke), 4)
+    finally:
+        if token is not None:
+            tool_approval.unregister_tool_approval_notify(SURFACE, token)
+
+    (_, first), (_, reconcile), (_, retry) = state.calls
+    assert retry == reconcile == {**first, "requestState": APPROVAL_ID}
+    assert result["outcome_uncertain"] is True
+    assert progress[-1]["interaction"] == {"timed_out": True}
+    assert batch_agent._interrupt_requested
+    assert batch_agent._omnio_skip_persist_tool_call_ids == {"write-call"}
 
 
 @pytest.mark.parametrize(
@@ -772,6 +811,46 @@ def test_transport_resend_preserves_the_approval_and_emits_one_card(connectors, 
     assert events.empty()
 
 
+@pytest.mark.parametrize("first_attempt_lands", [True, False])
+def test_transport_resend_preserves_uncertainty_after_connect_error(
+    connectors, monkeypatch, first_attempt_lands,
+):
+    state, start, events = connectors
+    state.drop_replies["retry"] = 1
+    start()
+    httpx = mcp_tool.sdk_httpx()
+    send = httpx.AsyncClient.send
+    failed_requests = []
+
+    async def fail_retry(client, request, **kwargs):
+        message = json.loads(request.content) if request.method == "POST" else {}
+        if message.get("method") == "tools/call":
+            params = message["params"]
+            if "requestState" in params and (state.executions or not first_attempt_lands):
+                failed_requests.append(params)
+                raise httpx.ConnectError("failed before connecting", request=request)
+        return await send(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fail_retry)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(_invoke)
+        events.get(timeout=3)
+        assert _record_and_reply(state, "always")
+        result = call.result(timeout=3)
+
+    if first_attempt_lands:
+        _, (_, approved) = state.calls
+        assert failed_requests == [approved]
+        assert state.executions == ["write-call"]
+        assert result["outcome_uncertain"] is True
+    else:
+        assert len(state.calls) == 1
+        assert len(failed_requests) == 2
+        assert failed_requests[0] == failed_requests[1]
+        assert state.executions == []
+        assert "outcome_uncertain" not in result
+
+
 def test_transport_resend_is_bounded(connectors):
     state, start, events = connectors
     state.drop_replies["initial"] = 10
@@ -784,7 +863,7 @@ def test_transport_resend_is_bounded(connectors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", [
-    "before_first_park", "while_parked", "before_repark",
+    "before_first_park", "while_parked", "queued_write", "before_repark",
     "during_pending_reconcile", "during_final_reconcile",
 ])
 async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
@@ -796,24 +875,30 @@ async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
     adapter._active_run_agents[SURFACE] = batch_agent
     loop = asyncio.get_running_loop()
     event_cb = adapter._make_run_event_callback(SURFACE, loop)
+    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    if when == "queued_write":
+        calls.insert(1, (WRITE_TOOL, "queued-write"))
     token = adapter._register_run_tool_approval_surface(
-        SURFACE, SESSION, loop, event_cb, ("write-call", "read-call"), set(),
+        SURFACE, SESSION, loop, event_cb, tuple(call_id for _, call_id in calls), set(),
     )
     log = adapter._turn_event_logs.get_log(SURFACE)
     assert log is not None
     steer = "Use the finished read to answer the question."
-    if when == "before_first_park":
-        assert batch_agent.steer(steer)
     during_reconcile = when in {"during_pending_reconcile", "during_final_reconcile"}
     if during_reconcile:
         monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 0)
         state.hold_reconcile = True
-    if during_reconcile or when == "before_repark":
+    if during_reconcile or when in {"before_first_park", "before_repark"}:
         state.pending_reply_gate = threading.Event()
-    calls = [(WRITE_TOOL, "write-call"), (READ_TOOL, "read-call")]
+    state.hold_initial = when == "before_first_park"
     messages = []
     batch = asyncio.create_task(asyncio.to_thread(_invoke_batch, batch_agent, calls, messages))
     try:
+        if when == "before_first_park":
+            assert await asyncio.to_thread(state.awaiting_pending_reply.wait, 3)
+            assert batch_agent.steer(steer)
+            assert not adapter._supersede_steered_question(SURFACE, batch_agent)
+            state.pending_reply_gate.set()
         await log.wait_for_change(0, timeout=3)
         if during_reconcile or when == "before_repark":
             if when == "before_repark":
@@ -824,7 +909,7 @@ async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
             assert batch_agent.steer(steer)
             assert not adapter._supersede_steered_question(SURFACE, batch_agent)
             state.pending_reply_gate.set()
-        elif when == "while_parked":
+        elif when in {"while_parked", "queued_write"}:
             assert batch_agent.steer(steer)
             assert adapter._supersede_steered_question(SURFACE, batch_agent)
 
@@ -834,6 +919,11 @@ async def test_gateway_delivers_steer_around_approval_wait_and_reconcile(
         else:
             assert "approval_skipped" in str(result["write-call"])
         assert result["read-call"] == {"result": "ran"}
+        if when == "queued_write":
+            assert "queued-write" not in state.approval_ids
+            assert "approval_skipped" in str(result["queued-write"])
+            queued_message = next(msg for msg in messages if msg.get("tool_call_id") == "queued-write")
+            assert queued_message["effect_disposition"] == "none"
         assert messages[-1]["role"] == "user"
         assert steer in messages[-1]["content"]
         assert not batch_agent._interrupt_requested
