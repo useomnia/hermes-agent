@@ -4206,6 +4206,7 @@ def _wait_for_server_session_ready(
     *,
     old_session: Any = None,
     timeout: float = 15.0,
+    cancelled: Callable[[], bool] | None = None,
 ) -> bool:
     """Wait for an MCP server to expose a usable session.
 
@@ -4227,6 +4228,8 @@ def _wait_for_server_session_ready(
     poll_interval = 0.25
     iterations = max(1, int(max(float(timeout), 0.0) / poll_interval))
     for i in range(iterations):
+        if cancelled is not None and cancelled():
+            return False
         session = getattr(srv, "session", None)
         ready = getattr(srv, "_ready", None)
         is_ready = True
@@ -4248,6 +4251,7 @@ def _signal_reconnect_and_wait(
     *,
     op_description: str,
     timeout: float = 15.0,
+    cancelled: Callable[[], bool] | None = None,
 ) -> bool:
     """Ask a live MCP server task to rebuild its transport session.
 
@@ -4282,6 +4286,7 @@ def _signal_reconnect_and_wait(
         srv,
         old_session=old_session,
         timeout=timeout,
+        cancelled=cancelled,
     )
 
 # ---------------------------------------------------------------------------
@@ -5286,6 +5291,7 @@ def _origin_call_metadata() -> dict[str, str]:
 
 
 _APPROVAL_INPUT = "omnia_approval"
+_APPROVAL_ALREADY_USED_ERROR = "This action already started. Its outcome is unknown."
 _MAX_APPROVAL_ROUNDS = 10
 _MAX_APPROVAL_RPC_ATTEMPTS = 2
 
@@ -5349,8 +5355,9 @@ class _ApprovalRPCAttempt:
 class _ServerApprovalFinal(NamedTuple):
     output: str
     meta: dict | None
+    error: str | None = None
 
-    def decision(self, approval_id: str) -> tuple[str, str | None]:
+    def decision(self, approval_id: str | None) -> tuple[str, str | None] | None:
         approval = (self.meta or {}).get("omnia/approval")
         if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
             outcome = approval.get("outcome")
@@ -5359,7 +5366,23 @@ class _ServerApprovalFinal(NamedTuple):
                 return outcome, scope
             if outcome in ("denied", "superseded", "stopped", "not_required"):
                 return outcome, None
-        return "denied", None
+        return None
+
+    def preserve_uncertainty(
+        self, server_name: str, approval_id: str | None, *, prior_attempt_may_have_landed: bool,
+    ) -> "_ServerApprovalFinal":
+        if self.error is None:
+            return self
+        if self.error != _APPROVAL_ALREADY_USED_ERROR:
+            if not prior_attempt_may_have_landed:
+                return self
+            decision = self.decision(approval_id)
+            if decision is not None and decision[0] in ("denied", "superseded", "stopped"):
+                return self
+        uncertain = _write_outcome_unknown(
+            server_name, _ApprovalRPCOutcomeUnknown(self.error), transport_retry=True,
+        )
+        return self._replace(output=uncertain) if uncertain is not None else self
 
 
 def _parse_approval_challenge(result, call_id):
@@ -5400,20 +5423,27 @@ def _is_approval_rpc_timeout(error: Exception) -> bool:
     )
 
 
-def _recover_approval_rpc_transport(server, error: Exception, timeout: float) -> bool:
+def _recover_approval_rpc_transport(
+    server, error: Exception, timeout: float, *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> bool:
     from tools.interrupt import is_interrupted, tool_batch_deadline_expired
     from tools.mcp_http_guard import is_request_transport_failure
 
-    if (
-        isinstance(error, (_MCPBatchDeadlineExpired, InterruptedError))
-        or is_interrupted()
-        or tool_batch_deadline_expired()
-    ):
+    def cancelled() -> bool:
+        return (
+            tool_batch_deadline_expired()
+            or is_interrupted()
+            or (stop_requested is not None and stop_requested())
+        )
+
+    if isinstance(error, (_MCPBatchDeadlineExpired, InterruptedError)) or cancelled():
         return False
     if _is_failed_http_transport(error) or _is_session_expired_error(error):
         return _signal_reconnect_and_wait(
             server.name, server, op_description="server-approved MCP call",
             timeout=min(timeout, _SESSION_RECOVERY_WAIT_SECONDS),
+            cancelled=cancelled,
         )
     return _is_approval_rpc_timeout(error) or is_request_transport_failure(error)
 
@@ -5427,15 +5457,15 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
 
     may_write = not mcp_tool_is_read_only(function_name)
 
-    def send(state=None, response=None):
+    def send(state=None, response=None, *, stop_requested=None):
         uncertain_error = None
         for attempt_index in range(_MAX_APPROVAL_RPC_ATTEMPTS):
             attempt = _ApprovalRPCAttempt()
             try:
                 attempt.check_deadline()
-                if is_interrupted():
+                if is_interrupted() or (stop_requested is not None and stop_requested()):
                     raise InterruptedError("MCP call interrupted")
-                return _run_on_mcp_loop(
+                result = _run_on_mcp_loop(
                     lambda: call(
                         allow_input_required=True,
                         input_responses=response,
@@ -5455,13 +5485,21 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                     uncertain_error = exc
                 if (
                     attempt_index + 1 == _MAX_APPROVAL_RPC_ATTEMPTS
-                    or not _recover_approval_rpc_transport(server, exc, timeout)
+                    or not _recover_approval_rpc_transport(
+                        server, exc, timeout, stop_requested=stop_requested,
+                    )
                 ):
                     if tool_batch_deadline_expired():
                         raise _MCPBatchDeadlineExpired(admitted=uncertain_error is not None) from exc
                     if may_write and uncertain_error is not None:
                         raise _ApprovalRPCOutcomeUnknown(_exc_str(uncertain_error)) from exc
                     raise
+            else:
+                if may_write and isinstance(result, _ServerApprovalFinal):
+                    return result.preserve_uncertainty(
+                        server.name, state, prior_attempt_may_have_landed=uncertain_error is not None,
+                    )
+                return result
         raise AssertionError("An approval RPC must finish within its attempt limit")
 
     result = send()
@@ -5490,13 +5528,13 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 action = "decline" if choice == "deny" else "accept"
                 responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
             try:
-                result = send(approval_id, responses)
+                result = send(approval_id, responses, stop_requested=card.stop_requested)
             except Exception:
                 # Omnia may already have the decision or have run the tool.
                 reason = "expired"
                 raise
             if isinstance(result, _ServerApprovalFinal):
-                outcome, scope = result.decision(approval_id)
+                outcome, scope = result.decision(approval_id) or ("denied", None)
                 return result.output
             if _parse_approval_challenge(result, call_id) != challenge:
                 raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
@@ -5686,7 +5724,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             def render(payload):
                 output = json.dumps(payload, ensure_ascii=False)
                 if server_approvals:
-                    return _ServerApprovalFinal(output, getattr(result, "meta", None))
+                    return _ServerApprovalFinal(
+                        output, getattr(result, "meta", None), error=payload.get("error"),
+                    )
                 return output
 
             # MCP CallToolResult has .content (list of content blocks) and

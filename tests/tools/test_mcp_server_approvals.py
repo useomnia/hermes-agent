@@ -27,7 +27,7 @@ WRITE_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "write")
 READ_TOOL = mcp_tool.mcp_prefixed_tool_name("connectors", "read")
 MCP_META = "io.modelcontextprotocol/"
 V2_PATH = "/api/agents/omnio/connectors-mcp-v2/brand"
-ALREADY_STARTED = "This action already started."
+ALREADY_STARTED = "This action already started. Its outcome is unknown."
 
 
 def _tool_result(text, *, error=False, outcome=None, scope=None, approval_id=APPROVAL_ID):
@@ -79,6 +79,7 @@ def connectors(monkeypatch):
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
         reconcile_failures=0, answer_failures=0, hold_initial=False,
+        already_started_error=ALREADY_STARTED,
     )
     admission_lock = threading.Lock()
 
@@ -175,7 +176,7 @@ def connectors(monkeypatch):
                             server_state.awaiting_admitted_reply.set()
                             server_state.reply_gate.wait(timeout=8)
                         result = _tool_result(
-                            ALREADY_STARTED if already_started else "ran",
+                            server_state.already_started_error if already_started else "ran",
                             error=already_started,
                             outcome=None if server_state.omit_outcome else "allowed",
                             scope=decision, approval_id=approval_id,
@@ -358,13 +359,15 @@ def test_one_reconcile_recovers_a_recorded_decision_when_relay_is_lost(
         call = workers.submit(_invoke)
         events.get(timeout=3)
         state.decisions["write-call"] = decision
-        if decision == "deny":
-            expected = {"error": "The user denied this action."}
-        elif drop_reconcile:
-            expected = {"error": ALREADY_STARTED}
-        else:
-            expected = {"result": "ran"}
-        assert call.result(timeout=3) == expected
+        result = call.result(timeout=3)
+
+    if decision == "deny":
+        assert result == {"error": "The user denied this action."}
+    elif drop_reconcile:
+        assert result["outcome_uncertain"] is True
+        assert "before re-invoking it" in result["error"]
+    else:
+        assert result == {"result": "ran"}
     _, first = state.calls[0]
     assert [params for _, params in state.calls[1:]] == [
         {**first, "requestState": APPROVAL_ID},
@@ -802,25 +805,44 @@ def test_card_finishes_from_the_recorded_outcome_and_scope(
     assert events.empty()
 
 
-@pytest.mark.parametrize("dropped_leg", ["initial", "retry"])
-def test_transport_resend_preserves_the_approval_and_emits_one_card(connectors, dropped_leg):
+@pytest.mark.parametrize(
+    ("dropped_leg", "already_started_error"),
+    [
+        ("initial", ALREADY_STARTED),
+        ("retry", ALREADY_STARTED),
+        ("retry", "Duplicate call"),
+        (None, ALREADY_STARTED),
+    ],
+)
+def test_transport_resend_preserves_the_approval_and_emits_one_card(
+    connectors, dropped_leg, already_started_error,
+):
     state, start, events = connectors
-    state.drop_replies[dropped_leg] = 1
+    state.already_started_error = already_started_error
+    if dropped_leg is not None:
+        state.drop_replies[dropped_leg] = 1
     start()
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
         interaction = events.get(timeout=3)["interaction"]
         assert interaction["approval"]["approval_id"] == state.approval_ids["write-call"]
+        if dropped_leg is None:
+            state.executions.append("write-call")
         assert _record_and_reply(state, "always")
-        expected = {"error": ALREADY_STARTED} if dropped_leg == "retry" else {"result": "ran"}
-        assert call.result(timeout=3) == expected
+        result = call.result(timeout=3)
+
+    if dropped_leg == "initial":
+        assert result == {"result": "ran"}
+    else:
+        assert result["outcome_uncertain"] is True
+        assert "before re-invoking it" in result["error"]
 
     _, first = state.calls[0]
     _, retry = state.calls[-1]
-    assert len(state.calls) == 3
+    assert len(state.calls) == (2 if dropped_leg is None else 3)
     if dropped_leg == "initial":
         assert state.calls[0] == state.calls[1]
-    else:
+    elif dropped_leg == "retry":
         assert state.calls[1] == state.calls[2]
     assert retry == {
         **first, "requestState": APPROVAL_ID,
@@ -1093,7 +1115,7 @@ async def test_resend_without_reply_keeps_approval_open_unless_stopped(
     recover = mcp_tool._recover_approval_rpc_transport
     resend_requests = []
 
-    def wake_after_failure(server, error, timeout):
+    def wake_after_failure(server, error, timeout, *, stop_requested=None):
         nonlocal now
         if wake == "stop":
             # Observe the actual Stop after the HTTP failure wakes this worker.
@@ -1102,7 +1124,7 @@ async def test_resend_without_reply_keeps_approval_open_unless_stopped(
             assert batch_agent.steer("Use the existing results.")
             if wake == "batch_deadline":
                 now += 60
-        return recover(server, error, timeout)
+        return recover(server, error, timeout, stop_requested=stop_requested)
 
     def invoke():
         batch_agent._execution_thread_id = threading.get_ident()
@@ -1151,6 +1173,79 @@ async def test_resend_without_reply_keeps_approval_open_unless_stopped(
     else:
         assert progress[-1]["interaction"] == {"timed_out": True}
         assert batch_agent._omnio_skip_persist_tool_call_ids == {"write-call"}
+
+
+@pytest.mark.parametrize("wake", ["batch_deadline", "interrupt", "stop"])
+def test_approval_resend_reconnect_yields_to_cancellation(connectors, monkeypatch, wake):
+    from tools import interrupt
+    from tools.mcp_http_guard import MCPTransportFailedError
+
+    state, start, events = connectors
+    start()
+    server = mcp_tool._servers["connectors"]
+    _, guard = server._http_tool_call_guard
+    original_call = guard.call
+    stop = threading.Event()
+    worker = None
+    poll_sleeps = []
+    now = time.monotonic()
+    monkeypatch.setattr(interrupt, "time", SimpleNamespace(monotonic=lambda: now))
+    deadline = interrupt.ToolBatchDeadline(30)
+
+    async def lose_execution_reply(factory):
+        result = await original_call(factory)
+        if state.executions:
+            raise MCPTransportFailedError("lost approval resend reply")
+        return result
+
+    original_sleep = time.sleep
+
+    def wake_during_reconnect(seconds):
+        nonlocal now
+        if threading.get_ident() != worker:
+            original_sleep(seconds)
+            return
+        poll_sleeps.append(seconds)
+        if wake == "batch_deadline":
+            now += 60
+        elif wake == "interrupt":
+            interrupt.set_interrupt(True)
+        else:
+            stop.set()
+
+    def invoke():
+        nonlocal worker
+        worker = threading.get_ident()
+        try:
+            with interrupt.bind_tool_batch_deadline(deadline):
+                return _invoke()
+        finally:
+            interrupt.clear_current_thread_interrupt()
+
+    monkeypatch.setattr(guard, "call", lose_execution_reply)
+    monkeypatch.setattr(server._reconnect_event, "set", lambda: None)
+    monkeypatch.setattr(mcp_tool.time, "sleep", wake_during_reconnect)
+    token = tool_approval.register_tool_approval_notify(
+        SURFACE, events.put, grant_session_key=SESSION, stop_requested=stop.is_set,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            call = workers.submit(invoke)
+            assert events.get(timeout=3)["status"] == "running"
+            assert _record_and_reply(state, "once")
+            result = call.result(timeout=3)
+    finally:
+        tool_approval.unregister_tool_approval_notify(SURFACE, token)
+
+    assert 0 < sum(poll_sleeps) < 1  # The executor gives approval workers 1 s to settle.
+    assert len(state.calls) == 2
+    assert state.executions == ["write-call"]
+    assert result["outcome_uncertain"] is True
+    if wake == "batch_deadline":
+        assert result["status"] == "timeout"
+    completion = {"disposition": "supersede"} if wake == "stop" else {"timed_out": True}
+    assert events.get(timeout=1)["interaction"] == completion
+    assert events.empty()
 
 
 @pytest.mark.parametrize("timeout_source", ["worker", "sdk", "before_admission"])

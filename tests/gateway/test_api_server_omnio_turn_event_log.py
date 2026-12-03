@@ -1974,6 +1974,7 @@ async def test_gated_tool_progress_emits_correlated_interaction_extensions() -> 
         grant_session_key: Optional[str] = None,
         on_waiting: Optional[Callable[[], None]] = None,
         has_pending_steer: Optional[Callable[[], bool]] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ) -> object:
         registered["surface_key"] = surface_key
         registered["grant_session_key"] = grant_session_key
@@ -2933,6 +2934,7 @@ async def test_cancelled_gated_tool_closes_interaction_without_timeout() -> None
         grant_session_key: Optional[str] = None,
         on_waiting: Optional[Callable[[], None]] = None,
         has_pending_steer: Optional[Callable[[], bool]] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ) -> object:
         registered["surface_key"] = surface_key
         registered["grant_session_key"] = grant_session_key
@@ -3024,6 +3026,7 @@ async def test_cancel_before_approval_token_publish_unregisters_late_surface() -
         grant_session_key: Optional[str] = None,
         on_waiting: Optional[Callable[[], None]] = None,
         has_pending_steer: Optional[Callable[[], bool]] = None,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ) -> object:
         token = real_register(
             surface_key,
@@ -3031,6 +3034,7 @@ async def test_cancel_before_approval_token_publish_unregisters_late_surface() -
             grant_session_key=grant_session_key,
             on_waiting=on_waiting,
             has_pending_steer=has_pending_steer,
+            stop_requested=stop_requested,
         )
         registered_surface["key"] = surface_key
         register_started.set()
