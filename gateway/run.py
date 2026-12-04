@@ -47,13 +47,6 @@ from pathlib import Path
 from datetime import datetime
 from typing import Awaitable, Callable, Dict, Optional, Any, List, Union, cast
 
-# account_usage imports the OpenAI SDK chain (~230 ms). Only needed by
-# /usage; we still import it at module top in the gateway because test
-# patches (tests/gateway/test_usage_command.py) target
-# `gateway.run.fetch_account_usage` as a module-level attribute. The
-# gateway is a long-running daemon, so its boot cost matters less than
-# preserving the established test-patch surface.
-from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.async_utils import consume_detached_task_result, safe_schedule_threadsafe
 from agent.conversation_compression import (
     COMPACTION_STATUS,
@@ -8450,9 +8443,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 error_message=None,
             )
             try:
+                if platform == Platform.API_SERVER:
+                    _boot_mark("api_connect_scheduled")
                 success = await self._connect_initial_adapter_with_timeout(
                     adapter, platform
                 )
+                if platform == Platform.API_SERVER:
+                    _boot_mark("api_connect_done")
                 if await self._abort_startup_if_shutdown_requested(adapter, platform):
                     return True
                 if success:
@@ -10721,11 +10718,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return WeixinAdapter(config)
 
         elif platform == Platform.API_SERVER:
+            _boot_mark("api_import_start")
             from gateway.platforms.api_server import APIServerAdapter, check_api_server_requirements
+
+            _boot_mark("api_import_done")
             if not check_api_server_requirements():
                 logger.warning("API Server: aiohttp not installed")
                 return None
+            _boot_mark("api_construct_start")
             adapter = APIServerAdapter(config)
+            _boot_mark("api_construct_done")
             adapter.gateway_runner = self
             return adapter
 
