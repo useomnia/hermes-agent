@@ -383,3 +383,151 @@ class TestKeepaliveProbeFallback:
         assert task._ping_unsupported is False
 
 
+
+
+def _discover_result():
+    """A real 2026-07-28 ``server/discover`` result for a tool-capable server."""
+    from mcp.types import DiscoverResult, ServerCapabilities, ToolsCapability
+    return DiscoverResult(
+        supported_versions=["2026-07-28"],
+        capabilities=ServerCapabilities(tools=ToolsCapability()),
+    )
+
+
+@pytest.mark.asyncio
+class TestStatelessKeepalive:
+    """A stateless (2026-07-28) HTTP connection has no session to keep alive
+    and no ``ping``; probing it only re-downloads the whole tool list."""
+
+    async def _run_keepalive_cycles(self, task, cycles):
+        """Drive ``_wait_for_lifecycle_event`` through ``cycles`` keepalive
+        timeouts, then fire shutdown so it returns."""
+        real_wait = asyncio.wait
+        seen = {"n": 0}
+
+        async def fake_wait(tasks, timeout=None, return_when=None):
+            seen["n"] += 1
+            if seen["n"] <= cycles:
+                return set(), set(tasks)
+            task._shutdown_event.set()
+            return await real_wait(
+                tasks, timeout=0.5, return_when=return_when or asyncio.FIRST_COMPLETED
+            )
+
+        import tools.mcp_tool as mcp_mod
+        orig = mcp_mod.asyncio.wait
+        mcp_mod.asyncio.wait = fake_wait
+        try:
+            return await task._wait_for_lifecycle_event()
+        finally:
+            mcp_mod.asyncio.wait = orig
+
+    def _http_task(self, initialize_result, session):
+        task = MCPServerTask("connectors")
+        task._config = {"url": "https://example.test/mcp"}
+        task.initialize_result = initialize_result
+        task.session = session
+        return task
+
+    async def test_stateless_http_sends_no_keepalive_rpc(self):
+        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+        task = self._http_task(_discover_result(), session)
+
+        reason = await self._run_keepalive_cycles(task, cycles=3)
+
+        assert reason == "shutdown"
+        session.send_ping.assert_not_called()
+        session.list_tools.assert_not_called()
+        assert not task._reconnect_event.is_set()
+
+    async def test_stateless_http_idle_interval_is_not_health_proof(self):
+        """With no idle stream to report an outage, an elapsed interval says
+        nothing about the endpoint: the rapid-drop budget must stay charged
+        until a real request succeeds."""
+        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+        task = self._http_task(_discover_result(), session)
+        task._reconnect_retries = 3
+
+        await self._run_keepalive_cycles(task, cycles=3)
+
+        assert task._session_proven is False
+        assert task._reconnect_retries == 3
+
+    async def test_stateless_http_discover_first_fallback_still_pings(self):
+        """``protocol: stateless`` that fell back to the legacy handshake
+        stores an InitializeResult, so it keeps the session keepalive."""
+        from mcp.types import Implementation, InitializeResult, ServerCapabilities
+
+        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+        task = self._http_task(
+            InitializeResult(
+                protocol_version="2025-11-25",
+                capabilities=ServerCapabilities(),
+                server_info=Implementation(name="legacy", version="1"),
+            ),
+            session,
+        )
+        task._config["protocol"] = "stateless"
+
+        await self._run_keepalive_cycles(task, cycles=1)
+
+        session.send_ping.assert_awaited_once()
+
+    async def test_legacy_http_still_pings(self):
+        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+        task = self._http_task(_caps(tools=SimpleNamespace()), session)
+
+        await self._run_keepalive_cycles(task, cycles=2)
+
+        assert session.send_ping.await_count == 2
+        session.list_tools.assert_not_called()
+
+    async def test_legacy_http_without_ping_still_falls_back_to_list_tools(self):
+        session = SimpleNamespace(
+            send_ping=AsyncMock(side_effect=_mcp_error(-32601)),
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=[])),
+        )
+        task = self._http_task(_caps(tools=SimpleNamespace()), session)
+
+        await self._run_keepalive_cycles(task, cycles=2)
+
+        session.send_ping.assert_awaited_once()
+        assert session.list_tools.await_count == 2
+        assert task._ping_unsupported is True
+
+    async def test_stateless_stdio_keeps_its_liveness_probe(self):
+        """Only HTTP skips the probe: on stdio the ping still detects a dead
+        subprocess."""
+        task = MCPServerTask("local")
+        task._config = {"command": "server"}
+        task.initialize_result = _discover_result()
+        task.session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+
+        await self._run_keepalive_cycles(task, cycles=1)
+
+        task.session.send_ping.assert_awaited_once()
+
+
+class TestNegotiatedStatelessHttp:
+    def test_true_for_http_discover_result(self):
+        task = MCPServerTask("connectors")
+        task._config = {"url": "https://example.test/mcp"}
+        task.initialize_result = _discover_result()
+        assert task._negotiated_stateless_http() is True
+
+    def test_false_for_http_handshake(self):
+        task = MCPServerTask("connectors")
+        task._config = {"url": "https://example.test/mcp"}
+        task.initialize_result = _caps(tools=SimpleNamespace())
+        assert task._negotiated_stateless_http() is False
+
+    def test_false_before_negotiation(self):
+        task = MCPServerTask("connectors")
+        task._config = {"url": "https://example.test/mcp"}
+        assert task._negotiated_stateless_http() is False
+
+    def test_false_for_stdio(self):
+        task = MCPServerTask("local")
+        task._config = {"command": "server"}
+        task.initialize_result = _discover_result()
+        assert task._negotiated_stateless_http() is False
