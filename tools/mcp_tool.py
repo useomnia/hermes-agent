@@ -2630,6 +2630,25 @@ class MCPServerTask:
                     self.name, len(self._registered_tool_names),
                 )
 
+    def _negotiated_stateless_http(self) -> bool:
+        """True when this HTTP connection negotiated the 2026-07-28 stateless protocol.
+
+        ``_negotiate_session`` stores a ``DiscoverResult`` in
+        ``initialize_result`` when the server was reached via
+        ``server/discover``. Such a connection carries no server-side session
+        to expire, and the protocol revision removed ``ping``, so there is
+        nothing for a keepalive to refresh: every request is self-describing.
+        """
+        if not self._is_http():
+            return False
+        try:
+            discover_result_cls = getattr(_mcp_types(), "DiscoverResult", None)
+        except ImportError:
+            return False
+        return discover_result_cls is not None and isinstance(
+            self.initialize_result, discover_result_cls
+        )
+
     async def _keepalive_probe(self) -> None:
         """Exercise the session to detect a stale/expired connection.
 
@@ -2716,7 +2735,9 @@ class MCPServerTask:
         ``list_tools`` fallback for servers that don't implement the optional
         ping utility — see :meth:`_keepalive_probe`) to prevent TCP/session
         state from going stale during idle periods (#17003). If the keepalive
-        fails, triggers a reconnect.
+        fails, triggers a reconnect. HTTP connections that negotiated the
+        stateless protocol send no keepalive (see
+        :meth:`_negotiated_stateless_http`).
 
         The cadence is ``keepalive_interval`` from server config (default
         :data:`_DEFAULT_KEEPALIVE_INTERVAL`, floored at
@@ -2771,6 +2792,15 @@ class MCPServerTask:
                 # tool-capable server that doesn't implement it answers -32601;
                 # in that case fall back to the pre-ping ``list_tools`` probe
                 # for the rest of this connection rather than reconnect-looping.
+                if self.session and self._negotiated_stateless_http():
+                    # No session to keep alive and no ``ping`` in this
+                    # protocol revision; a probe would only re-download the
+                    # whole tool list. Tool-list changes arrive through an
+                    # explicit refresh or ``notifications/tools/list_changed``.
+                    # Surviving the interval without a transport drop is the
+                    # same health proof the probe path records below.
+                    self._mark_session_proven()
+                    continue
                 if self.session:
                     try:
                         await self._keepalive_probe()
