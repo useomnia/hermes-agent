@@ -293,7 +293,7 @@ def test_setup_summary_shows_camofox_when_browser_feature_is_camofox(tmp_path, m
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _clear_provider_env(monkeypatch)
     monkeypatch.setattr(
-        "hermes_cli.setup.get_nous_subscription_features",
+        "hermes_cli.nous_subscription.get_nous_subscription_features",
         lambda config: NousSubscriptionFeatures(
             subscribed=False,
             nous_auth_present=False,
@@ -321,7 +321,7 @@ def test_setup_summary_does_not_mark_incomplete_browserbase_as_available(tmp_pat
     _clear_provider_env(monkeypatch)
     monkeypatch.setenv("BROWSERBASE_API_KEY", "bb-key")
     monkeypatch.setattr(
-        "hermes_cli.setup.get_nous_subscription_features",
+        "hermes_cli.nous_subscription.get_nous_subscription_features",
         lambda config: NousSubscriptionFeatures(
             subscribed=False,
             nous_auth_present=False,

@@ -8,6 +8,7 @@ test_chronos_verify.py.
 """
 
 import asyncio
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,7 +30,9 @@ def _make_adapter() -> APIServerAdapter:
 def _create_app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application(middlewares=[cors_middleware])
     app["api_server_adapter"] = adapter
-    app.router.add_post("/api/cron/fire", adapter._handle_cron_fire)
+    for method, path, handler in adapter._http_route_table():
+        if path == "/api/cron/fire":
+            app.router.add_route(method, path, handler)
     return app
 
 
@@ -47,6 +50,15 @@ class _SpyProvider:
     def fire_due(self, job_id, *, adapters=None, loop=None):
         self.fired.append(job_id)
         return True
+
+
+@pytest.mark.asyncio
+async def test_missing_cron_module_returns_404(adapter, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cron.jobs", None)
+    app = _create_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        response = await cli.post("/api/cron/fire", json={"job_id": "abc123"})
+        assert response.status == 404
 
 
 @pytest.mark.asyncio

@@ -50,6 +50,7 @@ import json
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from functools import partial, wraps
+from importlib import import_module
 import logging
 import os
 import re
@@ -60,6 +61,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -100,7 +102,6 @@ from gateway.platforms.base import (
     is_network_accessible,
     validate_media_delivery_path,
 )
-from agent.compaction_snapshot import project_compaction
 from agent.redact import redact_sensitive_text
 from agent.structured_output import (
     normalize_response_format as _normalize_response_format,
@@ -1649,28 +1650,11 @@ def _derive_chat_session_id(
     return f"api-{digest}"
 
 
-_CRON_AVAILABLE = False
-try:
-    from cron.jobs import (
-        list_jobs as _cron_list,
-        get_job as _cron_get,
-        create_job as _cron_create,
-        update_job as _cron_update,
-        remove_job as _cron_remove,
-        pause_job as _cron_pause,
-        resume_job as _cron_resume,
-        trigger_job as _cron_trigger,
-    )
-    _CRON_AVAILABLE = True
-except ImportError:
-    _cron_list = None
-    _cron_get = None
-    _cron_create = None
-    _cron_update = None
-    _cron_remove = None
-    _cron_pause = None
-    _cron_resume = None
-    _cron_trigger = None
+def _load_cron_jobs() -> Optional[ModuleType]:
+    try:
+        return import_module("cron.jobs")
+    except ImportError:
+        return None
 
 
 def _notify_cron_provider_jobs_changed() -> None:
@@ -1682,18 +1666,13 @@ def _notify_cron_provider_jobs_changed() -> None:
     except Exception:
         pass
 
-# Defense-in-depth: mirror the agent-facing cronjob tool, which scans the
-# user-supplied prompt for exfiltration/injection payloads at create/update
-# time (tools/cronjob_tools.py).  The REST cron endpoints are authenticated
-# (every handler runs _check_auth, and connect() refuses to start without
-# API_SERVER_KEY), so this is not the trust boundary — it's parity with the
-# tool path so a malicious prompt is rejected the same way regardless of
-# which surface created the job.  Imported defensively: a missing scanner
-# must not disable the cron REST API.
-try:
-    from tools.cronjob_tools import _scan_cron_prompt as _scan_cron_prompt
-except Exception:  # pragma: no cover - scanner is optional hardening
-    _scan_cron_prompt = None
+def _scan_job_prompt(prompt: str) -> Optional[str]:
+    """Apply the cron tool's prompt checks to jobs created or updated over HTTP."""
+    try:
+        from tools.cronjob_tools import _scan_cron_prompt
+    except Exception:  # pragma: no cover - scanner is optional hardening
+        return None
+    return _scan_cron_prompt(prompt)
 
 
 class _ProviderAuthResolutionError(RuntimeError):
@@ -1815,7 +1794,9 @@ class APIServerAdapter(BasePlatformAdapter):
         self._app: Optional["web.Application"] = None
         self._runner: Optional["web.AppRunner"] = None
         self._site: Optional["web.TCPSite"] = None
+        _boot_mark("api_response_store_start")
         self._response_store = ResponseStore()
+        _boot_mark("api_response_store_done")
         self._user_input_resolutions: Dict[str, Dict[str, Dict[str, Any]]] = {}
         # Legacy queue maps remain as a compatibility-only shadow for older
         # extensions/tests. The authoritative /v1/runs transport is the
@@ -1831,7 +1812,9 @@ class APIServerAdapter(BasePlatformAdapter):
         # Durable turn_id → run_id admission. The relation stores only a
         # request fingerprint and scalar lifecycle state; the request body
         # remains ephemeral and is never written to state.db.
+        _boot_mark("api_idempotency_store_start")
         self._run_idempotency = RunIdempotencyStore()
+        _boot_mark("api_idempotency_store_done")
         # The listener is shared by multiplexed profiles, but each profile
         # owns a different runs_idempotency.db. Keep the default-profile store injectable
         # for compatibility/tests and lazily open secondary-profile stores
@@ -2554,11 +2537,9 @@ class APIServerAdapter(BasePlatformAdapter):
             ("POST", "/v1/omnio/user-input", self._handle_omnio_user_input),
             ("POST", "/v1/mcp/reload", self._handle_mcp_reload),
             ("POST", "/v1/skills/reload", self._handle_skills_reload),
+            # Chronos managed-cron fire webhook (NAS → agent, JWT auth).
+            ("POST", "/api/cron/fire", self._handle_cron_fire),
         ]
-        if _CRON_AVAILABLE:
-            # Chronos managed-cron fire webhook (NAS → agent). Authenticated
-            # by a NAS-minted JWT (NOT API_SERVER_KEY).
-            routes.append(("POST", "/api/cron/fire", self._handle_cron_fire))
         return routes
 
     # ------------------------------------------------------------------
@@ -6791,13 +6772,8 @@ class APIServerAdapter(BasePlatformAdapter):
     _MAX_PROMPT_LENGTH = 5000
 
     @staticmethod
-    def _check_jobs_available() -> Optional["web.Response"]:
-        """Return error response if cron module isn't available."""
-        if not _CRON_AVAILABLE:
-            return web.json_response(
-                {"error": "Cron module not available"}, status=501,
-            )
-        return None
+    def _cron_unavailable_response() -> "web.Response":
+        return web.json_response({"error": "Cron module not available"}, status=501)
 
     def _check_job_id(self, request: "web.Request") -> tuple:
         """Validate and extract job_id. Returns (job_id, error_response)."""
@@ -6818,12 +6794,12 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         try:
             include_disabled = request.query.get("include_disabled", "").lower() in {"true", "1"}
-            jobs = _cron_list(include_disabled=include_disabled)
+            jobs = cron_jobs.list_jobs(include_disabled=include_disabled)
             return web.json_response({"jobs": jobs})
         except Exception as e:
             return web.json_response({"error": _redact_api_error_text(e)}, status=500)
@@ -6833,9 +6809,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         try:
             body = await request.json()
             name = (body.get("name") or "").strip()
@@ -6857,8 +6833,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 return web.json_response(
                     {"error": f"Prompt must be ≤ {self._MAX_PROMPT_LENGTH} characters"}, status=400,
                 )
-            if prompt and _scan_cron_prompt is not None:
-                scan_error = _scan_cron_prompt(prompt)
+            if prompt:
+                scan_error = _scan_job_prompt(prompt)
                 if scan_error:
                     return web.json_response({"error": scan_error}, status=400)
             if repeat is not None and (not isinstance(repeat, int) or repeat < 1):
@@ -6876,7 +6852,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if repeat is not None:
                 kwargs["repeat"] = repeat
 
-            job = _cron_create(**kwargs)
+            job = cron_jobs.create_job(**kwargs)
             _notify_cron_provider_jobs_changed()
             return web.json_response({"job": job})
         except Exception as e:
@@ -6887,14 +6863,14 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
         try:
-            job = _cron_get(job_id)
+            job = cron_jobs.get_job(job_id)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
             return web.json_response({"job": job})
@@ -6906,9 +6882,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
@@ -6927,11 +6903,11 @@ class APIServerAdapter(BasePlatformAdapter):
                 return web.json_response(
                     {"error": f"Prompt must be ≤ {self._MAX_PROMPT_LENGTH} characters"}, status=400,
                 )
-            if sanitized.get("prompt") and _scan_cron_prompt is not None:
-                scan_error = _scan_cron_prompt(sanitized["prompt"])
+            if sanitized.get("prompt"):
+                scan_error = _scan_job_prompt(sanitized["prompt"])
                 if scan_error:
                     return web.json_response({"error": scan_error}, status=400)
-            job = _cron_update(job_id, sanitized)
+            job = cron_jobs.update_job(job_id, sanitized)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
             _notify_cron_provider_jobs_changed()
@@ -6944,14 +6920,14 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
         try:
-            success = _cron_remove(job_id)
+            success = cron_jobs.remove_job(job_id)
             if not success:
                 return web.json_response({"error": "Job not found"}, status=404)
             _notify_cron_provider_jobs_changed()
@@ -6964,14 +6940,14 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
         try:
-            job = _cron_pause(job_id)
+            job = cron_jobs.pause_job(job_id)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
             _notify_cron_provider_jobs_changed()
@@ -6984,14 +6960,14 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
         try:
-            job = _cron_resume(job_id)
+            job = cron_jobs.resume_job(job_id)
             if not job:
                 return web.json_response({"error": "Job not found"}, status=404)
             _notify_cron_provider_jobs_changed()
@@ -7007,9 +6983,9 @@ class APIServerAdapter(BasePlatformAdapter):
         draining = self._draining_response()
         if draining is not None:
             return draining
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        cron_jobs = _load_cron_jobs()
+        if cron_jobs is None:
+            return self._cron_unavailable_response()
         job_id, id_err = self._check_job_id(request)
         if id_err:
             return id_err
@@ -7017,7 +6993,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if reservation.get("blocked"):
                 return self._draining_response()
             try:
-                job = _cron_trigger(job_id)
+                job = cron_jobs.trigger_job(job_id)
                 if not job:
                     return web.json_response({"error": "Job not found"}, status=404)
                 return web.json_response({"job": job})
@@ -7036,6 +7012,9 @@ class APIServerAdapter(BasePlatformAdapter):
         trips NAS's HTTP timeout. The store CAS claim inside fire_due guards
         against double-fire on a NAS/scheduler retry.
         """
+        if _load_cron_jobs() is None:
+            raise web.HTTPNotFound()
+
         from hermes_cli.config import cfg_get, load_config
         from plugins.cron_providers.chronos.verify import get_fire_verifier
 
@@ -8270,6 +8249,8 @@ class APIServerAdapter(BasePlatformAdapter):
             **kwargs,
         ) -> None:
             if event_type == "compaction":
+                from agent.compaction_snapshot import project_compaction
+
                 value = project_compaction(
                     kwargs["snapshot"],
                     redact=lambda text: redact_sensitive_text(text, force=True),

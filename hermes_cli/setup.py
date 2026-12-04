@@ -21,8 +21,6 @@ import copy
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-from hermes_cli.nous_subscription import get_nous_subscription_features
-from tools.tool_backend_helpers import managed_nous_tools_enabled
 from utils import base_url_hostname
 from hermes_constants import get_optional_skills_dir
 
@@ -394,6 +392,9 @@ def _prompt_api_key(var: dict):
 
 def _print_setup_summary(config: dict, hermes_home):
     """Print the setup completion summary."""
+    from hermes_cli.nous_subscription import get_nous_subscription_features
+    from tools.tool_backend_helpers import managed_nous_tools_enabled
+
     # Tool availability summary
     print()
     print_header("Tool Availability Summary")
@@ -934,6 +935,9 @@ def _run_xai_oauth_login_from_setup() -> bool:
 
 def _setup_tts_provider(config: dict):
     """Interactive TTS provider selection with install flow for NeuTTS."""
+    from hermes_cli.nous_subscription import get_nous_subscription_features
+    from tools.tool_backend_helpers import managed_nous_tools_enabled
+
     tts_config = config.get("tts", {})
     current_provider = tts_config.get("provider", "edge")
     subscription_features = get_nous_subscription_features(config)
@@ -1294,7 +1298,8 @@ def setup_terminal_backend(config: dict):
         print_success("Terminal backend: Modal")
         print_info("Serverless cloud sandboxes. Each session gets its own container.")
         from tools.managed_tool_gateway import is_managed_tool_gateway_ready
-        from tools.tool_backend_helpers import normalize_modal_mode
+        from hermes_cli.nous_subscription import get_nous_subscription_features
+        from tools.tool_backend_helpers import managed_nous_tools_enabled, normalize_modal_mode
 
         managed_modal_available = bool(
             managed_nous_tools_enabled()
