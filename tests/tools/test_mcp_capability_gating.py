@@ -440,25 +440,38 @@ class TestStatelessKeepalive:
         session.list_tools.assert_not_called()
         assert not task._reconnect_event.is_set()
 
-    async def test_stateless_http_surviving_an_interval_proves_the_session(self):
+    async def test_stateless_http_idle_interval_is_not_health_proof(self):
+        """With no idle stream to report an outage, an elapsed interval says
+        nothing about the endpoint: the rapid-drop budget must stay charged
+        until a real request succeeds."""
         session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
         task = self._http_task(_discover_result(), session)
         task._reconnect_retries = 3
 
-        await self._run_keepalive_cycles(task, cycles=1)
-
-        assert task._session_proven is True
-        assert task._reconnect_retries == 0
-
-    async def test_stateless_http_unproven_without_a_full_interval(self):
-        """Shutdown before any interval elapses records no health proof, so a
-        flapping stateless transport still charges the rapid-drop budget."""
-        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
-        task = self._http_task(_discover_result(), session)
-
-        await self._run_keepalive_cycles(task, cycles=0)
+        await self._run_keepalive_cycles(task, cycles=3)
 
         assert task._session_proven is False
+        assert task._reconnect_retries == 3
+
+    async def test_stateless_http_discover_first_fallback_still_pings(self):
+        """``protocol: stateless`` that fell back to the legacy handshake
+        stores an InitializeResult, so it keeps the session keepalive."""
+        from mcp.types import Implementation, InitializeResult, ServerCapabilities
+
+        session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())
+        task = self._http_task(
+            InitializeResult(
+                protocol_version="2025-11-25",
+                capabilities=ServerCapabilities(),
+                server_info=Implementation(name="legacy", version="1"),
+            ),
+            session,
+        )
+        task._config["protocol"] = "stateless"
+
+        await self._run_keepalive_cycles(task, cycles=1)
+
+        session.send_ping.assert_awaited_once()
 
     async def test_legacy_http_still_pings(self):
         session = SimpleNamespace(send_ping=AsyncMock(), list_tools=AsyncMock())

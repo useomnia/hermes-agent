@@ -217,3 +217,95 @@ def test_proven_session_does_not_burn_budget(monkeypatch, tmp_path):
             run_task.cancel()
 
     asyncio.run(_scenario())
+
+
+@pytest.mark.no_isolate
+def test_stateless_http_drops_after_idle_intervals_still_park(monkeypatch, tmp_path):
+    """A stateless (2026-07-28) HTTP connection sends no keepalive, so an idle
+    interval is not proof of health. A connection that discovers fine, sits
+    idle through keepalive intervals, then drops must still charge the
+    rapid-drop budget and park."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from mcp.types import DiscoverResult, ServerCapabilities, ToolsCapability
+
+    from tools import mcp_tool
+
+    monkeypatch.setattr(mcp_tool, "_MAX_RECONNECT_RETRIES", 2)
+    monkeypatch.setattr(mcp_tool, "_MIN_KEEPALIVE_INTERVAL", 0)
+
+    _real_sleep = asyncio.sleep
+
+    async def _fast_sleep(_delay, *a, **kw):
+        await _real_sleep(0)
+
+    monkeypatch.setattr(mcp_tool.asyncio, "sleep", _fast_sleep)
+
+    state = {"transport_calls": 0, "idle_reconnects": 0, "parked": False, "rpcs": 0}
+
+    class _Session:
+        async def send_ping(self):
+            state["rpcs"] += 1
+
+        async def list_tools(self):
+            state["rpcs"] += 1
+
+    async def _scenario():
+        class _Task(MCPServerTask):
+            def _deregister_tools(self):
+                state["parked"] = True
+                self._registered_tool_names = []
+
+            async def _run_http(self, config):
+                state["transport_calls"] += 1
+                self.initialize_result = DiscoverResult(
+                    supported_versions=["2026-07-28"],
+                    capabilities=ServerCapabilities(tools=ToolsCapability()),
+                )
+                self.session = _Session()
+                self._ready.set()
+                self._session_proven = False
+
+                # Idle through a few keepalive intervals, then the transport
+                # drops (the endpoint stopped serving requests).
+                async def _drop_later():
+                    for _ in range(20):
+                        await _real_sleep(0.001)
+                    self._reconnect_event.set()
+
+                dropper = asyncio.ensure_future(_drop_later())
+                reason = await self._wait_for_lifecycle_event()
+                await dropper
+                if reason == "reconnect":
+                    state["idle_reconnects"] += 1
+                self.session = None
+                return reason
+
+        task = _Task("connectors")
+        task._registered_tool_names = ["connectors__tool"]
+
+        run_task = asyncio.ensure_future(
+            task.run({"url": "https://example.test/mcp", "keepalive_interval": 0.001})
+        )
+
+        for _ in range(5000):
+            await _real_sleep(0.001)
+            if state["parked"]:
+                break
+
+        assert state["idle_reconnects"] >= 1, "scenario never idled before dropping"
+        assert state["parked"], (
+            f"stateless connection never parked after {state['transport_calls']} "
+            "spawns — idle intervals cleared the rapid-drop budget"
+        )
+        assert state["transport_calls"] <= 2 + 2
+        assert state["rpcs"] == 0, "stateless connection sent a keepalive RPC"
+
+        task._shutdown_event.set()
+        task._reconnect_event.set()
+        try:
+            await asyncio.wait_for(run_task, timeout=15)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            run_task.cancel()
+
+    asyncio.run(_scenario())

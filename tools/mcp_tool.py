@@ -2797,9 +2797,9 @@ class MCPServerTask:
                     # protocol revision; a probe would only re-download the
                     # whole tool list. Tool-list changes arrive through an
                     # explicit refresh or ``notifications/tools/list_changed``.
-                    # Surviving the interval without a transport drop is the
-                    # same health proof the probe path records below.
-                    self._mark_session_proven()
+                    # An idle stateless connection has no open stream that
+                    # could report an outage, so elapsed time proves nothing:
+                    # only a successful tool call marks it proven.
                     continue
                 if self.session:
                     try:
