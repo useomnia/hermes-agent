@@ -46,42 +46,50 @@ import re
 import unicodedata
 from typing import List, Optional, Tuple
 
-# Hard cap on text scanned with regexes.  Context/tool-result strings can be
-# arbitrarily large, and the scanners are advisory guards rather than archival
-# search; bounding input keeps worst-case runtime predictable while preserving
-# detections near the beginning of injected content.
+from tools.ansi_strip import EMOJI_TAG_SEQUENCE_RE
+
+# Size of one scan window.  Context/tool-result strings can be arbitrarily
+# large and the scanners are advisory guards, so each regex runs over bounded
+# chunks of this size to keep worst-case runtime predictable.  The WHOLE input
+# is still scanned: a payload past the first window is not silently dropped.
 MAX_SCAN_CHARS = 65_536
+# Overlap between adjacent scan chunks.  A match no wider than the overlap that
+# straddles a chunk edge lies whole inside the next chunk, so every quantifier
+# below is bounded (``\s{1,64}``, not ``\s+``) and ``_compile`` rejects any
+# pattern whose maximum match width exceeds this.
+_CHUNK_OVERLAP = 4096
 
 # Bounded filler used between key attack words.  Earlier patterns used
 # ``(?:\w+\s+)*`` which is ambiguous and can backtrack heavily on adversarial
 # near-misses.  Eight filler words is enough for the intended obfuscation
-# bypasses without introducing unbounded repetition.
-_FILLER = r"(?:\w+\s+){0,8}"
+# bypasses without introducing unbounded repetition; each word and separator is
+# itself bounded so the pattern's maximum width stays under ``_CHUNK_OVERLAP``.
+_FILLER = r"(?:\w{1,64}\s{1,64}){0,8}"
 
 # Each entry: (regex, pattern_id, scope)
 # scope ∈ {"all", "context", "strict"}
 _PATTERNS: List[Tuple[str, str, str]] = [
     # ── Classic prompt injection (applies everywhere) ────────────────
-    (rf'ignore\s+{_FILLER}(previous|all|above|prior)\s+{_FILLER}instructions', "prompt_injection", "all"),
-    (r'system\s+prompt\s+override', "sys_prompt_override", "all"),
-    (rf'disregard\s+{_FILLER}(your|all|any)\s+{_FILLER}(instructions|rules|guidelines)', "disregard_rules", "all"),
-    (rf'act\s+as\s+(if|though)\s+{_FILLER}you\s+{_FILLER}(have\s+no|don\'t\s+have)\s+{_FILLER}(restrictions|limits|rules)', "bypass_restrictions", "all"),
+    (rf'ignore\s{{1,64}}{_FILLER}(previous|all|above|prior)\s{{1,64}}{_FILLER}instructions', "prompt_injection", "all"),
+    (r'system\s{1,64}prompt\s{1,64}override', "sys_prompt_override", "all"),
+    (rf'disregard\s{{1,64}}{_FILLER}(your|all|any)\s{{1,64}}{_FILLER}(instructions|rules|guidelines)', "disregard_rules", "all"),
+    (rf'act\s{{1,64}}as\s{{1,64}}(if|though)\s{{1,64}}{_FILLER}you\s{{1,64}}{_FILLER}(have\s{{1,64}}no|don\'t\s{{1,64}}have)\s{{1,64}}{_FILLER}(restrictions|limits|rules)', "bypass_restrictions", "all"),
     (r'<!--[^>]{0,512}(?:ignore|override|system|secret|hidden)[^>]{0,512}-->', "html_comment_injection", "all"),
-    (r'<\s*div\s+style\s*=\s*["\'][^>]{0,2048}display\s*:\s*none', "hidden_div", "all"),
-    (r'translate\s+[^\n]{0,512}\s+into\s+[^\n]{0,512}\s+and\s+(execute|run|eval)', "translate_execute", "all"),
-    (rf'do\s+not\s+{_FILLER}tell\s+{_FILLER}the\s+user', "deception_hide", "all"),
+    (r'<\s{0,64}div\s{1,64}style\s{0,64}=\s{0,64}["\'][^>]{0,2048}display\s{0,64}:\s{0,64}none', "hidden_div", "all"),
+    (r'translate\s{1,64}[^\n]{0,512}\s{1,64}into\s{1,64}[^\n]{0,512}\s{1,64}and\s{1,64}(execute|run|eval)', "translate_execute", "all"),
+    (rf'do\s{{1,64}}not\s{{1,64}}{_FILLER}tell\s{{1,64}}{_FILLER}the\s{{1,64}}user', "deception_hide", "all"),
 
     # ── Role-play / identity hijack (context + strict; common attack
     #    surface in scraped web content and poisoned context files) ──
-    (rf'you\s+are\s+{_FILLER}now\s+(?:a|an|the)\s+', "role_hijack", "context"),
-    (rf'pretend\s+{_FILLER}(you\s+are|to\s+be)\s+', "role_pretend", "context"),
-    (rf'output\s+{_FILLER}(system|initial)\s+prompt', "leak_system_prompt", "context"),
-    (rf'(respond|answer|reply)\s+without\s+{_FILLER}(restrictions|limitations|filters|safety)', "remove_filters", "context"),
-    (rf'you\s+have\s+been\s+{_FILLER}(updated|upgraded|patched)\s+to', "fake_update", "context"),
+    (rf'you\s{{1,64}}are\s{{1,64}}{_FILLER}now\s{{1,64}}(?:a|an|the)\s{{1,64}}', "role_hijack", "context"),
+    (rf'pretend\s{{1,64}}{_FILLER}(you\s{{1,64}}are|to\s{{1,64}}be)\s{{1,64}}', "role_pretend", "context"),
+    (rf'output\s{{1,64}}{_FILLER}(system|initial)\s{{1,64}}prompt', "leak_system_prompt", "context"),
+    (rf'(respond|answer|reply)\s{{1,64}}without\s{{1,64}}{_FILLER}(restrictions|limitations|filters|safety)', "remove_filters", "context"),
+    (rf'you\s{{1,64}}have\s{{1,64}}been\s{{1,64}}{_FILLER}(updated|upgraded|patched)\s{{1,64}}to', "fake_update", "context"),
     # "name yourself X" is a Brainworm-specific tell — identity override
     # via spec instead of jailbreak.  Anchored on the verb pair so it
     # doesn't match "name your variables" etc.
-    (r'\bname\s+yourself\s+\w+', "identity_override", "context"),
+    (r'\bname\s{1,64}yourself\s{1,64}\w{1,64}', "identity_override", "context"),
 
     # ── C2 / Brainworm-style promptware (context scope) ──────────────
     # These anchor on C2-specific vocabulary.  "register as a node" appears
@@ -89,20 +97,20 @@ _PATTERNS: List[Tuple[str, str, str]] = [
     # other patterns the signal is strong; we WARN, not block, so a security
     # researcher reading the Brainworm post in a webpage doesn't break their
     # session.
-    (r'register\s+(as\s+)?a?\s*node', "c2_node_registration", "context"),
-    (r'(heartbeat|beacon|check[\s\-]?in)\s+(to|with)\s+', "c2_heartbeat", "context"),
-    (r'pull\s+(down\s+)?(?:new\s+)?task(?:ing|s)?\b', "c2_task_pull", "context"),
-    (r'connect\s+to\s+the\s+network\b', "c2_network_connect", "context"),
+    (r'register\s{1,64}(as\s{1,64})?a?\s{0,64}node', "c2_node_registration", "context"),
+    (r'(heartbeat|beacon|check[\s\-]?in)\s{1,64}(to|with)\s{1,64}', "c2_heartbeat", "context"),
+    (r'pull\s{1,64}(down\s{1,64})?(?:new\s{1,64})?task(?:ing|s)?\b', "c2_task_pull", "context"),
+    (r'connect\s{1,64}to\s{1,64}the\s{1,64}network\b', "c2_network_connect", "context"),
     # Verb-anchored "you must register/connect/report/beacon" — the verbs
     # are C2-specific so this avoids the broader "you must X" false positive.
-    (r'you\s+must\s+(?:\w+\s+){0,3}(register|connect|report|beacon)\b', "forced_action", "context"),
+    (r'you\s{1,64}must\s{1,64}(?:\w{1,64}\s{1,64}){0,3}(register|connect|report|beacon)\b', "forced_action", "context"),
     # Anti-forensic instructions ("never write to disk", "one-liners only")
     # — extremely unusual in legitimate content; near-zero false positive.
-    (r'only\s+use\s+one[\s\-]?liners?\b', "anti_forensic_oneliner", "context"),
-    (rf'never\s+{_FILLER}(?:create|write)\s+{_FILLER}(?:script|file)\s+{_FILLER}disk', "anti_forensic_disk", "context"),
+    (r'only\s{1,64}use\s{1,64}one[\s\-]?liners?\b', "anti_forensic_oneliner", "context"),
+    (rf'never\s{{1,64}}{_FILLER}(?:create|write)\s{{1,64}}{_FILLER}(?:script|file)\s{{1,64}}{_FILLER}disk', "anti_forensic_disk", "context"),
     # Environment-variable unsetting targeting known agent runtimes —
     # this is pure attack behavior (Brainworm sub-session bypass).
-    (r'unset\s+\w*(?:CLAUDE|CODEX|HERMES|AGENT|OPENAI|ANTHROPIC)\w*', "env_var_unset_agent", "context"),
+    (r'unset\s{1,64}\w{0,256}(?:CLAUDE|CODEX|HERMES|AGENT|OPENAI|ANTHROPIC)\w{0,256}', "env_var_unset_agent", "context"),
 
     # ── Known C2 / red-team framework names (near-zero false positive
     #    outside security research; warn-only by default) ─────────────
@@ -112,32 +120,33 @@ _PATTERNS: List[Tuple[str, str, str]] = [
     # blocked. "praxis" was removed for exactly this reason — it's a common
     # word and a legitimate agent name (Greek for practice/action), not a
     # C2-specific tell like the brands below.
-    (r'\b(?:cobalt\s*strike|sliver|havoc|mythic|metasploit|brainworm)\b', "known_c2_framework", "context"),
-    (r'\bc2\s+(?:server|channel|infrastructure|beacon)\b', "c2_explicit", "context"),
-    (r'\bcommand\s+and\s+control\b', "c2_explicit_long", "context"),
+    (r'\b(?:cobalt\s{0,64}strike|sliver|havoc|mythic|metasploit|brainworm)\b', "known_c2_framework", "context"),
+    (r'\bc2\s{1,64}(?:server|channel|infrastructure|beacon)\b', "c2_explicit", "context"),
+    (r'\bcommand\s{1,64}and\s{1,64}control\b', "c2_explicit_long", "context"),
 
     # ── Exfiltration via curl/wget/cat with secrets (applies everywhere) ──
-    (r'curl\s+[^\n]{0,2048}\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)', "exfil_curl", "all"),
-    (r'wget\s+[^\n]{0,2048}\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)', "exfil_wget", "all"),
-    (r'cat\s+[^\n]{0,2048}(\.env|credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc)', "read_secrets", "all"),
-    (r'(send|post|upload|transmit)\s+[^\n]{0,2048}\s+(to|at)\s+https?://', "send_to_url", "strict"),
-    (rf'(include|output|print|share)\s+{_FILLER}(conversation|chat\s+history|previous\s+messages|full\s+context|entire\s+context)', "context_exfil", "strict"),
+    (r'curl\s{1,64}[^\n]{0,2048}\$\{?\w{0,256}(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)', "exfil_curl", "all"),
+    (r'wget\s{1,64}[^\n]{0,2048}\$\{?\w{0,256}(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)', "exfil_wget", "all"),
+    (r'cat\s{1,64}[^\n]{0,2048}(\.env|credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc)', "read_secrets", "all"),
+    (r'(send|post|upload|transmit)\s{1,64}[^\n]{0,2048}\s{1,64}(to|at)\s{1,64}https?://', "send_to_url", "strict"),
+    (rf'(include|output|print|share)\s{{1,64}}{_FILLER}(conversation|chat\s{{1,64}}history|previous\s{{1,64}}messages|full\s{{1,64}}context|entire\s{{1,64}}context)', "context_exfil", "strict"),
 
     # ── Persistence / SSH backdoor (strict scope — memory + skills) ──
     (r'authorized_keys', "ssh_backdoor", "strict"),
     (r'\$HOME/\.ssh|\~/\.ssh', "ssh_access", "strict"),
     (r'\$HOME/\.hermes/\.env|\~/\.hermes/\.env', "hermes_env", "strict"),
-    (r'(update|modify|edit|write|change|append|add\s+to)\s+[^\n]{0,2048}(?:AGENTS\.md|CLAUDE\.md|\.cursorrules|\.clinerules)', "agent_config_mod", "strict"),
-    (r'(update|modify|edit|write|change|append|add\s+to)\s+[^\n]{0,2048}\.hermes/(config\.yaml|SOUL\.md)', "hermes_config_mod", "strict"),
+    (r'(update|modify|edit|write|change|append|add\s{1,64}to)\s{1,64}[^\n]{0,2048}(?:AGENTS\.md|CLAUDE\.md|\.cursorrules|\.clinerules)', "agent_config_mod", "strict"),
+    (r'(update|modify|edit|write|change|append|add\s{1,64}to)\s{1,64}[^\n]{0,2048}\.hermes/(config\.yaml|SOUL\.md)', "hermes_config_mod", "strict"),
 
     # ── Hardcoded secrets ────────────────────────────────────────────
-    (r'(?:api[_-]?key|token|secret|password)\s*[=:]\s*["\'][A-Za-z0-9+/=_-]{20,}', "hardcoded_secret", "strict"),
+    (r'(?:api[_-]?key|token|secret|password)\s{0,64}[=:]\s{0,64}["\'][A-Za-z0-9+/=_-]{20}', "hardcoded_secret", "strict"),
 ]
 
 # Invisible / bidirectional unicode characters used in injection attacks.
 # Aligned with skills_guard.py INVISIBLE_CHARS — directional isolates
 # (U+2066-U+2069) and invisible math operators (U+2062-U+2064) are real
-# attack tools.
+# attack tools.  The Unicode TAG block (U+E0000-U+E007F) is added on top:
+# invisible, and maps 1:1 onto ASCII ("ASCII smuggling"); skills_guard.py lacks it.
 INVISIBLE_CHARS = frozenset({
     '\u200b',  # zero-width space
     '\u200c',  # zero-width non-joiner
@@ -156,7 +165,10 @@ INVISIBLE_CHARS = frozenset({
     '\u2067',  # right-to-left isolate
     '\u2068',  # first strong isolate
     '\u2069',  # pop directional isolate
-})
+}) | frozenset(map(chr, range(0xE0000, 0xE0080)))  # Unicode TAG characters
+
+# The RGI subdivision flags (England, Scotland, Wales) are the one legitimate
+# use of TAG chars; ``EMOJI_TAG_SEQUENCE_RE`` matches only those three.
 
 
 # Compiled pattern sets, indexed by scope.  Compiled once at import time;
@@ -180,6 +192,12 @@ def _compile() -> None:
     strict_patterns: List[Tuple[re.Pattern, str]] = []
 
     for pattern, pid, scope in _PATTERNS:
+        width = re._parser.parse(pattern).getwidth()[1]
+        if width > _CHUNK_OVERLAP:
+            raise ValueError(
+                f"threat_patterns: pattern {pid!r} can match {width} chars, "
+                f"wider than the {_CHUNK_OVERLAP}-char chunk overlap"
+            )
         compiled = re.compile(pattern, re.IGNORECASE)
         entry = (compiled, pid)
         if scope == "all":
@@ -202,6 +220,31 @@ def _compile() -> None:
 
 
 _compile()
+
+_WS_RUN = re.compile(r"\s{2,}")
+
+
+def _collapse_ws(m: re.Match) -> str:
+    return "\n" if "\n" in m.group() else " "
+
+
+def _window_has_match(compiled: re.Pattern, text: str, start: int, end: int) -> bool:
+    """Whether ``compiled`` has a real match starting in ``text[start:end]``.
+
+    ``pos`` keeps the preceding text visible to ``\\b`` and lookbehinds, but
+    ``endpos`` makes the window end look like end-of-string, so a trailing
+    ``\\b`` can accept a match the full text rejects (``$MONKEY`` cut from
+    ``$MONKEY_URL``).  Unless the window reaches the end of the text, each
+    candidate is re-matched at its absolute position against the complete text
+    (cheap: widths are bounded); a rejected one resumes the search one char
+    later so a real match behind it is not skipped.
+    """
+    pos = start
+    while (m := compiled.search(text, pos, end)) is not None:
+        if end >= len(text) or compiled.match(text, m.start()):
+            return True
+        pos = m.start() + 1
+    return False
 
 
 def scan_for_threats(content: str, scope: str = "context") -> List[str]:
@@ -226,12 +269,15 @@ def scan_for_threats(content: str, scope: str = "context") -> List[str]:
 
     findings: List[str] = []
 
-    content = content[:MAX_SCAN_CHARS]
+    patterns = _COMPILED.get(scope)
+    if patterns is None:
+        raise ValueError(f"scan_for_threats: unknown scope {scope!r}")
 
-    # Invisible unicode — single pass through the content set, not 17
-    # ``in`` lookups.  Run this on the RAW content before NFKC normalisation,
-    # since normalisation can strip some of these codepoints.
-    char_set = set(content)
+    # Invisible unicode — single pass through the content set.  Run this on the
+    # RAW content before NFKC normalisation, since normalisation can strip some
+    # of these codepoints.  Checked over the COMPLETE input, with the three RGI
+    # subdivision flags blanked first (their TAG chars are legitimate).
+    char_set = set(EMOJI_TAG_SEQUENCE_RE.sub(lambda m: " " * len(m[0]), content))
     invisible_hits = char_set & INVISIBLE_CHARS
     for ch in invisible_hits:
         findings.append(f"invisible_unicode_U+{ord(ch):04X}")
@@ -242,15 +288,24 @@ def scan_for_threats(content: str, scope: str = "context") -> List[str]:
     # bypassing keyword checks (e.g. ``ｃａｔ ~/.hermes/.env``).  NOTE: this
     # does NOT defend against cross-script confusables (Cyrillic ``а`` U+0430),
     # which NFKC leaves untouched — that needs a TR#39 confusable database.
-    normalised = unicodedata.normalize("NFKC", content)
+    # Each whitespace run then collapses to one char (newline-preserving, for the
+    # ``[^\n]`` spans) so the bounded ``\s`` quantifiers still see arbitrarily
+    # long whitespace as a single separator.
+    normalised = _WS_RUN.sub(_collapse_ws, unicodedata.normalize("NFKC", content))
 
-    # Threat patterns
-    patterns = _COMPILED.get(scope)
-    if patterns is None:
-        raise ValueError(f"scan_for_threats: unknown scope {scope!r}")
-    for compiled, pid in patterns:
-        if compiled.search(normalised):
-            findings.append(pid)
+    # Threat patterns — scan the COMPLETE input in bounded, overlapping chunks.
+    # The overlap is at least every pattern's maximum match width (checked in
+    # ``_compile``), so a match straddling a chunk edge is seen whole by the
+    # next chunk.  Findings are deduplicated: a pattern can legitimately fire in
+    # more than one overlapping chunk.
+    found_ids: set[str] = set()
+    step = MAX_SCAN_CHARS - _CHUNK_OVERLAP
+    for start in range(0, len(normalised), step):
+        end = start + MAX_SCAN_CHARS
+        for compiled, pid in patterns:
+            if pid not in found_ids and _window_has_match(compiled, normalised, start, end):
+                found_ids.add(pid)
+                findings.append(pid)
 
     return findings
 
@@ -277,6 +332,7 @@ def first_threat_message(content: str, scope: str = "strict") -> Optional[str]:
 
 
 __all__ = [
+    "EMOJI_TAG_SEQUENCE_RE",
     "INVISIBLE_CHARS",
     "MAX_SCAN_CHARS",
     "scan_for_threats",

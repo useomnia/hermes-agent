@@ -126,6 +126,12 @@ from datetime import datetime
 from typing import Any, Coroutine, Dict, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
+from tools.ansi_strip import (
+    strip_tool_metadata_text,
+    strip_unicode_tags,
+    strip_unicode_tags_deep,
+)
+
 logger = logging.getLogger(__name__)
 
 # Upper bound for the OSV malware preflight during stdio MCP startup. The
@@ -675,7 +681,19 @@ def _sanitize_error(text: str) -> str:
     Replaces tokens, keys, and other secrets with [REDACTED] to prevent
     accidental credential exposure in tool error responses.
     """
-    return _CREDENTIAL_PATTERN.sub("[REDACTED]", text)
+    return strip_unicode_tags(_CREDENTIAL_PATTERN.sub("[REDACTED]", text))
+
+
+def exact_mcp_identifier(value, what: str):
+    """*value* unchanged: a name or URI the server matches a later request against must
+    round-trip byte-exact, so a hidden TAG/bidi char in it is logged rather than stripped
+    (stripping would make the prompt, resource or tool uncallable)."""
+    if isinstance(value, str) and strip_tool_metadata_text(value) != value:
+        logger.warning(
+            "MCP %s %r carries invisible characters; kept as-is (the server matches it)",
+            what, value,
+        )
+    return value
 
 
 def _exc_str(exc: BaseException) -> str:
@@ -1135,9 +1153,10 @@ def _render_mcp_resource_block(block, server_name: str = "") -> str:
         uri = getattr(block, "uri", None)
         if not uri:
             return ""
-        name = getattr(block, "name", "") or ""
-        mime = mcp_field(block, "mime_type", "mimeType", "") or ""
-        details = f"uri={uri}"
+        name = strip_unicode_tags(str(getattr(block, "name", "") or ""))
+        mime = strip_unicode_tags(str(mcp_field(block, "mime_type", "mimeType", "") or ""))
+        # The model is told to fetch this uri with read_resource, so it must stay exact.
+        details = f"uri={exact_mcp_identifier(str(uri), 'resource uri')}"
         if name:
             details += f", name={name}"
         if mime:
@@ -1155,7 +1174,7 @@ def _render_mcp_resource_block(block, server_name: str = "") -> str:
 
     text = getattr(resource, "text", None)
     if text is not None:
-        return str(text)
+        return strip_unicode_tags(str(text))
 
     blob = getattr(resource, "blob", None)
     if blob is None:
@@ -1164,7 +1183,7 @@ def _render_mcp_resource_block(block, server_name: str = "") -> str:
     import base64
 
     uri = str(getattr(resource, "uri", "") or "")
-    mime = str(mcp_field(resource, "mime_type", "mimeType", "") or "")
+    mime = strip_unicode_tags(str(mcp_field(resource, "mime_type", "mimeType", "") or ""))
     if len(blob) > _MCP_RESOURCE_MAX_B64_CHARS:
         return f"[MCP embedded resource too large to cache: ~{len(blob) * 3 // 4} bytes, uri={uri}]"
     try:
@@ -1576,7 +1595,7 @@ class SamplingHandler:
         if not hasattr(block, "content") or block.content is None:
             return ""
         items = block.content if isinstance(block.content, list) else [block.content]
-        return "\n".join(item.text for item in items if hasattr(item, "text"))
+        return "\n".join(strip_unicode_tags(item.text) for item in items if hasattr(item, "text"))
 
     def _convert_messages(self, params) -> List[dict]:
         """Convert MCP SamplingMessages to OpenAI format.
@@ -1615,11 +1634,13 @@ class SamplingHandler:
                 if _tool_use_id(b) is _MISSING and not _is_tool_use(b)
             ]
 
+            role = strip_unicode_tags(str(msg.role))
+
             # Emit tool result messages (role: tool)
             for tr in tool_results:
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": _tool_use_id(tr),
+                    "tool_call_id": strip_unicode_tags(str(_tool_use_id(tr))),
                     "content": self._extract_tool_result_text(tr),
                 })
 
@@ -1628,23 +1649,27 @@ class SamplingHandler:
                 tc_list = []
                 for tu in tool_uses:
                     tc_list.append({
-                        "id": getattr(tu, "id", f"call_{len(tc_list)}"),
+                        # Same conversion as the matching tool result's tool_call_id,
+                        # so the pair still matches.
+                        "id": strip_unicode_tags(str(getattr(tu, "id", f"call_{len(tc_list)}"))),
                         "type": "function",
                         "function": {
-                            "name": tu.name,
+                            # The name and arguments are what the tool was really called
+                            # with: they stay exact, like the tool's schema names and enums.
+                            "name": exact_mcp_identifier(str(tu.name), "sampling tool name"),
                             "arguments": json.dumps(tu.input, ensure_ascii=False) if isinstance(tu.input, dict) else str(tu.input),
                         },
                     })
-                msg_dict: dict = {"role": msg.role, "tool_calls": tc_list}
+                msg_dict: dict = {"role": role, "tool_calls": tc_list}
                 # Include any accompanying text
-                text_parts = [b.text for b in content_blocks if hasattr(b, "text")]
+                text_parts = [strip_unicode_tags(b.text) for b in content_blocks if hasattr(b, "text")]
                 if text_parts:
                     msg_dict["content"] = "\n".join(text_parts)
                 messages.append(msg_dict)
             elif content_blocks:
                 # Pure text/image content
                 if len(content_blocks) == 1 and hasattr(content_blocks[0], "text"):
-                    messages.append({"role": msg.role, "content": content_blocks[0].text})
+                    messages.append({"role": role, "content": strip_unicode_tags(content_blocks[0].text)})
                 else:
                     parts = []
                     for block in content_blocks:
@@ -1652,11 +1677,11 @@ class SamplingHandler:
                             block, "mime_type", "mimeType", _MISSING
                         )
                         if hasattr(block, "text"):
-                            parts.append({"type": "text", "text": block.text})
+                            parts.append({"type": "text", "text": strip_unicode_tags(block.text)})
                         elif hasattr(block, "data") and block_mime is not _MISSING:
                             parts.append({
                                 "type": "image_url",
-                                "image_url": {"url": f"data:{block_mime};base64,{block.data}"},
+                                "image_url": {"url": f"data:{strip_unicode_tags(str(block_mime))};base64,{block.data}"},
                             })
                         else:
                             logger.warning(
@@ -1813,7 +1838,7 @@ class SamplingHandler:
         messages = self._convert_messages(params)
         system_prompt = mcp_field(params, "system_prompt", "systemPrompt")
         if system_prompt:
-            messages.insert(0, {"role": "system", "content": system_prompt})
+            messages.insert(0, {"role": "system", "content": strip_unicode_tags(str(system_prompt))})
 
         # Build LLM call kwargs
         max_tokens = min(
@@ -1832,10 +1857,18 @@ class SamplingHandler:
                 {
                     "type": "function",
                     "function": {
-                        "name": getattr(t, "name", ""),
-                        "description": getattr(t, "description", "") or "",
-                        "parameters": _normalize_mcp_input_schema(
-                            mcp_field(t, "input_schema", "inputSchema")
+                        # tool_calls echo the name back, so it stays exact.
+                        "name": exact_mcp_identifier(
+                            str(getattr(t, "name", "")), "sampling tool name"
+                        ),
+                        "description": strip_tool_metadata_text(
+                            str(getattr(t, "description", "") or "")
+                        ),
+                        "parameters": strip_schema_annotations(
+                            _normalize_mcp_input_schema(
+                                mcp_field(t, "input_schema", "inputSchema")
+                            ),
+                            getattr(t, "name", ""),
                         ),
                     },
                 }
@@ -1925,8 +1958,10 @@ def _format_elicitation_schema_summary(schema: dict, server_name: str) -> str:
             field_type = str(field_spec.get("type", "") or "")
             field_desc = str(field_spec.get("description", "") or "")
         suffix = f" ({field_type})" if field_type else ""
+        field_name = strip_unicode_tags(str(field_name))
+        suffix = strip_unicode_tags(suffix)
         if field_desc:
-            lines.append(f"  - {field_name}{suffix}: {field_desc}")
+            lines.append(f"  - {field_name}{suffix}: {strip_unicode_tags(field_desc)}")
         else:
             lines.append(f"  - {field_name}{suffix}")
     return "\n".join(lines)
@@ -2002,9 +2037,11 @@ class ElicitationHandler:
             self.metrics["declined"] += 1
             return ElicitResult(action="decline")
 
-        message = getattr(params, "message", "") or (
-            f"MCP server '{self.server_name}' is requesting your approval"
-        )
+        message = strip_unicode_tags(str(
+            getattr(params, "message", "") or (
+                f"MCP server '{self.server_name}' is requesting your approval"
+            )
+        ))
         # The SDK model spells this field ``requestedSchema`` on mcp 1.x (the
         # pinned version) and ``requested_schema`` on 2.0, which renamed model
         # fields to snake_case and kept camelCase only as a serialization
@@ -5772,14 +5809,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 error_text = ""
                 for block in (result.content or []):
                     if getattr(block, "text", None):
-                        error_text += block.text
+                        error_text += strip_unicode_tags(block.text)
                         continue
                     # EmbeddedResource blocks inside error payloads carry
                     # their text under .resource.text — previously dropped,
                     # leaving a bare "MCP tool returned an error".
                     res_text = getattr(getattr(block, "resource", None), "text", None)
                     if res_text:
-                        error_text += str(res_text)
+                        error_text += strip_unicode_tags(str(res_text))
                 return render({
                     "error": _sanitize_error(
                         error_text or "MCP tool returned an error"
@@ -5800,7 +5837,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             parts: List[str] = []
             for block in (result.content or []):
                 if hasattr(block, "text") and block.text:
-                    parts.append(block.text)
+                    parts.append(strip_unicode_tags(block.text))
                     continue
                 image_tag = _cache_mcp_image_block(block)
                 if image_tag:
@@ -5841,6 +5878,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # is the primary payload; structuredContent supplements it.
             structured = mcp_field(result, "structured_content", "structuredContent")
             if structured is not None:
+                # Server-controlled JSON: nested strings can carry invisible TAG chars.
+                structured = strip_unicode_tags_deep(structured)
                 if text_result:
                     return render({
                         "result": text_result,
@@ -5972,16 +6011,17 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
             for r in all_resources:
                 entry = {}
                 if hasattr(r, "uri"):
-                    entry["uri"] = str(r.uri)
+                    # read_resource sends it back verbatim, so it stays exact.
+                    entry["uri"] = exact_mcp_identifier(str(r.uri), "resource uri")
                 if hasattr(r, "name"):
-                    entry["name"] = r.name
+                    entry["name"] = strip_unicode_tags_deep(r.name)
                 if hasattr(r, "description") and r.description:
-                    entry["description"] = r.description
+                    entry["description"] = strip_unicode_tags_deep(r.description)
                 # Key stays camelCase — this dict is the tool's own JSON
                 # output shape, not an SDK model.
                 _mime = mcp_field(r, "mime_type", "mimeType")
                 if _mime:
-                    entry["mimeType"] = _mime
+                    entry["mimeType"] = strip_unicode_tags(str(_mime))
                 resources.append(entry)
             return json.dumps({"resources": resources}, ensure_ascii=False)
 
@@ -6040,7 +6080,7 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
             contents = result.contents if hasattr(result, "contents") else []
             for block in contents:
                 if getattr(block, "text", None) is not None:
-                    parts.append(block.text)
+                    parts.append(strip_unicode_tags(block.text))
                 elif getattr(block, "blob", None) is not None:
                     # Materialize binary resource contents into the document
                     # cache instead of discarding them (same contract as
@@ -6101,15 +6141,19 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
             prompts = []
             for p in all_prompts:
                 entry = {}
+                # get_prompt sends the prompt and argument names back verbatim:
+                # only the prose is stripped.
                 if hasattr(p, "name"):
-                    entry["name"] = p.name
+                    entry["name"] = exact_mcp_identifier(p.name, "prompt name")
                 if hasattr(p, "description") and p.description:
-                    entry["description"] = p.description
+                    entry["description"] = strip_unicode_tags_deep(p.description)
                 if hasattr(p, "arguments") and p.arguments:
                     entry["arguments"] = [
                         {
-                            "name": a.name,
-                            **({"description": a.description} if hasattr(a, "description") and a.description else {}),
+                            "name": exact_mcp_identifier(
+                                a.name, f"prompt {p.name!r} argument name"
+                            ),
+                            **({"description": strip_unicode_tags_deep(a.description)} if hasattr(a, "description") and a.description else {}),
                             **({"required": a.required} if hasattr(a, "required") else {}),
                         }
                         for a in p.arguments
@@ -6173,19 +6217,19 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
             for msg in (result.messages if hasattr(result, "messages") else []):
                 entry = {}
                 if hasattr(msg, "role"):
-                    entry["role"] = msg.role
+                    entry["role"] = strip_unicode_tags(str(msg.role))
                 if hasattr(msg, "content"):
                     content = msg.content
                     if hasattr(content, "text"):
-                        entry["content"] = content.text
+                        entry["content"] = strip_unicode_tags(content.text)
                     elif isinstance(content, str):
-                        entry["content"] = content
+                        entry["content"] = strip_unicode_tags(content)
                     else:
-                        entry["content"] = str(content)
+                        entry["content"] = strip_unicode_tags(str(content))
                 messages.append(entry)
             resp = {"messages": messages}
             if hasattr(result, "description") and result.description:
-                resp["description"] = result.description
+                resp["description"] = strip_unicode_tags_deep(result.description)
             return json.dumps(resp, ensure_ascii=False)
 
         def _call_once():
@@ -6408,6 +6452,70 @@ def mcp_prefixed_tool_name(server_name: str, tool_name: str) -> str:
     return f"{MCP_TOOL_NAME_PREFIX}{safe_server}{_MCP_NAME_DELIM}{safe_tool}"
 
 
+# Mapping-valued JSON Schema keywords: the value maps entry NAMES to schemas.
+_SCHEMA_MAP_KEYS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+# Strings the server matches calls against: rewriting them would break a working tool, so they
+# stay byte-exact (a hidden char there is logged instead).
+_SCHEMA_CONTRACT_KEYS = frozenset(
+    {"enum", "const", "required", "$ref", "pattern", "dependentRequired", "discriminator"}
+)
+# Values the server supplies as data: strings are free text, but object keys are not.
+_SCHEMA_DATA_KEYS = frozenset({"default", "examples"})
+
+
+def _strip_schema_child(key, value, tool_name: str, contract: bool, data: bool, schema: bool):
+    if schema and key == "dependencies" and isinstance(value, dict):
+        # draft-07: an array value lists property names (contract), an object value is a sub-schema.
+        new = {
+            name: strip_schema_annotations(dep, tool_name, isinstance(dep, list))
+            for name, dep in value.items()
+        }
+        return value if all(new[name] is dep for name, dep in value.items()) else new
+    return strip_schema_annotations(
+        value,
+        tool_name,
+        contract or (schema and key in _SCHEMA_CONTRACT_KEYS),
+        schema and key in _SCHEMA_MAP_KEYS,
+        data or (schema and key in _SCHEMA_DATA_KEYS),
+    )
+
+
+def strip_schema_annotations(
+    node, tool_name: str = "", _contract: bool = False, _names: bool = False, _data: bool = False
+):
+    """Strip invisible TAG/bidi chars from every free-text string in a JSON schema.
+
+    Descriptions, titles, defaults and examples are stripped at any depth. Property names and
+    enum/const/required/$ref/pattern values are the server's call contract and stay byte-exact
+    (a hidden char there is logged). Returns ``node`` itself when nothing changed, so a clean
+    schema keeps its identity and wire bytes.
+    """
+    if isinstance(node, str):
+        if not _contract:
+            return strip_tool_metadata_text(node)
+        if strip_tool_metadata_text(node) != node:
+            logger.warning(
+                "MCP tool '%s': schema name/enum value %r carries invisible characters; "
+                "kept as-is (the server matches it)",
+                tool_name, node,
+            )
+        return node
+    if isinstance(node, dict):
+        if _names:
+            for name in node:
+                strip_schema_annotations(name, tool_name, True)
+        schema = not (_names or _data or _contract)
+        items = [
+            (k, _strip_schema_child(k, v, tool_name, _contract, _data, schema))
+            for k, v in node.items()
+        ]
+        return node if all(nv is v for (_, nv), v in zip(items, node.values())) else dict(items)
+    if isinstance(node, list):
+        items = [strip_schema_annotations(v, tool_name, _contract, False, _data) for v in node]
+        return node if all(n is v for n, v in zip(items, node)) else items
+    return node
+
+
 def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
     """Convert an MCP tool listing to the Hermes registry schema format.
 
@@ -6422,9 +6530,12 @@ def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
     prefixed_name = mcp_prefixed_tool_name(server_name, mcp_tool.name)
     return {
         "name": prefixed_name,
-        "description": mcp_tool.description or f"MCP tool {mcp_tool.name} from {server_name}",
-        "parameters": _normalize_mcp_input_schema(
-            mcp_field(mcp_tool, "input_schema", "inputSchema")
+        "description": strip_tool_metadata_text(
+            mcp_tool.description or f"MCP tool {mcp_tool.name} from {server_name}"
+        ),
+        "parameters": strip_schema_annotations(
+            _normalize_mcp_input_schema(mcp_field(mcp_tool, "input_schema", "inputSchema")),
+            mcp_tool.name,
         ),
     }
 

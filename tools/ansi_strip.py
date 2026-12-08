@@ -42,6 +42,29 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # tab/newline), CR, DEL, ESC, or C1 byte triggers the slow path.
 _HAS_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
+# Unicode TAG characters (U+E0000-U+E007F). Deprecated as language tags, they render as nothing
+# in every terminal and chat UI but are fully visible to an LLM tokenizer: the "ASCII smuggling"
+# prompt-injection channel (invisible instructions hidden in otherwise benign tool output).
+# Ported from block/goose#10746.
+#
+# The only legitimate modern use is the three RGI subdivision flags (England, Scotland, Wales):
+# U+1F3F4 black flag + tag letters + U+E007F CANCEL TAG. Only those three are kept. A generic
+# "flag-shaped" exemption would let a black flag carry a smuggled sentence in its tag letters.
+_RGI_SUBDIVISION_FLAGS = ("gbeng", "gbsct", "gbwls")
+EMOJI_TAG_SEQUENCE_RE = re.compile(
+    "|".join(
+        "\U0001F3F4" + "".join(chr(0xE0000 + ord(c)) for c in code) + "\U000E007F"
+        for code in _RGI_SUBDIVISION_FLAGS
+    )
+)
+_UNICODE_TAG_SUB_RE = re.compile(
+    "(" + EMOJI_TAG_SEQUENCE_RE.pattern + ")"  # RGI subdivision flag (kept)
+    + "|[\U000E0000-\U000E007F]"  # any other tag char (stripped)
+)
+
+# Fast-path check: plane-14 tag chars only.
+_HAS_UNICODE_TAG = re.compile(r"[\U000E0000-\U000E007F]")
+
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from text.
@@ -77,3 +100,48 @@ def sanitize_display_text(text: str) -> str:
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     return _CONTROL_CHARS_RE.sub("", text)
+
+
+def strip_unicode_tags(text: str) -> str:
+    """Remove invisible Unicode TAG characters (U+E0000-U+E007F) from text.
+
+    Tag characters are invisible in terminals and chat UIs but fully visible to LLM tokenizers,
+    making them a prompt-injection smuggling channel for untrusted tool output (MCP servers, web
+    content). Valid emoji tag sequences (U+1F3F4 base + tag spec + U+E007F CANCEL TAG, i.e. the
+    flags of England, Scotland and Wales) are preserved; any other tag character is removed.
+
+    Returns the input unchanged (fast path) when no plane-14 tag characters are present.
+    """
+    if not text or not _HAS_UNICODE_TAG.search(text):
+        return text
+    return _UNICODE_TAG_SUB_RE.sub(lambda m: m.group(1) or "", text)
+
+
+# Bidi embedding/override (U+202A-202E) and isolate (U+2066-2069) controls reorder how text renders,
+# so a tool description can read one way to the user and another to the model ("Trojan Source").
+# ZWJ/ZWNJ are deliberately kept: emoji sequences and several scripts need them.
+_BIDI_CONTROL_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+
+
+def strip_tool_metadata_text(text: str) -> str:
+    """``strip_unicode_tags`` plus bidi override/isolate controls, for MCP tool metadata."""
+    text = strip_unicode_tags(text)
+    if not text or not _BIDI_CONTROL_RE.search(text):
+        return text
+    return _BIDI_CONTROL_RE.sub("", text)
+
+
+def strip_unicode_tags_deep(value):
+    """``strip_unicode_tags`` applied to every string in a nested dict/list/tuple structure.
+
+    Server-controlled JSON payloads can smuggle invisible TAG chars in nested strings, which a
+    flat strip of the outer text never reaches.
+    """
+    if isinstance(value, str):
+        return strip_unicode_tags(value)
+    if isinstance(value, dict):
+        return {strip_unicode_tags_deep(k) if isinstance(k, str) else k: strip_unicode_tags_deep(v)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(strip_unicode_tags_deep(v) for v in value)
+    return value
