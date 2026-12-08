@@ -5025,7 +5025,9 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
         # the gateway and agent modules, then building the gateway — up to the
         # first line it logs.
         _boot_mark("pre_start")
-        success = asyncio.run(start_gateway(replace=replace, verbosity=verbosity))
+        from gateway.run_exit_backstop import exit_after_teardown
+
+        success = asyncio.run(exit_after_teardown(start_gateway, replace=replace, verbosity=verbosity))
         _exit_diag("asyncio.run.returned", success=success)
     except KeyboardInterrupt:
         # On Windows-detached runs this shouldn't fire (we absorb SIGINT above),
