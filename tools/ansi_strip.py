@@ -47,12 +47,19 @@ _HAS_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # prompt-injection channel (invisible instructions hidden in otherwise benign tool output).
 # Ported from block/goose#10746.
 #
-# The only legitimate modern use is emoji tag sequences (Unicode TR51): a U+1F3F4 black-flag base
-# followed by tag spec characters and the U+E007F CANCEL TAG terminator (the flags of Scotland,
-# Wales and England). goose strips those too; we preserve them.
+# The only legitimate modern use is the three RGI subdivision flags (England, Scotland, Wales):
+# U+1F3F4 black flag + tag letters + U+E007F CANCEL TAG. Only those three are kept. A generic
+# "flag-shaped" exemption would let a black flag carry a smuggled sentence in its tag letters.
+_RGI_SUBDIVISION_FLAGS = ("gbeng", "gbsct", "gbwls")
+EMOJI_TAG_SEQUENCE_RE = re.compile(
+    "|".join(
+        "\U0001F3F4" + "".join(chr(0xE0000 + ord(c)) for c in code) + "\U000E007F"
+        for code in _RGI_SUBDIVISION_FLAGS
+    )
+)
 _UNICODE_TAG_SUB_RE = re.compile(
-    r"(\U0001F3F4[\U000E0020-\U000E007E]+\U000E007F)"  # valid emoji tag seq (kept)
-    r"|[\U000E0000-\U000E007F]"                        # any other tag char (stripped)
+    "(" + EMOJI_TAG_SEQUENCE_RE.pattern + ")"  # RGI subdivision flag (kept)
+    + "|[\U000E0000-\U000E007F]"  # any other tag char (stripped)
 )
 
 # Fast-path check: plane-14 tag chars only.
@@ -101,7 +108,7 @@ def strip_unicode_tags(text: str) -> str:
     Tag characters are invisible in terminals and chat UIs but fully visible to LLM tokenizers,
     making them a prompt-injection smuggling channel for untrusted tool output (MCP servers, web
     content). Valid emoji tag sequences (U+1F3F4 base + tag spec + U+E007F CANCEL TAG, i.e. the
-    regional flags of Scotland and Wales) are preserved.
+    flags of England, Scotland and Wales) are preserved; any other tag character is removed.
 
     Returns the input unchanged (fast path) when no plane-14 tag characters are present.
     """

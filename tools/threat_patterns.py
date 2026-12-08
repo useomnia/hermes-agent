@@ -46,6 +46,8 @@ import re
 import unicodedata
 from typing import List, Optional, Tuple
 
+from tools.ansi_strip import EMOJI_TAG_SEQUENCE_RE
+
 # Size of one scan window.  Context/tool-result strings can be arbitrarily
 # large and the scanners are advisory guards, so each regex runs over bounded
 # chunks of this size to keep worst-case runtime predictable.  The WHOLE input
@@ -165,17 +167,8 @@ INVISIBLE_CHARS = frozenset({
     '\u2069',  # pop directional isolate
 }) | frozenset(map(chr, range(0xE0000, 0xE0080)))  # Unicode TAG characters
 
-# The RGI subdivision flags (England, Scotland, Wales: U+1F3F4 + tag letters +
-# CANCEL TAG) are the one legitimate use of TAG chars.  Only those three are
-# exempt: a generic "flag-shaped" exemption would let a run of fake flags carry
-# a smuggled sentence a few tag letters at a time.
-_RGI_SUBDIVISION_FLAGS = ("gbeng", "gbsct", "gbwls")
-EMOJI_TAG_SEQUENCE_RE = re.compile(
-    "|".join(
-        "\U0001F3F4" + "".join(chr(0xE0000 + ord(c)) for c in code) + "\U000E007F"
-        for code in _RGI_SUBDIVISION_FLAGS
-    )
-)
+# The RGI subdivision flags (England, Scotland, Wales) are the one legitimate
+# use of TAG chars; ``EMOJI_TAG_SEQUENCE_RE`` matches only those three.
 
 
 # Compiled pattern sets, indexed by scope.  Compiled once at import time;
