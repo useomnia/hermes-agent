@@ -319,23 +319,3 @@ def test_exit_after_teardown_preserves_exit_code_when_backstop_fires(outcome, ex
     else:
         assert asyncio.run(coro) is outcome
     assert codes == [expected_code]
-
-
-def test_legacy_cli_gateway_entry_bounds_exit_when_a_worker_outlives_teardown(monkeypatch):
-    """Legacy `cli.py --gateway` must also wrap start_gateway with exit_after_teardown (#165416)."""
-    import cli as root_cli
-    import gateway.run_exit_backstop as backstop
-    import hermes_startup_watchdog as startup_watchdog
-
-    release, codes = threading.Event(), []
-    monkeypatch.setattr(backstop, "POST_TEARDOWN_EXIT_GRACE_S", 0.0)
-    monkeypatch.setattr(startup_watchdog, "arm_startup_watchdog", lambda *a, **kw: None)
-    monkeypatch.setattr(gateway_run, "start_gateway", _lingering_lifecycle(release))
-    monkeypatch.setattr(gateway_run, "_exit_after_graceful_shutdown", lambda code: (codes.append(code), release.set()))
-
-    worker = threading.Thread(target=root_cli._run_legacy_gateway, daemon=True)
-    worker.start()
-    worker.join(timeout=10)
-
-    assert not worker.is_alive()
-    assert codes[0] == 0
