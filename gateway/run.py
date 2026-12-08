@@ -24972,7 +24972,9 @@ def main():
     # same os._exit backstop means EVERY exit path is wedge-proof, not just the
     # boolean-return ones.
     try:
-        success = asyncio.run(start_gateway(config))
+        # exit_after_teardown bounds asyncio.run's own cleanup (executor join) past teardown.
+        from gateway.run_exit_backstop import exit_after_teardown
+        success = asyncio.run(exit_after_teardown(start_gateway, config))
         exit_code = 0 if success else 1
     except SystemExit as e:
         # e.code may be None (→ 0), an int, or a str (→ 1, like CPython).

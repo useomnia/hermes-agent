@@ -4086,6 +4086,11 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         else env_float("HERMES_TOOL_ARG_STALL_TIMEOUT", 120.0)
     )
 
+    # Same-attempt stale-kill count and the error that ends a call whose worker
+    # those kills could not unwind (the daemon worker is left behind, as /stop does).
+    _stale_kills = {"attempt": 0, "count": 0}
+    _abandon_error = None
+
     t = threading.Thread(target=_call, daemon=True)
     t.start()
     _last_heartbeat = time.time()
@@ -4212,6 +4217,32 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             # the inner thread processes the closure.
             last_chunk_time["t"] = time.time()
             tool_arg_progress.update(t=None, runaway=None)
+            # Consecutive kills of the SAME dispatched attempt mean the worker is
+            # parked where the socket shutdown cannot reach it (connect, TLS, DNS).
+            # A worker that unwinds starts a new attempt, so its count restarts at 1.
+            with stream_attempt_lock:
+                _killed_attempt = int(stream_attempt_state["current"])
+            if _killed_attempt and _killed_attempt == _stale_kills["attempt"]:
+                _stale_kills["count"] += 1
+            else:
+                _stale_kills.update(attempt=_killed_attempt, count=1)
+            if (
+                _stale_kills["count"] > 1
+                and _stale_kills["count"] >= env_int("HERMES_STREAM_STALE_ABANDON_KILLS", 3)
+            ):
+                logger.error(
+                    "Streaming worker did not unwind after %d stale kills of attempt %s "
+                    "(%.0fs since last chunk); abandoning the request. model=%s",
+                    _stale_kills["count"], _killed_attempt, _stale_elapsed,
+                    api_kwargs.get("model", "unknown"),
+                )
+                _request_cancelled["value"] = True
+                _abandon_error = TimeoutError(
+                    "Provider stream stalled: no chunks and the request worker did not "
+                    f"unwind after {_stale_kills['count']} stale-stream kills; "
+                    "request abandoned."
+                )
+                break
             agent._emit_wait_notice(
                 f"⚠ no output from provider for {int(_stale_elapsed)}s — "
                 f"reconnecting..."
@@ -4246,6 +4277,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     # flag here so /stop is not silently swallowed.  (#59999 area)
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
+    if _abandon_error is not None:  # the abandoned worker may still write into ``result``
+        result["response"] = None
+        result["error"] = _abandon_error
     if result["error"] is not None:
         if deltas_were_sent["yes"]:
             # Streaming failed AFTER some tokens were already delivered to

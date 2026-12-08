@@ -24,6 +24,13 @@ def _install_fake_gateway_run(monkeypatch, start_gateway):
 
     setattr(module, "_exit_after_graceful_shutdown", _exit_after_graceful_shutdown)
     monkeypatch.setitem(sys.modules, "gateway.run", module)
+    # Fakes here record the call at invocation time and never await the coroutine;
+    # keep that by calling the stub directly instead of through exit_after_teardown.
+    import gateway.run_exit_backstop as _backstop
+
+    monkeypatch.setattr(
+        _backstop, "exit_after_teardown", lambda start, *a, **k: start(*a, **k)
+    )
     # ``run_gateway()`` calls ``refresh_systemd_unit_if_needed()`` on every
     # invocation so that restart settings stay current after exit-code-75
     # respawns. That helper writes to ``Path.home() / ".config/systemd/user
