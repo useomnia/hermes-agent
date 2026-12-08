@@ -122,6 +122,7 @@ _CRON_EXFIL_COMMAND_PATTERNS = [
 # (invisible math operators) and U+2066-U+2069 (directional isolates) are real
 # attack tools and were missing from the cron-local set. Importing the canonical
 # set keeps the cron tripwire and the install scanner from drifting apart.
+from tools.threat_patterns import EMOJI_TAG_SEQUENCE_RE as _EMOJI_TAG_SEQUENCE_RE
 from tools.threat_patterns import INVISIBLE_CHARS as _CRON_INVISIBLE_CHARS
 
 # U+200D Zero-Width Joiner is also a legitimate, required part of many
@@ -199,7 +200,7 @@ def _check_invisible_unicode(prompt: str) -> str:
 
 def _strip_invisible_unicode(prompt: str) -> tuple[str, list[str]]:
     """Strip invisible-unicode characters from *prompt*, preserving the ZWJ
-    that lives inside legitimate emoji sequences.
+    that lives inside legitimate emoji sequences and subdivision-flag tags.
 
     Returns ``(cleaned_prompt, removed_codepoints)`` where ``removed_codepoints``
     is the sorted list of ``U+XXXX`` labels that were stripped (empty when the
@@ -215,7 +216,12 @@ def _strip_invisible_unicode(prompt: str) -> tuple[str, list[str]]:
     # original string and only drop chars that are NOT part of an emoji cluster.
     removed: set[str] = set()
     cleaned: list[str] = []
+    # The three RGI subdivision flags (England, Scotland, Wales) are legitimate TAG chars: keep them.
+    flag_tags = {i for m in _EMOJI_TAG_SEQUENCE_RE.finditer(prompt) for i in range(m.start() + 1, m.end())}
     for idx, ch in enumerate(prompt):
+        if idx in flag_tags:
+            cleaned.append(ch)
+            continue
         if ch in _CRON_INVISIBLE_CHARS:
             if ch == '\u200d' and _zwj_has_emoji_neighbour(prompt, idx):
                 cleaned.append(ch)  # legitimate emoji joiner — keep
