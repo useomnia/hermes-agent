@@ -189,9 +189,12 @@ def _strip_cron_safe_constructs(prompt: str) -> str:
 
 def _check_invisible_unicode(prompt: str) -> str:
     """Return an error string if the prompt contains invisible-unicode
-    injection markers (ZWJ inside legitimate emoji sequences is allowed).
+    injection markers (ZWJ inside legitimate emoji sequences and the TAG
+    characters of the three RGI subdivision flags are allowed).
     """
-    prompt_for_invisible_scan = _strip_legitimate_emoji_zwj(prompt)
+    prompt_for_invisible_scan = _EMOJI_TAG_SEQUENCE_RE.sub(
+        lambda m: " " * len(m[0]), _strip_legitimate_emoji_zwj(prompt)
+    )
     for char in _CRON_INVISIBLE_CHARS:
         if char in prompt_for_invisible_scan:
             return f"Blocked: prompt contains invisible unicode U+{ord(char):04X} (possible injection)."
