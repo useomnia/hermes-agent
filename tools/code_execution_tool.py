@@ -1354,6 +1354,12 @@ def _rpc_poll_loop(
                     cwd="/",
                     timeout=10,
                 )
+                if read_result.get("returncode", 0) != 0:
+                    # A timed-out or failed read says nothing about the
+                    # request. Keep it for the next poll: deleting it would
+                    # leave the script waiting for a response that never comes.
+                    logger.debug("Could not read RPC request %s", req_file)
+                    continue
                 try:
                     request = json.loads(read_result.get("output", ""))
                 except (json.JSONDecodeError, ValueError):
