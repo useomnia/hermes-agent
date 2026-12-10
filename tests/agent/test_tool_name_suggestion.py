@@ -45,6 +45,12 @@ from tools.registry import registry
         ({"vision_analyze"}, {"vision_analyze", "video_analyze"}, "viseon_analyze", "vision_analyze"),
         ({"web_search"}, {"web_search"}, "wbe_search", "web_search"),
         ({"probe_ab", "probe_ac"}, {"probe_ab", "probe_ac"}, "probe_ad", None),
+        (
+            {"mcp__demo__getreport", "mcp__demo__getReport"},
+            {"mcp__demo__getreport", "mcp__demo__getReport"},
+            "mcp__demo__getReporr",
+            None,
+        ),
     ],
 )
 def test_unknown_tool_error_suggests_only_a_unique_available_match(
@@ -291,3 +297,19 @@ def test_anthropic_oauth_keeps_wire_name_when_offered_names_differ_only_by_case(
     result = _normalize_response_for_agent(agent, response)
 
     assert [call.name for call in result.tool_calls] == ["mcp__demo__GETREPORT"]
+
+
+def test_anthropic_oauth_ignores_duplicate_offered_names():
+    response = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="tool_use", id="cased", name="mcp__Read_File", input={}),
+        ],
+        stop_reason="tool_use",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=10),
+    )
+
+    result = AnthropicTransport().normalize_response(
+        response, strip_tool_prefix=True, tool_names=["read_file", "read_file"]
+    )
+
+    assert [call.name for call in result.tool_calls] == ["read_file"]

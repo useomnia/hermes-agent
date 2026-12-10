@@ -223,3 +223,7 @@ class TestRepairIsDeterministic:
             for seed in range(6)
         }
         assert results == {"report_export_tool"}
+
+    def test_case_repair_is_refused_when_two_tools_differ_only_by_case(self):
+        repair = self._repair_with({"mcp__demo__getreport", "mcp__demo__getReport"})
+        assert repair("mcp__demo__GETREPORT") is None

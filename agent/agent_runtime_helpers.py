@@ -2747,13 +2747,19 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
                 return s[: -len(suffix)].rstrip("_-")
         return None
 
+    def _unique(match: str) -> str | None:
+        # Case and separator repairs are ambiguous when two tools fold alike.
+        folded = _fold_tool_name(match)
+        siblings = [v for v in agent.valid_tool_names if _fold_tool_name(v) == folded]
+        return match if len(siblings) == 1 else None
+
     # Cheap fast-paths first — these cover the common case.
     lowered = tool_name.lower()
     if lowered in agent.valid_tool_names:
-        return lowered
+        return _unique(lowered)
     normalized = _fold_tool_name(tool_name)
     if normalized in agent.valid_tool_names:
-        return normalized
+        return _unique(normalized)
 
     # Build the full candidate set for class-like emissions.
     # Try the name as written first, then with one and two trailing tool
@@ -2763,7 +2769,7 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     for _ in range(3):
         matches = {form for form in forms if form in agent.valid_tool_names}
         if matches:
-            return matches.pop() if len(matches) == 1 else None
+            return _unique(matches.pop()) if len(matches) == 1 else None
         stripped = [s for s in map(_strip_tool_suffix, forms) if s]
         forms = [
             variant
@@ -2782,11 +2788,14 @@ def suggest_tool_name(
 
     cleaned = _fold_tool_name(_trim_tool_name(tool_name))
     candidates = available_names | registered_names
-    if cleaned in candidates:
+    # Compare folded spellings, so case variants of one name count as two
+    # candidates rather than one picked by case.
+    folded = {name: _fold_tool_name(name) for name in candidates}
+    if cleaned in folded.values():
         return None
 
     words = sorted(cleaned.split("_"))
-    reordered = [name for name in candidates if sorted(name.split("_")) == words]
+    reordered = [name for name in candidates if sorted(folded[name].split("_")) == words]
     if reordered:
         return (
             reordered[0]
@@ -2794,7 +2803,7 @@ def suggest_tool_name(
             else None
         )
 
-    one_edit = [name for name in candidates if _is_one_edit_apart(cleaned, name)]
+    one_edit = [name for name in candidates if _is_one_edit_apart(cleaned, folded[name])]
     if one_edit:
         return (
             one_edit[0]
@@ -2803,7 +2812,10 @@ def suggest_tool_name(
         )
 
     scored = sorted(
-        ((SequenceMatcher(None, cleaned, name).ratio(), name) for name in candidates),
+        (
+            (SequenceMatcher(None, cleaned, folded[name]).ratio(), name)
+            for name in candidates
+        ),
         reverse=True,
     )
     if not scored:
