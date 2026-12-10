@@ -27,11 +27,18 @@ def _unprefix_oauth_tool_name(name: str, offered_names: Collection[str]) -> str:
         if registry.get_entry(candidate):
             return candidate
     # Models sometimes change the case of a tool name (mcp__Read_File).
-    offered_by_case = {offered.lower(): offered for offered in offered_names}
+    # Two offered names that differ only by case are ambiguous: keep the wire
+    # name so dispatch refuses it rather than guessing.
+    offered_by_case: dict[str, list[str]] = {}
+    for offered in offered_names:
+        offered_by_case.setdefault(offered.lower(), []).append(offered)
     for candidate in candidates:
         folded = candidate.lower()
-        if folded in offered_by_case:
-            return offered_by_case[folded]
+        matches = offered_by_case.get(folded, [])
+        if len(matches) > 1:
+            return name
+        if matches:
+            return matches[0]
         if registry.get_entry(folded):
             return folded
     return name

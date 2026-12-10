@@ -40,6 +40,11 @@ from tools.registry import registry
             "mcp__omnia__creat_prompts",
             "mcp__omnia__create_prompts",
         ),
+        ({"browser_back", "browser_click"}, {"browser_back", "browser_click"}, "browser_bick", "browser_back"),
+        ({"web_search", "web_extract"}, {"web_search", "web_extract"}, "wex_search", "web_search"),
+        ({"vision_analyze"}, {"vision_analyze", "video_analyze"}, "viseon_analyze", "vision_analyze"),
+        ({"web_search"}, {"web_search"}, "wbe_search", "web_search"),
+        ({"probe_ab", "probe_ac"}, {"probe_ab", "probe_ac"}, "probe_ad", None),
     ],
 )
 def test_unknown_tool_error_suggests_only_a_unique_available_match(
@@ -261,3 +266,28 @@ def test_anthropic_oauth_restores_offered_name_with_changed_case(monkeypatch):
     result = _normalize_response_for_agent(agent, response)
 
     assert [call.name for call in result.tool_calls] == ["read_file"]
+
+
+def test_anthropic_oauth_keeps_wire_name_when_offered_names_differ_only_by_case(
+    monkeypatch,
+):
+    monkeypatch.setattr(registry, "get_entry", lambda name: None)
+    response = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                type="tool_use", id="cased", name="mcp__demo__GETREPORT", input={}
+            ),
+        ],
+        stop_reason="tool_use",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=10),
+    )
+    agent = SimpleNamespace(
+        api_mode="anthropic_messages",
+        _is_anthropic_oauth=True,
+        valid_tool_names={"mcp__demo__getReport", "mcp__demo__GetReport"},
+        _get_transport=AnthropicTransport,
+    )
+
+    result = _normalize_response_for_agent(agent, response)
+
+    assert [call.name for call in result.tool_calls] == ["mcp__demo__GETREPORT"]

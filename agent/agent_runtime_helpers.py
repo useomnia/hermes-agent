@@ -2706,6 +2706,27 @@ def _trim_tool_name(tool_name: str) -> str:
 _HINT_MIN_LEAD = 0.05
 
 
+def _is_one_edit_apart(a: str, b: str) -> bool:
+    """True when one insertion, deletion, substitution or swap turns a into b."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(diffs) == 1:
+            return True
+        return (
+            len(diffs) == 2
+            and diffs[1] == diffs[0] + 1
+            and a[diffs[0]] == b[diffs[1]]
+            and a[diffs[1]] == b[diffs[0]]
+        )
+    shorter, longer = (a, b) if len(a) < len(b) else (b, a)
+    i = 0
+    while i < len(shorter) and shorter[i] == longer[i]:
+        i += 1
+    return shorter[i:] == longer[i + 1 :]
+
+
 def _fold_tool_name(tool_name: str) -> str:
     return tool_name.lower().replace("-", "_").replace(" ", "_")
 
@@ -2770,6 +2791,14 @@ def suggest_tool_name(
         return (
             reordered[0]
             if len(reordered) == 1 and reordered[0] in available_names
+            else None
+        )
+
+    one_edit = [name for name in candidates if _is_one_edit_apart(cleaned, name)]
+    if one_edit:
+        return (
+            one_edit[0]
+            if len(one_edit) == 1 and one_edit[0] in available_names
             else None
         )
 
