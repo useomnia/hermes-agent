@@ -4,10 +4,29 @@ Delegates to the existing adapter functions in agent/anthropic_adapter.py.
 This transport owns format conversion and normalization — NOT client lifecycle.
 """
 
+from collections.abc import Collection
 from typing import Any, Dict, List, Optional
 
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse
+
+
+_MCP_PREFIX = "mcp__"
+
+
+def _unprefix_oauth_tool_name(name: str, offered_names: Collection[str]) -> str:
+    """Resolve the OAuth wire name against offered tools before the registry."""
+    from tools.registry import registry
+
+    bare = name[len(_MCP_PREFIX) :]
+    candidates = (name, f"mcp_{bare}", bare)
+    for candidate in candidates:
+        if candidate in offered_names:
+            return candidate
+    for candidate in candidates:
+        if registry.get_entry(candidate):
+            return candidate
+    return name
 
 
 class AnthropicTransport(ProviderTransport):
@@ -91,7 +110,7 @@ class AnthropicTransport(ProviderTransport):
         from agent.transports.types import ToolCall
 
         strip_tool_prefix = kwargs.get("strip_tool_prefix", False)
-        _MCP_PREFIX = "mcp__"
+        offered_names = kwargs.get("tool_names") or ()
 
         text_parts = []
         reasoning_parts = []
@@ -135,25 +154,7 @@ class AnthropicTransport(ProviderTransport):
             elif block.type == "tool_use":
                 name = block.name
                 if strip_tool_prefix and name.startswith(_MCP_PREFIX):
-                    # On the OAuth wire every tool carries a double-underscore
-                    # ``mcp__`` prefix (added in build_anthropic_kwargs to avoid
-                    # Anthropic's single-underscore third-party classifier).
-                    # Reverse it back to the name the registry/dispatcher knows.
-                    # Two original forms map onto the same ``mcp__`` wire name:
-                    #   ``mcp__read_file``       <- bare native tool ``read_file``
-                    #   ``mcp__linear_get_issue`` <- MCP server tool
-                    #                                ``mcp_linear_get_issue``
-                    # Resolve by registry lookup, preferring whichever original
-                    # is actually registered; never rewrite a name the LLM used
-                    # that already resolves natively. GH-25255.
-                    from tools.registry import registry as _tool_registry
-                    if not _tool_registry.get_entry(name):
-                        bare = name[len(_MCP_PREFIX):]            # read_file
-                        single = "mcp_" + bare                    # mcp_read_file / mcp_linear_get_issue
-                        if _tool_registry.get_entry(single):
-                            name = single
-                        elif _tool_registry.get_entry(bare):
-                            name = bare
+                    name = _unprefix_oauth_tool_name(name, offered_names)
                 tool_calls.append(
                     ToolCall(
                         id=block.id,

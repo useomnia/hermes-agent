@@ -763,7 +763,18 @@ _CONTENT_POLICY_RECOVERY_HINT = (
 )
 
 
-def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
+def _normalize_response_for_agent(agent, response):
+    transport = agent._get_transport()
+    if agent.api_mode == "anthropic_messages":
+        return transport.normalize_response(
+            response,
+            strip_tool_prefix=agent._is_anthropic_oauth,
+            tool_names=agent.valid_tool_names,
+        )
+    return transport.normalize_response(response)
+
+
+def _invalid_tool_name_error_content(name: str, valid_tool_names: set[str]) -> str:
     """Error-result content for a tool call whose name isn't a real tool.
 
     A blank/whitespace-only name is not a typo the model can fuzzy-correct
@@ -775,8 +786,8 @@ def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
     Dumping the full tool catalog in that case feeds the priming loop more
     names to mimic and inflates context 3-4x across retries, so send a terse
     error that tells the model in-context tool-call syntax is DATA, not a
-    call to make. A genuinely-wrong-but-nonempty name (an actual typo) still
-    gets the catalog so the model can self-correct.
+    call to make. A nonempty unknown name gets the catalog and, when there
+    is one closest available match, a hint so the model can self-correct.
     """
     if not (name or "").strip():
         return (
@@ -787,8 +798,15 @@ def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
             "tool, use a valid name from your tool list; "
             "otherwise reply in plain text."
         )
+    from agent.agent_runtime_helpers import suggest_tool_name
+    from tools.registry import registry
+
     available = ", ".join(sorted(valid_tool_names))
-    return f"Tool '{name}' does not exist. Available tools: {available}"
+    suggestion = suggest_tool_name(
+        name, valid_tool_names, set(registry.get_all_tool_names())
+    )
+    hint = f" Did you mean `{suggestion}`?" if suggestion else ""
+    return f"Tool '{name}' does not exist.{hint} Available tools: {available}"
 
 
 def _emit_unexecuted_tool_call_callbacks(agent, tc, error_content: str) -> None:
@@ -2802,14 +2820,10 @@ def run_conversation(
                 # exception-based ``content_policy_blocked`` recovery: try a
                 # configured fallback once, otherwise return the refusal.
                 if finish_reason == "content_filter":
-                    _refusal_transport = agent._get_transport()
-                    if agent.api_mode == "anthropic_messages":
-                        _refusal_result = _refusal_transport.normalize_response(
-                            response, strip_tool_prefix=agent._is_anthropic_oauth
-                        )
-                    else:
-                        _refusal_result = _refusal_transport.normalize_response(response)
-                    _refusal_text = (getattr(_refusal_result, "content", None) or "").strip()
+                    _refusal_result = _normalize_response_for_agent(agent, response)
+                    _refusal_text = (
+                        getattr(_refusal_result, "content", None) or ""
+                    ).strip()
                     # Some refusals carry the explanation only in the reasoning
                     # channel; fall back to it so the user sees *something*.
                     if not _refusal_text:
@@ -2910,15 +2924,7 @@ def run_conversation(
                     # adapter the agent loop already relies on so the rebuilt
                     # interim assistant message is byte-identical to what
                     # would have been appended in the non-truncated path.
-                    _trunc_msg = None
-                    _trunc_transport = agent._get_transport()
-                    if agent.api_mode == "anthropic_messages":
-                        _trunc_result = _trunc_transport.normalize_response(
-                            response, strip_tool_prefix=agent._is_anthropic_oauth
-                        )
-                    else:
-                        _trunc_result = _trunc_transport.normalize_response(response)
-                    _trunc_msg = _trunc_result
+                    _trunc_msg = _normalize_response_for_agent(agent, response)
 
                     _trunc_content = getattr(_trunc_msg, "content", None) if _trunc_msg else None
                     _trunc_has_tool_calls = bool(getattr(_trunc_msg, "tool_calls", None)) if _trunc_msg else False
@@ -5629,11 +5635,7 @@ def run_conversation(
             break
 
         try:
-            _transport = agent._get_transport()
-            _normalize_kwargs = {}
-            if agent.api_mode == "anthropic_messages":
-                _normalize_kwargs["strip_tool_prefix"] = agent._is_anthropic_oauth
-            normalized = _transport.normalize_response(response, **_normalize_kwargs)
+            normalized = _normalize_response_for_agent(agent, response)
             assistant_message = normalized
             finish_reason = normalized.finish_reason
             

@@ -6,8 +6,7 @@ class-like tool-call names (``TodoTool_tool``, ``Patch_tool``,
 "Unknown tool" even though the target tool was registered under a
 snake_case name. The repair routine now normalizes CamelCase,
 strips trailing ``_tool`` / ``-tool`` / ``tool`` suffixes (up to
-twice to handle double-tacked suffixes like ``TodoTool_tool``), and
-falls back to fuzzy match.
+twice to handle double-tacked suffixes like ``TodoTool_tool``).
 """
 from __future__ import annotations
 
@@ -59,9 +58,8 @@ class TestExistingBehaviorStillWorks:
     def test_space_to_underscore(self, repair):
         assert repair("write file") == "write_file"
 
-    def test_fuzzy_near_miss(self, repair):
-        # One-character typo — fuzzy match at 0.7 cutoff
-        assert repair("terminall") == "terminal"
+    def test_fuzzy_near_miss_is_not_repaired(self, repair):
+        assert repair("terminall") is None
 
     def test_unknown_returns_none(self, repair):
         assert repair("xyz_no_such_tool") is None
@@ -115,7 +113,6 @@ class TestEdgeCases:
         assert repair(None) is None
 
     def test_very_long_name_does_not_match_by_accident(self, repair):
-        # Fuzzy match should not claim a tool for something obviously unrelated.
         assert repair("ThisIsNotRemotelyARealToolName_tool") is None
 
 
@@ -180,9 +177,8 @@ class TestVolcEngineXmlPollution:
         polluted = 'no_such_tool" parameter="x" string="true'
         assert repair(polluted) is None
 
-    def test_leading_quote_falls_through_to_fuzzy_match(self, repair):
-        # Sanitizer only trims when the XML char is at idx > 0 — a
-        # name that *starts* with a quote is left untouched so the
-        # rest of the pipeline (fuzzy match at 0.7 cutoff) can still
-        # recover the obvious target.
+    def test_wrapping_quotes_are_trimmed(self, repair):
         assert repair('"terminal"') == "terminal"
+
+    def test_quoted_near_miss_is_not_repaired(self, repair):
+        assert repair('"terminall"') is None
