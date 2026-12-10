@@ -2693,56 +2693,49 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
 
 
 
+def _trim_tool_name(tool_name: str) -> str:
+    """Trim surrounding quotes and leaked XML attributes, preserving spaces."""
+    tool_name = tool_name.lstrip("\"'")
+    for separator in ('"', "'", "<", ">"):
+        index = tool_name.find(separator)
+        if index > 0:
+            tool_name = tool_name[:index]
+    return tool_name
+
+
+_HINT_MIN_LEAD = 0.05
+
+
+def _is_one_edit_apart(a: str, b: str) -> bool:
+    """True when one insertion, deletion, substitution or swap turns a into b."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(diffs) == 1:
+            return True
+        return (
+            len(diffs) == 2
+            and diffs[1] == diffs[0] + 1
+            and a[diffs[0]] == b[diffs[1]]
+            and a[diffs[1]] == b[diffs[0]]
+        )
+    shorter, longer = (a, b) if len(a) < len(b) else (b, a)
+    i = 0
+    while i < len(shorter) and shorter[i] == longer[i]:
+        i += 1
+    return shorter[i:] == longer[i + 1 :]
+
+
+def _fold_tool_name(tool_name: str) -> str:
+    return tool_name.lower().replace("-", "_").replace(" ", "_")
+
+
 def repair_tool_call(agent, tool_name: str) -> str | None:
-    """Attempt to repair a mismatched tool name before aborting.
-
-    Models sometimes emit variants of a tool name that differ only
-    in casing, separators, or class-like suffixes. Normalize
-    aggressively before falling back to fuzzy match:
-
-    1. Lowercase direct match.
-    2. Lowercase + hyphens/spaces -> underscores.
-    3. CamelCase -> snake_case (TodoTool -> todo_tool).
-    4. Strip trailing ``_tool`` / ``-tool`` / ``tool`` suffix that
-       Claude-style models sometimes tack on (TodoTool_tool ->
-       TodoTool -> Todo -> todo). Applied twice so double-tacked
-       suffixes like ``TodoTool_tool`` reduce all the way.
-    5. Fuzzy match (difflib, cutoff=0.7).
-
-    See #14784 for the original reports (TodoTool_tool, Patch_tool,
-    BrowserClick_tool were all returning "Unknown tool" before).
-
-    Returns the repaired name if found in valid_tool_names, else None.
-    """
-    import re
-    from difflib import get_close_matches
-
+    """Resolve spelling variants of an available tool by deterministic rules."""
+    tool_name = _trim_tool_name(tool_name or "")
     if not tool_name:
         return None
-
-    # VolcEngine api/plan workaround (issue #33007): the endpoint's
-    # protocol-translation layer occasionally leaks raw XML attribute
-    # fragments into tool_use.name, e.g.
-    #   `terminal" parameter="command" string="true`
-    #   `execute_code" parameter="code" string="true`
-    #   `session_search" parameter="session_id" string="true`
-    # We trim at the first unambiguous XML/quote character so the rest
-    # of the repair pipeline (lowercase / snake_case / fuzzy match)
-    # can resolve the cleaned name to a real tool.
-    #
-    # Crucially we DO NOT split on whitespace: legitimate inputs like
-    # "write file" must keep flowing through ``_norm`` -> ``write_file``
-    # (covered by test_space_to_underscore in
-    # tests/run_agent/test_repair_tool_call_name.py).
-    for _xml_sep in ('"', "'", "<", ">"):
-        _idx = tool_name.find(_xml_sep)
-        if _idx > 0:
-            tool_name = tool_name[:_idx]
-    if not tool_name:
-        return None
-
-    def _norm(s: str) -> str:
-        return s.lower().replace("-", "_").replace(" ", "_")
 
     def _camel_snake(s: str) -> str:
         return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
@@ -2754,38 +2747,86 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
                 return s[: -len(suffix)].rstrip("_-")
         return None
 
+    def _unique(match: str) -> str | None:
+        # Case and separator repairs are ambiguous when two tools fold alike.
+        folded = _fold_tool_name(match)
+        siblings = [v for v in agent.valid_tool_names if _fold_tool_name(v) == folded]
+        return match if len(siblings) == 1 else None
+
     # Cheap fast-paths first — these cover the common case.
     lowered = tool_name.lower()
     if lowered in agent.valid_tool_names:
-        return lowered
-    normalized = _norm(tool_name)
+        return _unique(lowered)
+    normalized = _fold_tool_name(tool_name)
     if normalized in agent.valid_tool_names:
-        return normalized
+        return _unique(normalized)
 
     # Build the full candidate set for class-like emissions.
-    cands: set[str] = {tool_name, lowered, normalized, _camel_snake(tool_name)}
-    # Strip trailing tool-suffix up to twice — TodoTool_tool needs it.
-    for _ in range(2):
-        extra: set[str] = set()
-        for c in cands:
-            stripped = _strip_tool_suffix(c)
-            if stripped:
-                extra.add(stripped)
-                extra.add(_norm(stripped))
-                extra.add(_camel_snake(stripped))
-        cands |= extra
-
-    for c in cands:
-        if c and c in agent.valid_tool_names:
-            return c
-
-    # Fuzzy match as last resort.
-    matches = get_close_matches(lowered, agent.valid_tool_names, n=1, cutoff=0.7)
-    if matches:
-        return matches[0]
+    # Try the name as written first, then with one and two trailing tool
+    # suffixes stripped (TodoTool_tool needs two). A closer form always wins,
+    # and two different tools matching at the same step is ambiguous.
+    forms = [tool_name, lowered, normalized, _camel_snake(tool_name)]
+    for _ in range(3):
+        matches = {form for form in forms if form in agent.valid_tool_names}
+        if matches:
+            return _unique(matches.pop()) if len(matches) == 1 else None
+        stripped = [s for s in map(_strip_tool_suffix, forms) if s]
+        forms = [
+            variant
+            for s in stripped
+            for variant in (s, _fold_tool_name(s), _camel_snake(s))
+        ]
 
     return None
 
+
+def suggest_tool_name(
+    tool_name: str, available_names: set[str], registered_names: set[str]
+) -> str | None:
+    """Find a unique available match for error text, including withheld tools in scoring."""
+    from difflib import SequenceMatcher
+
+    cleaned = _fold_tool_name(_trim_tool_name(tool_name))
+    candidates = available_names | registered_names
+    # Compare folded spellings, so case variants of one name count as two
+    # candidates rather than one picked by case.
+    folded = {name: _fold_tool_name(name) for name in candidates}
+    if cleaned in folded.values():
+        return None
+
+    words = sorted(cleaned.split("_"))
+    reordered = [name for name in candidates if sorted(folded[name].split("_")) == words]
+    if reordered:
+        return (
+            reordered[0]
+            if len(reordered) == 1 and reordered[0] in available_names
+            else None
+        )
+
+    one_edit = [name for name in candidates if _is_one_edit_apart(cleaned, folded[name])]
+    if one_edit:
+        return (
+            one_edit[0]
+            if len(one_edit) == 1 and one_edit[0] in available_names
+            else None
+        )
+
+    scored = sorted(
+        (
+            (SequenceMatcher(None, cleaned, folded[name]).ratio(), name)
+            for name in candidates
+        ),
+        reverse=True,
+    )
+    if not scored:
+        return None
+    score, name = scored[0]
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    # Names that share a long prefix (mcp_<server>_...) score close together
+    # even when the action differs, so a hint needs a clear lead.
+    if score < 0.7 or score - runner_up < _HINT_MIN_LEAD:
+        return None
+    return name if name in available_names else None
 
 
 def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

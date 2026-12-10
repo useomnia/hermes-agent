@@ -1230,13 +1230,19 @@ class TestStopRun:
         task_started = asyncio.Event()
         allow_task = asyncio.Event()
 
-        def _delayed_create_task(coro):
+        def _delayed_create_task(coro, **kwargs):
+            # The patch replaces asyncio.create_task process-wide, and aiohttp >= 3.14.4
+            # schedules its own client and connector tasks through it. Hold only the
+            # /v1/runs task; everything else runs unchanged.
+            if getattr(coro, "__name__", None) != "_run_and_close":
+                return original_create_task(coro, **kwargs)
+
             async def _delayed():
                 task_started.set()
                 await allow_task.wait()
                 return await coro
 
-            return original_create_task(_delayed())
+            return original_create_task(_delayed(), **kwargs)
 
         with patch("gateway.platforms.api_server.asyncio.create_task", side_effect=_delayed_create_task), \
              patch.object(adapter, "_create_agent") as mock_create:
