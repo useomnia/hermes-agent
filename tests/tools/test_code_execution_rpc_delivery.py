@@ -10,16 +10,21 @@ from tools.code_execution_tool import _rpc_poll_loop, _ship_file_to_remote
 
 
 class BoundedShell:
-    def __init__(self, *, publish_failures=0, unlink_failures=0, fail_chunks=False):
+    def __init__(self, *, publish_failures=0, unlink_failures=0, fail_chunks=False,
+                 read_timeouts=0):
         self.publish_failures = publish_failures
         self.unlink_failures = unlink_failures
         self.fail_chunks = fail_chunks
+        self.read_timeouts = read_timeouts
         self.largest_command = 0
 
     def execute(self, command, **kwargs):
         self.largest_command = max(self.largest_command, len(command))
         if len(command) > 100_000:
             raise ValueError("Toolbox command limit exceeded")
+        if command.startswith("cat ") and self.read_timeouts:
+            self.read_timeouts -= 1
+            return {"returncode": 124, "output": "\n[Command timed out after 10s]"}
         if command.startswith("mv ") and self.publish_failures:
             self.publish_failures -= 1
             raise OSError("publication unavailable")
@@ -83,6 +88,26 @@ def test_delivery_retry_never_reexecutes_the_tool(tmp_path, monkeypatch, fault):
     assert len(calls) == 1
     assert response == {"result": "complete"}
     assert not errors
+
+
+def test_timed_out_request_read_is_answered_on_a_later_poll(tmp_path, monkeypatch):
+    calls, response, errors = run_request(
+        tmp_path, monkeypatch, BoundedShell(read_timeouts=1), {"result": "complete"}
+    )
+    assert len(calls) == 1
+    assert response == {"result": "complete"}
+    assert errors == []
+
+
+def test_unparseable_request_is_removed_without_dispatch(tmp_path, monkeypatch):
+    request = tmp_path / "req_000001"
+    request.write_text("{not json")
+    calls = []
+    monkeypatch.setattr("model_tools.handle_function_call", lambda *a, **k: calls.append(a))
+    _rpc_poll_loop(BoundedShell(), str(tmp_path), "test", [], [0], 150,
+                   frozenset({"example"}), BoundedPoll(request), "test", [])
+    assert not request.exists()
+    assert calls == []
 
 
 def test_exhausted_delivery_returns_explicit_transport_failure(tmp_path, monkeypatch):
