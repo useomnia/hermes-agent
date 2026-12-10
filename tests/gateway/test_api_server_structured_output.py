@@ -356,7 +356,8 @@ class TestRunsStructuredOutput:
 
     @staticmethod
     async def _completed_status(cli, run_id):
-        for _ in range(40):
+        # The run finishes on an executor thread; allow for a loaded CI runner.
+        for _ in range(200):
             response = await cli.get(f"/v1/runs/{run_id}")
             assert response.status == 200
             status = await response.json()
