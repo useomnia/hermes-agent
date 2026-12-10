@@ -2703,6 +2703,9 @@ def _trim_tool_name(tool_name: str) -> str:
     return tool_name
 
 
+_HINT_MIN_LEAD = 0.05
+
+
 def _fold_tool_name(tool_name: str) -> str:
     return tool_name.lower().replace("-", "_").replace(" ", "_")
 
@@ -2732,21 +2735,20 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
         return normalized
 
     # Build the full candidate set for class-like emissions.
-    cands: set[str] = {tool_name, lowered, normalized, _camel_snake(tool_name)}
-    # Strip trailing tool-suffix up to twice — TodoTool_tool needs it.
-    for _ in range(2):
-        extra: set[str] = set()
-        for c in cands:
-            stripped = _strip_tool_suffix(c)
-            if stripped:
-                extra.add(stripped)
-                extra.add(_fold_tool_name(stripped))
-                extra.add(_camel_snake(stripped))
-        cands |= extra
-
-    for c in cands:
-        if c and c in agent.valid_tool_names:
-            return c
+    # Try the name as written first, then with one and two trailing tool
+    # suffixes stripped (TodoTool_tool needs two). A closer form always wins,
+    # and two different tools matching at the same step is ambiguous.
+    forms = [tool_name, lowered, normalized, _camel_snake(tool_name)]
+    for _ in range(3):
+        matches = {form for form in forms if form in agent.valid_tool_names}
+        if matches:
+            return matches.pop() if len(matches) == 1 else None
+        stripped = [s for s in map(_strip_tool_suffix, forms) if s]
+        forms = [
+            variant
+            for s in stripped
+            for variant in (s, _fold_tool_name(s), _camel_snake(s))
+        ]
 
     return None
 
@@ -2778,7 +2780,10 @@ def suggest_tool_name(
     if not scored:
         return None
     score, name = scored[0]
-    if score < 0.7 or (len(scored) > 1 and scored[1][0] == score):
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    # Names that share a long prefix (mcp_<server>_...) score close together
+    # even when the action differs, so a hint needs a clear lead.
+    if score < 0.7 or score - runner_up < _HINT_MIN_LEAD:
         return None
     return name if name in available_names else None
 

@@ -182,3 +182,44 @@ class TestVolcEngineXmlPollution:
 
     def test_quoted_near_miss_is_not_repaired(self, repair):
         assert repair('"terminall"') is None
+
+
+class TestRepairIsDeterministic:
+    """A repair must name one tool, the same one on every run."""
+
+    @staticmethod
+    def _repair_with(valid):
+        from run_agent import AIAgent
+
+        stub = SimpleNamespace(valid_tool_names=valid)
+        return AIAgent._repair_tool_call.__get__(stub, AIAgent)
+
+    def test_camel_case_name_wins_over_suffix_stripped_name(self):
+        repair = self._repair_with({"report_export_tool", "report_export"})
+        assert repair("ReportExportTool") == "report_export_tool"
+
+    def test_two_tools_matching_at_the_same_step_is_ambiguous(self):
+        repair = self._repair_with({"todo_tool", "todotool"})
+        assert repair("TodoTool_tool") is None
+
+    def test_repair_does_not_depend_on_hash_seed(self):
+        import subprocess
+        import sys
+
+        code = (
+            "from types import SimpleNamespace\n"
+            "from run_agent import AIAgent\n"
+            "stub = SimpleNamespace(valid_tool_names={'report_export_tool', 'report_export'})\n"
+            "print(AIAgent._repair_tool_call.__get__(stub, AIAgent)('ReportExportTool'))\n"
+        )
+        results = {
+            subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={**__import__("os").environ, "PYTHONHASHSEED": str(seed)},
+            ).stdout.strip()
+            for seed in range(6)
+        }
+        assert results == {"report_export_tool"}

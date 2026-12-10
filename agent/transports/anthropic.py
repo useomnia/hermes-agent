@@ -26,6 +26,14 @@ def _unprefix_oauth_tool_name(name: str, offered_names: Collection[str]) -> str:
     for candidate in candidates:
         if registry.get_entry(candidate):
             return candidate
+    # Models sometimes change the case of a tool name (mcp__Read_File).
+    offered_by_case = {offered.lower(): offered for offered in offered_names}
+    for candidate in candidates:
+        folded = candidate.lower()
+        if folded in offered_by_case:
+            return offered_by_case[folded]
+        if registry.get_entry(folded):
+            return folded
     return name
 
 

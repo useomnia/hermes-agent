@@ -28,6 +28,18 @@ from tools.registry import registry
         ({"probe"}, {"probe"}, "unrelated", None),
         ({"kanban_link"}, {"kanban_link", "kanban_list"}, "kanban_list", None),
         ({"kanban_link"}, {"kanban_link", "kanban_list"}, "kanban_lis", None),
+        (
+            {"mcp__omnia__create_prompts", "mcp__omnia__get_prompt"},
+            {"mcp__omnia__create_prompts", "mcp__omnia__get_prompt"},
+            "mcp__omnia__remove_prompt",
+            None,
+        ),
+        (
+            {"mcp__omnia__create_prompts", "mcp__omnia__get_prompt"},
+            {"mcp__omnia__create_prompts", "mcp__omnia__get_prompt"},
+            "mcp__omnia__creat_prompts",
+            "mcp__omnia__create_prompts",
+        ),
     ],
 )
 def test_unknown_tool_error_suggests_only_a_unique_available_match(
@@ -226,3 +238,26 @@ def test_anthropic_oauth_restores_offered_tool_search_name(monkeypatch):
     result = _normalize_response_for_agent(agent, response)
 
     assert [call.name for call in result.tool_calls] == ["tool_call", "mcp__tool_cal"]
+
+
+def test_anthropic_oauth_restores_offered_name_with_changed_case(monkeypatch):
+    monkeypatch.setattr(registry, "get_entry", lambda name: None)
+    response = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                type="tool_use", id="cased", name="mcp__Read_File", input={}
+            ),
+        ],
+        stop_reason="tool_use",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=10),
+    )
+    agent = SimpleNamespace(
+        api_mode="anthropic_messages",
+        _is_anthropic_oauth=True,
+        valid_tool_names={"read_file"},
+        _get_transport=AnthropicTransport,
+    )
+
+    result = _normalize_response_for_agent(agent, response)
+
+    assert [call.name for call in result.tool_calls] == ["read_file"]
