@@ -386,6 +386,26 @@ def test_prompt_index_re_read_is_one_attempt_without_recovery(connected, listing
     assert recoveries == ["skills/list", "skills/list"]
 
 
+def test_prompt_index_re_read_does_not_wait_for_a_reconnect(connected, listing_clock, monkeypatch):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    reconnects = []
+
+    def reconnect(server_name):
+        reconnects.append(server_name)
+        return core._servers.get(server_name)
+
+    monkeypatch.setattr(core, "_get_connected_server_for_call", reconnect)
+    listing_clock()
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    assert "connectors:linear" in build_skills_system_prompt()
+    assert reconnects == []
+
+    listing_clock()
+    assert "connectors:linear" in listed(skills_list())
+    assert reconnects == ["connectors"]
+
+
 def test_prompt_index_does_not_re_read_once_its_budget_is_spent(connected, listing_clock, monkeypatch):
     from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
 
