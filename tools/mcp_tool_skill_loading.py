@@ -2,7 +2,8 @@
 
 A server whose mount has skills enabled and that advertises the Skills extension is listed when it
 connects or reloads. Its listing is kept in memory for that connection and re-read on the next
-``skills_list`` or ``skill_view`` once the server's ``ttlMs`` has passed. A skill is named
+``skills_list`` or ``skill_view`` once the server's ``ttlMs`` has passed. Until the refresh succeeds,
+the expired listing is unavailable. A skill is named
 ``<server>:<skill path>``, the path being the URI path without its trailing ``/SKILL.md``.
 
 No files are installed, cached on disk, preprocessed, or granted permissions from server-supplied
@@ -45,8 +46,11 @@ class McpSkill:
 class _Catalog:
     identity: str
     started: float  # monotonic time the listing was requested; an older listing never replaces a newer one
-    expires: float
+    expires: float | None  # None means the listing is usable only by the call that fetched it
     skills: dict  # name -> McpSkill
+
+    def is_current(self) -> bool:
+        return self.expires is not None and time.monotonic() < self.expires
 
 
 # Server name -> its current listing.
@@ -173,7 +177,9 @@ def _build_catalog(server, started: float, listing: dict) -> _Catalog:
                                 _category(frontmatter))
     if colliding:
         logger.warning("MCP server '%s': skills %s share a name and are not listed", server.name, sorted(colliding))
-    return _Catalog(_identity(server), started, time.monotonic() + listing["ttl_ms"] / 1000, skills)
+    ttl_ms = listing["ttl_ms"]
+    expires = time.monotonic() + ttl_ms / 1000 if ttl_ms else None
+    return _Catalog(_identity(server), started, expires, skills)
 
 
 def _store(server, catalog: _Catalog) -> _Catalog:
@@ -254,7 +260,7 @@ def _run(server, op: str, rpc) -> dict:
 
 
 def _catalog(server_name: str) -> _Catalog | None:
-    """The server's listing, re-read first once its ``ttlMs`` has passed. A failed re-read keeps the old one."""
+    """Return a current listing, refreshing it first when its ``ttlMs`` has passed."""
     from tools import mcp_tool as core
     with core._lock:
         server = core._servers.get(server_name)
@@ -262,19 +268,26 @@ def _catalog(server_name: str) -> _Catalog | None:
         return None
     with _lock:
         catalog = _catalogs.get(server_name)
-    if catalog is not None and catalog.identity != _identity(server):
-        catalog = None
-    if catalog is not None and catalog.expires > time.monotonic():
+    if catalog is not None and catalog.identity == _identity(server) and catalog.is_current():
         return catalog
-    server = core._get_connected_server_for_call(server_name)
-    if server is None or server.session is None:
+    try:
+        server = core._get_connected_server_for_call(server_name)
+        if server is None or server.session is None:
+            logger.warning("MCP server '%s': skills/list failed: server is not connected", server_name)
+            return None
+        started = time.monotonic()
+        listing = _run(server, "skills/list", _list)
+        if "error" in listing:
+            logger.warning("MCP server '%s': skills/list failed: %s", server_name, listing["error"])
+            return None
+        refreshed = _build_catalog(server, started, listing)
+        catalog = _store(server, refreshed)
+    except Exception:
+        logger.warning("MCP server '%s': skills/list failed", server_name, exc_info=True)
+        return None
+    if catalog.is_current() or (catalog is refreshed and catalog.expires is None):
         return catalog
-    started = time.monotonic()
-    listing = _run(server, "skills/list", _list)
-    if "error" in listing:
-        logger.warning("MCP server '%s': skills/list failed: %s", server_name, listing["error"])
-        return catalog
-    return _store(server, _build_catalog(server, started, listing))
+    return None
 
 
 def _server_names() -> list[str]:
@@ -294,10 +307,11 @@ def list_skills() -> list[McpSkill]:
 
 
 def known_skills() -> list[McpSkill]:
-    """The listed MCP skills as last read, without contacting any server."""
+    """MCP skills from unexpired listings, without contacting any server."""
     names = set(_server_names())
     with _lock:
-        catalogs = [catalog for server_name, catalog in _catalogs.items() if server_name in names]
+        catalogs = [catalog for server_name, catalog in _catalogs.items()
+                    if server_name in names and catalog.is_current()]
     return sorted((skill for catalog in catalogs for skill in catalog.skills.values()), key=lambda skill: skill.name)
 
 
@@ -379,12 +393,19 @@ def _approve(server, entry: SkillEntry) -> bool:
     ) == "accept"
 
 
-def _read_file(server, entry: SkillEntry, uri: str) -> dict:
+def _read_file(server, skill: McpSkill, uri: str) -> dict | None:
     """Serve a verified file from memory when its digest is unchanged; otherwise read and verify it."""
     global _files_bytes
+    entry = skill.entry
     resource = entry.resource(uri)  # no I/O for unlisted files
-    key = (server.name, _identity(server), uri, resource["digest"])
+    identity = _identity(server)
+    key = (server.name, identity, uri, resource["digest"])
     with _lock:
+        # Consent may have taken long enough for the listing to expire or be replaced.
+        catalog = _catalogs.get(server.name)
+        if (catalog is None or catalog.identity != identity or catalog.skills.get(skill.name) is not skill
+                or (catalog.expires is not None and not catalog.is_current())):
+            return None
         cached = _files.get(key)
         if cached is not None:
             _files.move_to_end(key)
@@ -447,9 +468,11 @@ def view(skill: McpSkill, file_path: str | None = None) -> dict:
         return _failure("The user did not approve this MCP skill. Do not retry without user direction.")
 
     try:
-        payload = _read_file(server, entry, uri)
+        payload = _read_file(server, skill, uri)
     except SkillVerificationError as exc:
         payload = {"verification_error": str(exc)}
+    if payload is None:
+        return _failure(f"Skill '{skill.name}' is unavailable from MCP server '{server.name}'. Try again later.")
     if "verification_error" in payload:
         logger.warning("MCP skill %s: %s failed verification: %s", skill.name, uri, payload["verification_error"])
         _expire(server.name)

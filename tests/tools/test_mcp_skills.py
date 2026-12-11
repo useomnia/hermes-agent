@@ -41,6 +41,7 @@ class RemoteSession:
         self.calls = []
         self.pages = None
         self.ttl_ms = 0
+        self.fail_lists = None
         self.fail_reads = None
         self.publish()
 
@@ -53,6 +54,8 @@ class RemoteSession:
 
     async def send_request(self, request, result_type):
         self.calls.append((request.method, request.params))
+        if self.fail_lists:
+            raise self.fail_lists
         result = {"resultType": "complete", "ttlMs": self.ttl_ms, "cacheScope": "private"}
         if self.pages is not None:
             return {**result, **self.pages[len([c for c in self.calls if c[0] == "skills/list"]) - 1]}
@@ -258,6 +261,109 @@ def test_disabled_mcp_skill_is_neither_listed_nor_loaded(connected):
 
 
 # ttlMs and reloads
+
+
+@pytest.fixture
+def listing_clock(connected, monkeypatch):
+    server, _ = connected
+    clock = [loading.time.monotonic() + 1000]
+    monkeypatch.setattr(loading, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    server.session.ttl_ms = 60_000
+    discover(server)
+
+    def expire_listing():
+        clock[0] += 60
+
+    return expire_listing
+
+
+def test_expired_listing_is_absent_when_refresh_fails(connected, listing_clock, caplog):
+    from agent.prompt_builder import build_skills_system_prompt
+
+    server, _ = connected
+    assert "connectors:linear" in build_skills_system_prompt()
+    assert skill_view("connectors:linear")["content"] == TEXT
+    server.session.fail_lists = RuntimeError("listing unavailable")
+    listing_clock()
+
+    calls = len(server.session.calls)
+    assert "connectors:linear" not in build_skills_system_prompt()
+    assert len(server.session.calls) == calls
+    assert skills_list()["skills"] == []
+    assert "not found" in skill_view("connectors:linear")["error"]
+    assert methods(server)[calls:] == ["skills/list", "skills/list"]
+    assert "skills/list failed" in caplog.text
+
+    server.session.fail_lists = None
+    assert "connectors:linear" in listed(skills_list())
+    assert "connectors:linear" in build_skills_system_prompt()
+    assert skill_view("connectors:linear")["content"] == TEXT
+    assert methods(server).count("resources/read") == 1
+
+
+def test_expired_listing_is_absent_when_reconnect_raises(connected, listing_clock, monkeypatch, caplog):
+    def fail_reconnect(server_name):
+        raise RuntimeError("reconnect failed")
+
+    listing_clock()
+    monkeypatch.setattr(core, "_get_connected_server_for_call", fail_reconnect)
+    assert skills_list()["skills"] == []
+    assert "not found" in skill_view("connectors:linear")["error"]
+    assert "skills/list failed" in caplog.text
+
+
+@pytest.mark.parametrize("published", ["removed", "changed"])
+def test_cached_file_requires_the_refreshed_manifest(connected, listing_clock, published):
+    from agent.prompt_builder import build_skills_system_prompt
+
+    server, _ = connected
+    assert skill_view("connectors:linear")["content"] == TEXT
+    if published == "removed":
+        server.session.entries = server.session.entries[1:]
+    else:
+        server.session.files[URI] = TEXT + "\nUpdated instructions.\n"
+        server.session.publish()
+    listing_clock()
+
+    # skill_view triggers the refresh even when the file is already cached.
+    result = skill_view("connectors:linear")
+    if published == "removed":
+        assert "not found" in result["error"]
+        assert set(listed(skills_list())) == {"connectors:linear/issues"}
+        assert "connectors:linear:" not in build_skills_system_prompt()
+        assert methods(server).count("resources/read") == 1
+    else:
+        assert result["content"] == server.session.files[URI]
+        assert methods(server).count("resources/read") == 2
+    assert methods(server).count("skills/list") == 3
+
+
+def test_listing_expiring_during_consent_cannot_authorize_cached_bytes(connected, listing_clock):
+    server, consent = connected
+    assert skill_view("connectors:linear")["content"] == TEXT
+    loading.clear_session("skills-conversation")
+
+    def approve(*args, **kwargs):
+        listing_clock()
+        return "accept"
+
+    consent.side_effect = approve
+    result = skill_view("connectors:linear")
+    assert result["success"] is False
+    assert "content" not in result
+    assert methods(server).count("resources/read") == 1
+
+
+def test_zero_ttl_requires_a_listing_for_each_use(connected):
+    from agent.prompt_builder import build_skills_system_prompt
+
+    server, _ = connected
+    calls = len(server.session.calls)
+    assert "connectors:linear" in listed(skills_list())
+    assert "connectors:linear" not in build_skills_system_prompt()
+    assert skill_view("connectors:linear")["content"] == TEXT
+    assert skill_view("connectors:linear")["content"] == TEXT
+    assert methods(server)[calls:] == ["skills/list", "skills/list", "resources/read", "skills/list"]
 
 
 def test_listing_is_reused_inside_ttl_and_re_read_after_it(connected, monkeypatch):
@@ -585,6 +691,8 @@ def test_local_skill_declaring_the_mcp_name_is_ambiguous_too(connected):
 def test_prompt_index_lists_mcp_skills_from_memory_and_leaves_out_conflicts(connected):
     from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
     server, _ = connected
+    server.session.ttl_ms = 60_000
+    discover(server)
     clear_skills_system_prompt_cache(clear_snapshot=True)
     calls = len(server.session.calls)
     prompt = build_skills_system_prompt()
