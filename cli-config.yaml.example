@@ -1087,6 +1087,11 @@ platform_toolsets:
 #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/user"]
 #   notion:
 #     url: https://mcp.notion.com/mcp
+#   team_skills:
+#     url: https://skills.example.com/mcp
+#     tools:
+#       skills: true     # unset: follows resources; true lists this server's skills in skills_list even with resources: false
+#       resources: false # hides list_resources/read_resource; skills still need the server's resources capability
 #   github:
 #     command: npx
 #     args: ["-y", "@modelcontextprotocol/server-github"]

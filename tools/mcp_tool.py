@@ -2607,8 +2607,6 @@ class MCPServerTask:
         After the initial ``await`` (list_tools), all mutations are synchronous
         — atomic from the event loop's perspective.
         """
-        from tools.registry import registry
-
         if not self._advertises_tools():
             # A server that doesn't implement tools/* should never send
             # tools/list_changed, but guard anyway — calling tools/list
@@ -2625,28 +2623,11 @@ class MCPServerTask:
                     self.session.list_tools, "tools", self.name
                 )
 
-            # 2. Re-register with fresh tool list. Avoid nuke-and-repave for
-            # all names: live agent turns may already have tool-call IDs
-            # pointing at existing handler functions. Replacing entries
-            # in-place is enough for unchanged names and avoids transient
-            # "tool not connected" / stale-handler races during startup
-            # notifications. Tools absent from the fresh list are no longer
-            # callable, so remove only those stale registry entries first.
-            stale_tool_names = old_tool_names - {
-                mcp_prefixed_tool_name(self.name, tool.name)
-                for tool in new_mcp_tools
-            }
-            for tool_name in stale_tool_names:
-                registry.deregister(tool_name)
-                _forget_mcp_tool_server(tool_name)
-
-            # 3. Re-register with fresh tool list
+            # 2. Re-register with the fresh tool list.
             self._tools = new_mcp_tools
-            self._registered_tool_names = _register_server_tools(
-                self.name, self, self._config
-            )
+            self._sync_registered_tools()
 
-            # 5. Log what changed (user-visible notification)
+            # 3. Log what changed (user-visible notification)
             new_tool_names = set(self._registered_tool_names)
             added = new_tool_names - old_tool_names
             removed = old_tool_names - new_tool_names
@@ -2666,6 +2647,65 @@ class MCPServerTask:
                     "MCP server '%s': dynamically refreshed %d tool(s) (no changes)",
                     self.name, len(self._registered_tool_names),
                 )
+
+    def _sync_registered_tools(self) -> None:
+        """Register the current tools and utilities and drop the names that left.
+
+        Avoid nuke-and-repave for all names: live agent turns may already have
+        tool-call IDs pointing at existing handler functions. Replacing entries
+        in-place is enough for unchanged names and avoids transient "tool not
+        connected" / stale-handler races during startup notifications. Tools and
+        utilities absent from the fresh registration are no longer callable, so
+        only those registry entries are removed.
+        """
+        from tools.registry import registry
+
+        old_tool_names = set(self._registered_tool_names)
+        self._registered_tool_names = _register_server_tools(
+            self.name, self, self._config
+        )
+        for tool_name in old_tool_names - set(self._registered_tool_names):
+            registry.deregister(tool_name)
+            _forget_mcp_tool_server(tool_name)
+
+    async def _refresh_capabilities(self) -> None:
+        """Re-read the capabilities of a connection that negotiated ``server/discover``.
+
+        A stateless connection has no session pinning what the server
+        advertised, so a reload asks again instead of trusting the first answer.
+        A handshake connection keeps its capabilities for the session's life.
+        """
+        try:
+            discover_result_cls = getattr(_mcp_types(), "DiscoverResult", None)
+        except ImportError:
+            return
+        send_discover = getattr(self.session, "send_discover", None)
+        version = getattr(self.session, "protocol_version", None)
+        if (
+            discover_result_cls is None
+            or not isinstance(self.initialize_result, discover_result_cls)
+            or send_discover is None
+            or not version
+        ):
+            return
+        async with self._rpc_context():
+            result = discover_result_cls.model_validate(await send_discover(version))
+        self.session.adopt(result)
+        self.initialize_result = result
+
+    async def _reload_in_place(self) -> None:
+        """Refresh capabilities, tools, utilities and skills without closing the connection."""
+        await self._refresh_capabilities()
+        if self._advertises_tools():
+            await self._refresh_tools()
+        else:
+            async with self._refresh_lock:
+                self._tools = []
+                self._sync_registered_tools()
+        from tools import mcp_tool_skill_loading as skills
+
+        skills.forget_server(self.name)
+        await skills.discover(self)
 
     def _negotiated_stateless_http(self) -> bool:
         """True when this HTTP connection negotiated the 2026-07-28 stateless protocol.
@@ -3597,19 +3637,22 @@ class MCPServerTask:
         self._ping_unsupported = False
         if self.session is None:
             return
-        if not self._advertises_tools():
+        if self._advertises_tools():
+            async with self._rpc_context():
+                self._tools = await _paginate_full_list(
+                    self.session.list_tools, "tools", self.name
+                )
+        else:
             logger.info(
                 "MCP server '%s': does not advertise 'tools' capability — "
                 "skipping tools/list (prompts/resources remain available)",
                 self.name,
             )
             self._tools = []
-            self._register_discovered_tools_if_needed()
-            return
-        async with self._rpc_context():
-            self._tools = await _paginate_full_list(
-                self.session.list_tools, "tools", self.name
-            )
+        # Skills are listed by skills_list, not registered as tools.
+        from tools import mcp_tool_skill_loading as skills
+
+        await skills.discover(self)
         self._register_discovered_tools_if_needed()
 
     def _register_discovered_tools_if_needed(self) -> None:
@@ -4083,6 +4126,9 @@ class MCPServerTask:
         self._deregister_tools()
         self.session = None
         self._http_tool_call_guard = (None, None)
+        from tools.mcp_tool_skill_loading import forget_server
+
+        forget_server(self.name)
 
     def _deregister_tools(self) -> None:
         """Drop this server's tools from the global registry (idempotent).
@@ -6082,6 +6128,9 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
         uri = args.get("uri")
         if not uri:
             return tool_error("Missing required parameter 'uri'")
+        from tools.mcp_tool_skill_loading import resource_read_gate
+        if error := resource_read_gate(server_name, uri):
+            return error
 
         async def _call():
             _mark_server_call_started(server)
@@ -7453,7 +7502,7 @@ def _reload_mcp_server(name: str, config: Optional[dict], *, live: bool) -> str:
         server = _servers.get(name)
     if server is not None and config is not None and server._config == config and server.session:
         try:
-            _run_on_mcp_loop(server._refresh_tools, timeout=_MCP_RELOAD_SERVER_TIMEOUT_SECONDS)
+            _run_on_mcp_loop(server._reload_in_place, timeout=_MCP_RELOAD_SERVER_TIMEOUT_SECONDS)
             return "refreshed"
         except Exception:
             logger.warning("MCP server '%s': in-place refresh failed", name, exc_info=True)

@@ -813,12 +813,54 @@ def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(skills, key=lambda s: (s.get("category") or "", s["name"]))
 
 
+def _mcp_skills_module():
+    """The MCP skills module, once an MCP server has connected; None before that."""
+    import sys
+
+    return sys.modules.get("tools.mcp_tool_skill_loading")
+
+
+def _skill_roots() -> List[Path]:
+    from agent.skill_utils import get_external_skills_dirs
+
+    return [_skills_dir(), *get_external_skills_dirs()]
+
+
+def _mcp_skill_listing() -> List[Dict[str, Any]]:
+    """Skills served by connected MCP servers, in skills_list's entry shape.
+
+    Disabled names drop out as local ones do. A name that skill_view would also
+    resolve to a local or plugin skill stays listed with a conflict note, since
+    skill_view refuses it.
+    """
+    mcp_skills = _mcp_skills_module()
+    if mcp_skills is None:
+        return []
+    try:
+        disabled = _get_disabled_skill_names()
+        skills = [skill for skill in mcp_skills.list_skills() if skill.name not in disabled]
+        conflicts = mcp_skills.name_conflicts([skill.name for skill in skills], _skill_roots())
+    except Exception:
+        logger.warning("Could not list MCP skills", exc_info=True)
+        return []
+    listing = []
+    for skill in skills:
+        item = {"name": skill.name, "description": skill.description, "category": skill.category,
+                "server": skill.server}
+        if skill.name in conflicts:
+            item["conflict"] = ("A local or plugin skill has the same name, so skill_view refuses it "
+                                "until one of them is renamed.")
+        listing.append(item)
+    return listing
+
+
 def skills_list(category: str = None, task_id: str = None) -> str:
     """
     List all available skills (progressive disclosure tier 1 - minimal metadata).
 
     Returns only name + description to minimize token usage. Use skill_view() to
-    load full content, tags, related files, etc.
+    load full content, tags, related files, etc. Skills served by connected MCP
+    servers are listed alongside local ones as ``<server>:<skill path>``.
 
     Args:
         category: Optional category filter (e.g., "mlops")
@@ -829,28 +871,24 @@ def skills_list(category: str = None, task_id: str = None) -> str:
     """
     try:
         active_skills_dir = _skills_dir()
-        if not active_skills_dir.exists():
+        created = not active_skills_dir.exists()
+        if created:
             active_skills_dir.mkdir(parents=True, exist_ok=True)
-            return json.dumps(
-                {
-                    "success": True,
-                    "skills": [],
-                    "categories": [],
-                    "message": f"No skills found. Skills directory created at {display_hermes_home()}/skills/",
-                },
-                ensure_ascii=False,
-            )
 
-        # Find all skills
-        all_skills = _find_all_skills()
+        all_skills = ([] if created else _find_all_skills()) + _mcp_skill_listing()
 
         if not all_skills:
+            message = (
+                f"No skills found. Skills directory created at {display_hermes_home()}/skills/"
+                if created
+                else "No skills found in skills/ directory."
+            )
             return json.dumps(
                 {
                     "success": True,
                     "skills": [],
                     "categories": [],
-                    "message": "No skills found in skills/ directory.",
+                    "message": message,
                 },
                 ensure_ascii=False,
             )
@@ -1008,6 +1046,35 @@ def skill_view(
     return render_skill_result(payload)
 
 
+def _view_mcp_skill(name: str, file_path: str = None) -> Optional[str]:
+    """Load an MCP-served skill, or return None when no MCP server lists this name."""
+    mcp_skills = _mcp_skills_module()
+    if mcp_skills is None or ":" not in name:
+        return None
+    skill = mcp_skills.find(name)
+    if skill is None:
+        return None
+    if mcp_skills.name_conflicts([name], _skill_roots()):
+        logger.warning("Skill name '%s' matches MCP server '%s' and a local or plugin skill", name, skill.server)
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    f"Ambiguous skill name '{name}': it names a skill from MCP server "
+                    f"'{skill.server}' and a local or plugin skill. Refusing to guess."
+                ),
+                "hint": "Load a local skill by its categorized path (e.g. 'category/skill-name'), or rename one of them.",
+            },
+            ensure_ascii=False,
+        )
+    if _is_skill_disabled(name):
+        return json.dumps(
+            {"success": False, "error": f"Skill '{name}' is disabled. Enable it with `hermes skills`."},
+            ensure_ascii=False,
+        )
+    return json.dumps(mcp_skills.view(skill, file_path), ensure_ascii=False)
+
+
 def _deduplicate_same_root_skills(candidates, all_dirs):
     from agent.skill_catalog import deduplicate_same_root_skills
     return deduplicate_same_root_skills(candidates, all_dirs)
@@ -1024,7 +1091,8 @@ def _load_skill_content(
 
     Args:
         name: Name or path of the skill (e.g., "axolotl" or "03-fine-tuning/axolotl").
-            Qualified names like "plugin:skill" resolve to plugin-provided skills.
+            Qualified names like "plugin:skill" resolve to plugin-provided skills,
+            and "server:path" to a skill a connected MCP server lists.
         file_path: Optional path to a specific file within the skill (e.g., "references/api.md")
         task_id: Optional task identifier used to probe the active backend
         preprocess: Apply configured SKILL.md template and inline shell rendering
@@ -1049,6 +1117,10 @@ def _load_skill_content(
                 },
                 ensure_ascii=False,
             )
+
+        mcp_result = _view_mcp_skill(name, file_path)
+        if mcp_result is not None:
+            return mcp_result
 
         local_category_name: str | None = None
         # ── Qualified name dispatch (plugin skills) ──────────────────
