@@ -366,6 +366,32 @@ def test_zero_ttl_requires_a_listing_for_each_use(connected):
     assert methods(server)[calls:] == ["skills/list", "skills/list", "resources/read", "skills/list"]
 
 
+@pytest.mark.parametrize("published", ["unchanged", "changed", "removed"])
+def test_zero_ttl_load_checks_the_manifest_after_a_concurrent_relist(connected, published):
+    server, consent = connected
+    assert skill_view("connectors:linear")["content"] == TEXT
+    loading.clear_session("skills-conversation")
+    calls = len(server.session.calls)
+
+    def approve(*args, **kwargs):
+        if published == "changed":
+            server.session.files[URI] = TEXT + "\nUpdated instructions.\n"
+            server.session.publish()
+        elif published == "removed":
+            server.session.entries = server.session.entries[1:]
+        assert ("connectors:linear" in listed(skills_list())) == (published != "removed")
+        return "accept"
+
+    consent.side_effect = approve
+    result = skill_view("connectors:linear")
+    if published == "unchanged":
+        assert result["content"] == TEXT
+    else:
+        assert result["success"] is False
+        assert "content" not in result
+    assert methods(server)[calls:] == ["skills/list", "skills/list"]
+
+
 def test_listing_is_reused_inside_ttl_and_re_read_after_it(connected, monkeypatch):
     server, _ = connected
     clock = [loading.time.monotonic() + 1000]

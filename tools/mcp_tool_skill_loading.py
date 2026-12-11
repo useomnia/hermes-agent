@@ -401,9 +401,9 @@ def _read_file(server, skill: McpSkill, uri: str) -> dict | None:
     identity = _identity(server)
     key = (server.name, identity, uri, resource["digest"])
     with _lock:
-        # Consent may have taken long enough for the listing to expire or be replaced.
+        # The current listing must still contain the approved manifest after consent.
         catalog = _catalogs.get(server.name)
-        if (catalog is None or catalog.identity != identity or catalog.skills.get(skill.name) is not skill
+        if (catalog is None or catalog.identity != identity or catalog.skills.get(skill.name) != skill
                 or (catalog.expires is not None and not catalog.is_current())):
             return None
         cached = _files.get(key)
