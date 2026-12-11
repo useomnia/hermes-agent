@@ -10065,6 +10065,20 @@ class APIServerAdapter(BasePlatformAdapter):
                     unregister_gateway_notify(approval_session_key)
                 except Exception:
                     pass
+                # MCP skills loaded by this run are keyed by its run-scoped
+                # approval key, which no later run reuses.
+                try:
+                    from tools.mcp_tool_skill_loading import (
+                        clear_session as clear_mcp_skills,
+                    )
+
+                    clear_mcp_skills(approval_session_key)
+                except Exception:
+                    logger.debug(
+                        "[api_server] MCP skill cleanup failed for run %s",
+                        run_id,
+                        exc_info=True,
+                    )
                 if self._run_streams.get(run_id) is q:
                     try:
                         q.put_nowait(None)

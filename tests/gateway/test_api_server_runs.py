@@ -1216,6 +1216,43 @@ class TestRunLifecycleSweep:
             assert run_id not in approval_mod._gateway_queues
 
 
+class TestRunMcpSkillCleanup:
+    @pytest.mark.asyncio
+    async def test_finished_run_releases_its_mcp_skill_state(self, adapter):
+        from tools import mcp_tool_skill_loading as skills
+
+        app = _create_runs_app(adapter)
+        seen_keys = []
+
+        def _load_skill(user_message=None, conversation_history=None, task_id=None):
+            owner = skills._owner()
+            seen_keys.append(owner[1])
+            with skills._lock:
+                skills._loaded.add((*owner, "connectors", "identity", "skill://connectors/linear/SKILL.md", "rev"))
+            return {"final_response": "done"}
+
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.side_effect = _load_skill
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                response = await cli.post("/v1/runs", json={"input": "load a skill"})
+                assert response.status == 202
+                run_id = (await response.json())["run_id"]
+                for _ in range(40):
+                    if run_id not in adapter._active_run_tasks:
+                        break
+                    await asyncio.sleep(0.05)
+
+        assert seen_keys == [run_id]
+        with skills._lock:
+            assert not [k for k in skills._loaded if k[1] == run_id]
+
+
 # ---------------------------------------------------------------------------
 # POST /v1/runs/{run_id}/stop — interrupt a running agent
 # ---------------------------------------------------------------------------
