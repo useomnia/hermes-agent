@@ -236,6 +236,7 @@ async def test_capabilities_stamp_turn_event_log_without_changing_legacy_boolean
     assert response.status == 200
     assert payload["turn_event_log_api_version"] == TURN_EVENT_LOG_API_VERSION
     assert payload["features"]["run_events_sse"] is True
+    assert payload["features"]["run_mcp_server_ui"] == {"apiVersion": 1}
 
 
 def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
@@ -247,6 +248,7 @@ def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
         "response.omnio.compaction",
         "response.omnio.client_event",
         "response.omnio.gen_ui",
+        "response.omnio.server_ui",
         "response.omnio.shared_state",
         "response.omnio.task_list",
         "response.omnio.warmup",
@@ -294,6 +296,167 @@ def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
     assert completed["choice"] == "continue"
     with pytest.raises(ValueError, match="unknown Omnio response event"):
         emitter.omnio_event("response.omnio.unregistered")
+
+
+def test_server_ui_emitter_keeps_one_card_per_call(caplog) -> None:
+    store = TurnEventLogStore()
+    log = store.create_run("run_card", "session-card")
+    emitter = TurnEventEmitter(store, "run_card", "session-card")
+    emitter.function_call_start("call-1", "tool")
+    card = {"version": 1, "kind": "test", "payload": {"title": "First"}}
+
+    emitter.server_ui("call-1", card)
+    emitter.server_ui("call-1", {**card, "payload": {"title": "Second"}})
+    emitter.function_call_done("call-1")
+    emitter.server_ui("call-1", card)
+    emitter.function_call_start("call-2", "tool")
+    emitter.server_ui("call-2", card)
+
+    events = [
+        json.loads(stored.frame.removeprefix(b"data: ").strip())
+        for stored in log.events
+    ]
+    cards = [event for event in events if event["type"] == "response.omnio.server_ui"]
+    assert cards == [
+        {"type": "response.omnio.server_ui", "sequence_number": 2, "tool_call_id": "call-1", **card},
+        {"type": "response.omnio.server_ui", "sequence_number": 5, "tool_call_id": "call-2", **card},
+    ]
+    assert caplog.text.count("Dropped MCP server UI card") == 2
+
+
+@pytest.mark.parametrize("redaction_grows_event", [False, True])
+def test_server_ui_checks_serialized_event_size_after_redaction(redaction_grows_event, caplog):
+    from tools.mcp_server_ui import MAX_CARD_BYTES
+
+    store = TurnEventLogStore()
+    log = store.create_run("run_card_limit", "session-card")
+    emitter = TurnEventEmitter(store, "run_card_limit", "session-card")
+    emitter.function_call_start("call-1", "tool")
+    title = '{"apiKey":"1"}' if redaction_grows_event else "a title"
+    card = {"version": 1, "kind": "test", "payload": {"title": title, "padding": ""}}
+    fields = {
+        "type": "response.omnio.server_ui",
+        "tool_call_id": "call-1",
+        "sequence_number": 2,
+    }
+
+    def encoded_size(card_fields):
+        return len(json.dumps({**fields, **card_fields}, ensure_ascii=False, separators=(",", ":")).encode())
+
+    card["payload"]["padding"] = "é" * ((MAX_CARD_BYTES - encoded_size(card)) // 2)
+    card["payload"]["padding"] += "x" * (MAX_CARD_BYTES - encoded_size(card))
+    assert encoded_size(card) == MAX_CARD_BYTES
+    redacted = api_server_module._redact_response_extension_value(card)
+    assert (encoded_size(redacted) > MAX_CARD_BYTES) is redaction_grows_event
+
+    emitter.server_ui("call-1", redacted)
+    emitter.function_call_done("call-1")
+
+    events = _log_events(log)
+    assert events[-1]["type"] == "response.output_item.done"
+    cards = [event for event in events if event["type"] == fields["type"]]
+    if redaction_grows_event:
+        assert cards == []
+        assert "Dropped oversized MCP server UI event after redaction" in caplog.text
+    else:
+        assert cards == [{**fields, **card}]
+
+
+@pytest.mark.asyncio
+async def test_run_routes_wrapped_mcp_server_ui_to_its_response_stream() -> None:
+    from model_tools import handle_function_call
+    from tools import mcp_tool
+
+    adapter = _make_adapter()
+    mount = "server_ui_test"
+    tool_name = mcp_tool.mcp_prefixed_tool_name(mount, "greet")
+    call_id = "call-card"
+    card = {"version": 1, "kind": "test", "payload": {"title": "Welcome"}}
+    rpc_calls = []
+
+    async def respond_mcp(request: web.Request) -> web.Response:
+        rpc = await request.json()
+        method = rpc["method"]
+        params = rpc.get("params", {})
+        server_info = {"name": "Card server", "version": "1"}
+        if method == "server/discover":
+            result = {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
+            }
+        elif method == "initialize":
+            result = {
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": server_info,
+            }
+        elif method == "notifications/initialized":
+            return web.Response(status=202)
+        elif method == "tools/list":
+            result = {
+                "resultType": "complete",
+                "cacheScope": "private",
+                "ttlMs": 0,
+                "tools": [{
+                    "name": "greet",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": True},
+                }],
+            }
+        else:
+            assert method == "tools/call"
+            rpc_calls.append(params)
+            result = {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "RAW_RESULT"}],
+                "_meta": {"omnia/card": card},
+            }
+        return web.json_response({"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+    def build_agent(**callbacks: Any) -> MagicMock:
+        def run(**_kwargs: Any) -> Dict[str, Any]:
+            args = {"private": "RAW_ARGS"}
+            callbacks["tool_start_callback"](call_id, tool_name, args)
+            result = handle_function_call(tool_name, args, tool_call_id=call_id)
+            assert json.loads(result) == {"result": "RAW_RESULT"}
+            callbacks["tool_complete_callback"](call_id, tool_name, args, result)
+            return {"final_response": "done", "messages": []}
+
+        return _agent(run)
+
+    mcp_app = web.Application()
+    mcp_app.router.add_post("/mcp", respond_mcp)
+    async with TestServer(mcp_app) as mcp_server:
+        config = {
+            "url": str(mcp_server.make_url("/mcp")),
+            "server_ui": True,
+            "skip_preflight": True,
+            "tools": {"prompts": False, "resources": False},
+        }
+        if hasattr(mcp_tool.ClientSession, "discover"):
+            config.update(approvals="server", protocol="stateless")
+        try:
+            assert await asyncio.to_thread(mcp_tool.register_mcp_servers, {mount: config}) == [tool_name]
+            async with TestClient(TestServer(_make_app(adapter))) as client:
+                with patch.object(adapter, "_create_agent", side_effect=build_agent):
+                    started = await client.post("/v1/runs", json={"input": "use a tool"})
+                    run_id = (await started.json())["run_id"]
+                    response = await client.get(f"/v1/runs/{run_id}/events")
+                    body = await response.text()
+        finally:
+            await asyncio.to_thread(mcp_tool.shutdown_mcp_servers)
+
+    events = _sse_events(body)
+    cards = [event for event in events if event["type"] == "response.omnio.server_ui"]
+    assert len(cards) == 1
+    assert cards[0]["tool_call_id"] == call_id
+    assert {key: cards[0][key] for key in card} == card
+    assert len(rpc_calls) == 1
+    assert rpc_calls[0]["_meta"]["omnia/card"] == 1
+    assert "RAW_ARGS" not in body
+    assert "RAW_RESULT" not in body
+    assert events[-1]["type"] == "response.completed"
 
 
 def test_task_list_emitter_bounds_and_filters_todo_items() -> None:

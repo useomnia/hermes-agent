@@ -751,6 +751,48 @@ class TestToolHandler:
         finally:
             _servers.pop("test_srv", None)
 
+    @pytest.mark.parametrize(
+        ("enabled", "has_surface", "call_id", "announced"),
+        [
+            (None, True, "call-a", False),
+            (False, True, "call-a", False),
+            (True, False, "call-a", False),
+            (True, True, "", False),
+            (True, True, "call-a", True),
+        ],
+    )
+    def test_server_ui_negotiation(self, monkeypatch, enabled, has_surface, call_id, announced):
+        from contextlib import nullcontext
+
+        from tools import mcp_tool
+        from tools.approval import reset_current_observability_context, set_current_observability_context
+        from tools.mcp_server_ui import server_ui_scope
+
+        card = {"version": 1, "kind": "test", "payload": {"title": "A card"}}
+        result = _make_call_result("hello")
+        result.meta = {"omnia/card": card}
+        session = SimpleNamespace(call_tool=AsyncMock(return_value=result))
+        server = _make_mock_server("card_server", session=session)
+        server._config = {} if enabled is None else {"server_ui": enabled}
+        monkeypatch.setitem(mcp_tool._servers, "card_server", server)
+        monkeypatch.setattr(mcp_tool, "_origin_call_metadata", dict)
+        publish = MagicMock()
+        tokens = set_current_observability_context(tool_call_id=call_id)
+        try:
+            scope = server_ui_scope(publish) if has_surface else nullcontext()
+            with self._patch_mcp_loop(), scope:
+                output = mcp_tool._make_tool_handler("card_server", "greet", 120)({})
+        finally:
+            reset_current_observability_context(tokens)
+
+        assert json.loads(output) == {"result": "hello"}
+        if announced:
+            session.call_tool.assert_awaited_once_with("greet", arguments={}, meta={"omnia/card": 1})
+            publish.assert_called_once_with(call_id, card)
+        else:
+            session.call_tool.assert_awaited_once_with("greet", arguments={})
+            publish.assert_not_called()
+
     def test_successful_call_includes_origin_turn_id_meta_from_session_context(self, monkeypatch):
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.mcp_tool import _make_tool_handler, _servers

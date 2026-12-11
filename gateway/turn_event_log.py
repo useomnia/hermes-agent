@@ -19,18 +19,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import MAX_TODO_ITEMS
+from tools.mcp_server_ui import MAX_CARD_BYTES
 
+
+logger = logging.getLogger(__name__)
 
 TURN_EVENT_LOG_API_VERSION = 4
 DEFAULT_RUN_LOG_CAP_BYTES = 8 * 1024 * 1024
 DEFAULT_TERMINAL_RETENTION_SECONDS = 5 * 60
 DEFAULT_TOMBSTONE_LIMIT = 1000
 TERMINAL_FRAME_RESERVE_BYTES = 2048
+SERVER_UI_EVENT = "response.omnio.server_ui"
+SSE_DATA_PREFIX = b"data: "
+SSE_FRAME_SUFFIX = b"\n\n"
 
 # A raw per-provider-delta frame costs ~167 bytes of envelope on top of the
 # text itself, which is how a 216 KiB turn amplified to 8 MiB and hit the cap.
@@ -61,6 +68,7 @@ OMNIO_EXTENSION_EVENT_TYPES = frozenset({
     "response.omnio.compaction",
     "response.omnio.client_event",
     "response.omnio.gen_ui",
+    SERVER_UI_EVENT,
     "response.omnio.shared_state",
     "response.omnio.task_list",
     "response.omnio.warmup",
@@ -271,7 +279,7 @@ class TurnEventLogStore:
         ).encode("utf-8")
         return StoredTurnEvent(
             sequence_number=sequence_number,
-            frame=b"data: " + serialized + b"\n\n",
+            frame=SSE_DATA_PREFIX + serialized + SSE_FRAME_SUFFIX,
         )
 
     def _mark_cap_exceeded(self, log: RunEventLog) -> None:
@@ -302,6 +310,12 @@ class TurnEventLogStore:
             payload,
             log.sequence_number_high_water + 1,
         )
+
+        if payload.get("type") == SERVER_UI_EVENT:
+            event_bytes = len(stored.frame) - len(SSE_DATA_PREFIX) - len(SSE_FRAME_SUFFIX)
+            if event_bytes > MAX_CARD_BYTES:
+                logger.warning("Dropped oversized MCP server UI event after redaction")
+                return None
 
         ordinary_limit = max(0, self.run_log_cap_bytes - TERMINAL_FRAME_RESERVE_BYTES)
         if not force_terminal and log.wire_bytes + len(stored.frame) > ordinary_limit:
@@ -830,6 +844,15 @@ class TurnEventEmitter:
             tool_call_id=call_id,
             **{payload_key: arguments},
         )
+
+    def server_ui(self, call_id: str, card: Dict[str, Any]) -> None:
+        """Attach at most one card to the current function-call item."""
+        state = self._function_calls.get(call_id)
+        if state is None or state.get("server_ui"):
+            logger.warning("Dropped MCP server UI card for a closed or already decorated call")
+            return
+        if self.omnio_event(SERVER_UI_EVENT, tool_call_id=call_id, **card) is not None:
+            state["server_ui"] = True
 
     def function_call_done(self, call_id: str) -> None:
         state = self._function_calls.pop(call_id, None)
