@@ -344,7 +344,7 @@ def test_prompt_index_re_read_has_a_short_deadline_and_skills_list_does_not(conn
     build_skills_system_prompt()
     listing_clock()
     skills_list()
-    assert timeouts == [loading.INDEX_LISTING_TIMEOUT_S, 120]
+    assert timeouts == [loading.INDEX_LISTING_BUDGET_S, 120]
 
 
 def test_prompt_index_omits_skills_when_the_re_read_times_out(connected, listing_clock, monkeypatch, caplog):
@@ -358,6 +358,45 @@ def test_prompt_index_omits_skills_when_the_re_read_times_out(connected, listing
     clear_skills_system_prompt_cache(clear_snapshot=True)
     assert "connectors:linear" not in build_skills_system_prompt()
     assert "skills/list failed" in caplog.text
+
+
+def test_prompt_index_re_read_is_one_attempt_without_recovery(connected, listing_clock, monkeypatch, caplog):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    server, _ = connected
+    recoveries = []
+
+    def recover(server_name, exc, call_once, op):
+        recoveries.append(op)
+        return None
+
+    monkeypatch.setattr(core, "_handle_auth_error_and_retry", recover)
+    monkeypatch.setattr(core, "_handle_session_expired_and_retry", recover)
+    server.session.fail_lists = RuntimeError("session expired")
+    listing_clock()
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    calls = len(server.session.calls)
+
+    assert "connectors:linear" not in build_skills_system_prompt()
+    assert methods(server)[calls:] == ["skills/list"]
+    assert recoveries == []
+    assert "Traceback" not in caplog.text
+
+    assert skills_list()["skills"] == []
+    assert recoveries == ["skills/list", "skills/list"]
+
+
+def test_prompt_index_does_not_re_read_once_its_budget_is_spent(connected, listing_clock, monkeypatch):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    server, _ = connected
+    monkeypatch.setattr(loading, "INDEX_LISTING_BUDGET_S", 0)
+    listing_clock()
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    calls = len(server.session.calls)
+
+    assert "connectors:linear" not in build_skills_system_prompt()
+    assert methods(server)[calls:] == []
 
 
 @pytest.mark.parametrize("published", ["removed", "changed"])

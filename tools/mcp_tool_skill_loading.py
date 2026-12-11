@@ -234,7 +234,12 @@ async def discover(server) -> None:
 
 
 def _run(server, op: str, rpc, timeout: float | None = None) -> dict:
-    """Run one RPC from an agent thread, with the MCP tools' auth and session recovery."""
+    """Run one RPC from an agent thread.
+
+    Without ``timeout`` the call waits for the server's tool timeout and uses the MCP tools' auth and
+    session recovery. With ``timeout`` it is a single attempt bounded by it, because that recovery can
+    wait far longer than the caller allows.
+    """
     from tools import mcp_tool as core
 
     async def call():
@@ -250,6 +255,8 @@ def _run(server, op: str, rpc, timeout: float | None = None) -> dict:
     except InterruptedError:
         result = core._interrupted_call_result()
     except Exception as exc:
+        if timeout is not None:
+            return {"error": core._sanitize_error(f"{type(exc).__name__}: {core._exc_str(exc)}")}
         for recover in (core._handle_auth_error_and_retry, core._handle_session_expired_and_retry):
             recovered = recover(server.name, exc, call_once, op)
             if recovered is not None:
@@ -259,8 +266,12 @@ def _run(server, op: str, rpc, timeout: float | None = None) -> dict:
     return json.loads(result)
 
 
-def _catalog(server_name: str, timeout: float | None = None) -> _Catalog | None:
-    """Return a current listing, refreshing it first when its ``ttlMs`` has passed."""
+def _catalog(server_name: str, deadline: float | None = None) -> _Catalog | None:
+    """Return a current listing, refreshing it first when its ``ttlMs`` has passed.
+
+    With a ``deadline`` (a ``time.monotonic()`` value) the refresh is one attempt that ends by then, on
+    the current connection; past the deadline an expired listing is not refreshed.
+    """
     from tools import mcp_tool as core
     with core._lock:
         server = core._servers.get(server_name)
@@ -270,8 +281,13 @@ def _catalog(server_name: str, timeout: float | None = None) -> _Catalog | None:
         catalog = _catalogs.get(server_name)
     if catalog is not None and catalog.identity == _identity(server) and catalog.is_current():
         return catalog
+    timeout = None if deadline is None else deadline - time.monotonic()
+    if timeout is not None and timeout <= 0:
+        logger.warning("MCP server '%s': skills/list skipped: no time left to re-read its listing", server_name)
+        return None
     try:
-        server = core._get_connected_server_for_call(server_name)
+        if deadline is None:
+            server = core._get_connected_server_for_call(server_name)
         if server is None or server.session is None:
             logger.warning("MCP server '%s': skills/list failed: server is not connected", server_name)
             return None
@@ -296,27 +312,28 @@ def _server_names() -> list[str]:
         return list(core._servers)
 
 
-def list_skills(timeout: float | None = None) -> list[McpSkill]:
+def list_skills(deadline: float | None = None) -> list[McpSkill]:
     """Every listed MCP skill, re-reading the listings whose ``ttlMs`` has passed.
 
-    ``timeout`` bounds each re-read; by default it is the server's tool timeout.
+    ``deadline`` (a ``time.monotonic()`` value) bounds all re-reads together; without it each re-read
+    waits for its server's tool timeout.
     """
     skills = []
     for server_name in _server_names():
-        catalog = _catalog(server_name, timeout)
+        catalog = _catalog(server_name, deadline)
         if catalog is not None:
             skills.extend(catalog.skills.values())
     return sorted(skills, key=lambda skill: skill.name)
 
 
-# A session's skills index waits at most this long per expired listing; past it, the session starts
-# without that server's skills, and ``skills_list`` still reaches them.
-INDEX_LISTING_TIMEOUT_S = 2.0
+# Building a session's skills index spends at most this long re-reading expired listings, across all
+# servers. A listing not re-read in time is left out of the index; ``skills_list`` still reaches it.
+INDEX_LISTING_BUDGET_S = 2.0
 
 
 def index_skills() -> list[McpSkill]:
-    """MCP skills for a session's skills index, re-reading an expired listing within a short deadline."""
-    return list_skills(timeout=INDEX_LISTING_TIMEOUT_S)
+    """MCP skills for a session's skills index, re-reading expired listings within a short budget."""
+    return list_skills(deadline=time.monotonic() + INDEX_LISTING_BUDGET_S)
 
 
 def find(name: str) -> McpSkill | None:
