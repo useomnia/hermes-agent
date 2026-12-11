@@ -17,12 +17,56 @@ CARD = {"version": 1, "kind": "test", "payload": {"body": ""}}
         {**CARD, "version": 2},
         {**CARD, "kind": ""},
         {**CARD, "payload": []},
-        {**CARD, "payload": {"broken": float("nan")}},
     ],
 )
 def test_malformed_card_does_not_publish(card, caplog):
     publish = Mock()
     forward_server_ui({"omnia/card": card}, "call-1", publish)
+    publish.assert_not_called()
+    assert "Dropped malformed MCP server UI card" in caplog.text
+
+
+def test_card_accepts_nested_json_values_and_numbers_at_the_boundary():
+    card = {
+        **CARD,
+        "payload": {"items": [None, True, False, "text", 0.5, 2**53, -(2**53)]},
+    }
+    publish = Mock()
+
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+
+    publish.assert_called_once_with("call-1", card)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        2**53 + 1,
+        -(2**53) - 1,
+        10**400,
+        float(2**54),
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ],
+)
+def test_card_rejects_an_out_of_range_number_in_a_nested_array(value, caplog):
+    card = {**CARD, "payload": {"items": [{"value": value}]}}
+    publish = Mock()
+
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+
+    publish.assert_not_called()
+    assert "Dropped malformed MCP server UI card" in caplog.text
+
+
+@pytest.mark.parametrize("value", [(1, 2), {1: "not a JSON key"}])
+def test_card_rejects_a_non_json_value(value, caplog):
+    card = {**CARD, "payload": {"value": value}}
+    publish = Mock()
+
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+
     publish.assert_not_called()
     assert "Dropped malformed MCP server UI card" in caplog.text
 

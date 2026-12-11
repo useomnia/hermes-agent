@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 CARD_META_KEY = "omnia/card"
 CARD_VERSION = 1
 MAX_CARD_BYTES = 32 * 1024
+MAX_CARD_NUMBER = 2**53
 
 _publish_card: ContextVar[Callable[[str, dict[str, Any]], None] | None] = ContextVar(
     "mcp_server_ui_publish_card", default=None
@@ -35,6 +36,21 @@ def server_ui_publisher(config: dict) -> Callable[[str, dict[str, Any]], None] |
     return None
 
 
+def _is_supported_json(value: Any) -> bool:
+    if value is None or isinstance(value, (str, bool)):
+        return True
+    if isinstance(value, (int, float)):
+        return -MAX_CARD_NUMBER <= value <= MAX_CARD_NUMBER
+    if isinstance(value, list):
+        return all(_is_supported_json(item) for item in value)
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str) and _is_supported_json(item)
+            for key, item in value.items()
+        )
+    return False
+
+
 def forward_server_ui(meta: object, call_id: str, publish: Callable) -> None:
     if meta is None or (isinstance(meta, dict) and CARD_META_KEY not in meta):
         return
@@ -51,6 +67,9 @@ def forward_server_ui(meta: object, call_id: str, publish: Callable) -> None:
         logger.warning("Dropped malformed MCP server UI card")
         return
     try:
+        if not _is_supported_json(card):
+            logger.warning("Dropped malformed MCP server UI card")
+            return
         encoded = json.dumps(
             card, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
