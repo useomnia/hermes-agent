@@ -27,7 +27,6 @@ def response(method: str, params: dict, state: dict) -> dict:
         "server/discover": lambda: {"supportedVersions": ["2026-07-28"], "capabilities": {
             "resources": {}, "extensions": extensions}},
         "skills/list": lambda: {"skills": skills},
-        "skills/get": lambda: {"skill": next(s for s in skills if s["uri"] == params["uri"])},
         "resources/read": lambda: {"contents": [{"uri": params["uri"], "mimeType": "text/markdown",
                                                  "text": FILES[params["uri"]]}]},
         "ping": dict,
@@ -45,7 +44,7 @@ def main(log: Path, state_file: Path | None) -> None:
         state = json.loads(state_file.read_text()) if state_file and state_file.exists() else {}
         try:
             payload = {"result": response(message["method"], message.get("params", {}), state)}
-        except (KeyError, StopIteration):
+        except KeyError:
             payload = {"error": {"code": -32601, "message": "Method or resource not found"}}
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], **payload}), flush=True)
 

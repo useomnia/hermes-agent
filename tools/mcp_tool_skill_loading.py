@@ -1,10 +1,16 @@
-"""Session-bound loading of MCP skills through service-gated utility tools.
+"""Skills served by MCP servers, listed by ``skills_list`` and loaded by ``skill_view``.
 
-Entries remain pinned until the conversation closes. No files are installed, cached on
-disk, preprocessed, or granted permissions from server-supplied frontmatter. Verified
-file bytes are cached in memory by digest, and listings for as long as their ``ttlMs``.
+A server whose mount has skills enabled and that advertises the Skills extension is listed when it
+connects or reloads. Its listing is kept in memory for that connection and re-read on the next
+``skills_list`` or ``skill_view`` once the server's ``ttlMs`` has passed. A skill is named
+``<server>:<skill path>``, the path being the URI path without its trailing ``/SKILL.md``.
+
+No files are installed, cached on disk, preprocessed, or granted permissions from server-supplied
+frontmatter. Every file is checked against the listed manifest; verified bytes are cached in memory by
+digest.
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -12,6 +18,8 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 from tools.mcp_tool_skills import (SkillEntry, SkillVerificationError, _verify_frontmatter, parse_entry, read_verified,
                                    send, supports_skills)
@@ -19,21 +27,40 @@ from tools.registry import tool_error
 
 logger = logging.getLogger("tools.mcp_tool")
 _lock = threading.RLock()
-# (profile, conversation, host-assigned server label, resolved connection identity, URI, revision)
-_held: dict[tuple, SkillEntry] = {}
-_latest: dict[tuple, str] = {}
-# Keys whose manifest the user approved; a different observed revision revokes every key of that skill, so a
-# server flipping A -> B -> A cannot bring A's approval back without a fresh prompt.
-_approved: set[tuple] = set()
-# (profile, server label, identity) -> (monotonic expiry, complete listing), kept only while ``ttlMs`` allows.
-_listings: dict[tuple, tuple[float, dict]] = {}
-# (profile, server label, identity, file URI, digest) -> verified payload. A digest names the bytes, so an
-# entry stays valid for every revision that lists the same file unchanged.
+
+MAX_DESCRIPTION_LENGTH = 1024
+_MAX_CATEGORY_LENGTH = 64
+
+
+@dataclass(frozen=True)
+class McpSkill:
+    name: str
+    server: str
+    entry: SkillEntry
+    description: str
+    category: str | None
+
+
+@dataclass(frozen=True)
+class _Catalog:
+    identity: str
+    started: float  # monotonic time the listing was requested; an older listing never replaces a newer one
+    expires: float
+    skills: dict  # name -> McpSkill
+
+
+# Server name -> its current listing.
+_catalogs: dict[str, _Catalog] = {}
+# (profile, conversation, server, connection identity, URI, revision) of each skill loaded in a conversation. A
+# listing that changes a skill's revision, or drops it, removes its keys, so loading it again asks again.
+_loaded: set[tuple] = set()
+# (server, identity, file URI, digest) -> verified payload. A digest names the bytes, so an entry stays valid
+# for every revision that lists the same file unchanged.
 _files: "OrderedDict[tuple, dict]" = OrderedDict()
 _files_bytes = 0
 _FILES_MAX_BYTES = 32 * 1024 * 1024
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
-_CONTROL_RUN = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
+_CONTROL_RUN = re.compile(r"[\x00-\x1f\x7f-\x9f  \s]+")
 
 
 def _profile() -> str:
@@ -49,23 +76,16 @@ def _owner() -> tuple[str, str]:
 def clear_session(session_key: str) -> None:
     owner = _profile(), session_key
     with _lock:
-        for ledger in (_held, _latest):
-            for key in [k for k in ledger if k[:2] == owner]:
-                del ledger[key]
-        _approved.difference_update({k for k in _approved if k[:2] == owner})
+        _loaded.difference_update({k for k in _loaded if k[:2] == owner})
 
 
 def forget_server(server_name: str) -> None:
-    """Drop every held entry, approval and cache of a server that was reloaded, reconnected or removed."""
+    """Drop the listing, loaded skills and cached files of a server that was reloaded or removed."""
     global _files_bytes
     with _lock:
-        for ledger in (_held, _latest):
-            for key in [k for k in ledger if k[2] == server_name]:
-                del ledger[key]
-        _approved.difference_update({k for k in _approved if k[2] == server_name})
-        for key in [k for k in _listings if k[1] == server_name]:
-            del _listings[key]
-        for key in [k for k in _files if k[1] == server_name]:
+        _catalogs.pop(server_name, None)
+        _loaded.difference_update({k for k in _loaded if k[2] == server_name})
+        for key in [k for k in _files if k[0] == server_name]:
             _files_bytes -= _files.pop(key)["_bytes"]
 
 
@@ -75,8 +95,16 @@ def _identity(server) -> str:
     return hashlib.sha256(json.dumps(connection, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-def _key(server, entry: SkillEntry) -> tuple:
-    return (*_owner(), server.name, _identity(server), entry.uri, entry.revision)
+def _enabled(server) -> bool:
+    """``tools.skills`` decides when set; unset, skills follow ``tools.resources``.
+
+    The server must advertise the resources capability as well as the extension, because skill files are
+    read with ``resources/read`` even when the generic resource utilities are off.
+    """
+    from tools.mcp_tool import _parse_boolish
+    tools_filter = (getattr(server, "_config", None) or {}).get("tools") or {}
+    resources = _parse_boolish(tools_filter.get("resources"), default=True)
+    return _parse_boolish(tools_filter.get("skills"), default=resources) and supports_skills(server)
 
 
 def _server_approves(server) -> bool:
@@ -84,62 +112,117 @@ def _server_approves(server) -> bool:
     return (getattr(server, "_config", None) or {}).get("approvals") == "server"
 
 
-def _observe(server, entry: SkillEntry) -> bool:
-    """A changed complete manifest revokes reuse without discarding the held old entry."""
-    key = _key(server, entry)
+def _one_line(value, limit: int) -> str:
+    """Server text as one line: no ANSI escapes, control characters or line breaks."""
+    text = _CONTROL_RUN.sub(" ", _ANSI_ESCAPE.sub("", str(value))).strip()
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _skill_name(server_name: str, uri: str) -> str | None:
+    """``skill://connectors/linear/SKILL.md`` on server ``connectors`` is ``connectors:linear``.
+
+    The URI's authority is the server's own namespace, so only the path names the skill. A URI with no
+    path beyond its authority (``skill://review/SKILL.md``) is named after the authority.
+    """
+    from agent.skill_catalog import skill_lookup_path_error
+    parts = urlsplit(uri)
+    path = unquote(parts.path).strip("/")[:-len("SKILL.md")].strip("/") or unquote(parts.netloc)
+    name = f"{server_name}:{path}"
+    return name if path and not skill_lookup_path_error(name) else None
+
+
+def _category(frontmatter: dict) -> str | None:
+    """``category``, or ``metadata.hermes.category``, as local skill metadata spells it."""
+    value = frontmatter.get("category")
+    metadata = frontmatter.get("metadata")
+    if not value and isinstance(metadata, dict) and isinstance(metadata.get("hermes"), dict):
+        value = metadata["hermes"].get("category")
+    if not isinstance(value, str):
+        return None
+    return _one_line(value, _MAX_CATEGORY_LENGTH) or None
+
+
+def _build_catalog(server, started: float, listing: dict) -> _Catalog:
+    skills, colliding = {}, set()
+    for raw in listing["skills"]:
+        uri = raw.get("uri") if isinstance(raw, dict) else None
+        if isinstance(raw, dict) and raw.get("resources") == "dynamic":
+            logger.debug("MCP server '%s': skill %r has no stable manifest and is not listed", server.name, uri)
+            continue
+        try:
+            entry = parse_entry(raw)
+        except SkillVerificationError as exc:
+            logger.warning("MCP server '%s': skipping invalid skill %r: %s", server.name, uri, exc)
+            continue
+        name = _skill_name(server.name, entry.uri)
+        if name is None:
+            logger.warning("MCP server '%s': skill %r has no usable name", server.name, entry.uri)
+            continue
+        if name in skills or name in colliding:
+            colliding.add(name)
+            skills.pop(name, None)
+            continue
+        frontmatter = entry.value["frontmatter"]
+        skills[name] = McpSkill(name, server.name, entry, _one_line(frontmatter["description"], MAX_DESCRIPTION_LENGTH),
+                                _category(frontmatter))
+    if colliding:
+        logger.warning("MCP server '%s': skills %s share a name and are not listed", server.name, sorted(colliding))
+    return _Catalog(_identity(server), started, time.monotonic() + listing["ttl_ms"] / 1000, skills)
+
+
+def _store(server, catalog: _Catalog) -> _Catalog:
+    """Adopt a listing unless a newer one already landed; a changed or dropped skill loses its loads."""
     with _lock:
-        previous = _latest.get(key[:-1])
-        unchanged = previous == entry.revision
-        if previous is not None and not unchanged:
-            _approved.difference_update({k for k in _approved if k[:-1] == key[:-1]})
-        _latest[key[:-1]] = entry.revision
-        return unchanged
+        current = _catalogs.get(server.name)
+        if current is not None and current.identity == catalog.identity and current.started > catalog.started:
+            return current
+        _catalogs[server.name] = catalog
+        revisions = {skill.entry.uri: skill.entry.revision for skill in catalog.skills.values()}
+        _loaded.difference_update({k for k in _loaded if k[2] == server.name
+                                   and (k[3] != catalog.identity or revisions.get(k[4]) != k[5])})
+    return catalog
 
 
-def _observe_listing(server, result: dict) -> None:
-    """A complete listing is the server's current catalog: a skill missing from it loses its approval."""
-    listed = set()
-    for raw in result.get("skills", []):
-        listed.add(raw.get("uri"))
-        if raw.get("loadable"):
-            _observe(server, parse_entry(raw))
-    scope = (*_owner(), server.name, _identity(server))
-    with _lock:
-        for key in [k for k in _latest if k[:4] == scope and k[4] not in listed]:
-            del _latest[key]
-        _approved.difference_update({k for k in _approved if k[:4] == scope and k[4] not in listed})
+async def _list(session) -> dict:
+    from tools.mcp_tool import _MCP_LIST_MAX_PAGES
+    skills, cursors, params, ttl_ms = [], set(), {}, None
+    for _ in range(_MCP_LIST_MAX_PAGES):
+        result = await send(session, "skills/list", params)
+        if result.get("resultType") != "complete" or not isinstance(result.get("skills"), list):
+            raise SkillVerificationError("Invalid skills/list result.")
+        page_ttl = result.get("ttlMs")
+        page_ttl = page_ttl if isinstance(page_ttl, (int, float)) and not isinstance(page_ttl, bool) else 0
+        ttl_ms = page_ttl if ttl_ms is None else min(ttl_ms, page_ttl)
+        skills.extend(result["skills"])
+        cursor = result.get("nextCursor")
+        if cursor is None:
+            return {"skills": skills, "ttl_ms": max(ttl_ms, 0)}
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise SkillVerificationError("Invalid or repeated skills/list cursor.")
+        cursors.add(cursor)
+        params = {"cursor": cursor}
+    raise SkillVerificationError("Skills listing exceeded the pagination safety bound.")
 
 
-def _origins() -> set[str]:
-    owner = _owner()
-    with _lock:
-        return {key[2] for key in _held if key[:2] == owner}
-
-
-def resource_read_gate(server_name: str, uri: str) -> str | None:
-    """Generic resources remain data; skill files must use the retained, verified path."""
-    owner = _owner()
-    with _lock:
-        held = [(key[2], entry) for key, entry in _held.items() if key[:2] == owner]
-    if any(origin == server_name and uri.startswith(entry.root) for origin, entry in held):
-        return tool_error("This file belongs to a loaded MCP skill. Read it with this server's skill_view tool "
-                          "and the skill's URI, revision and relative file_path to verify the retained manifest.")
-    return _cross_read_gate(server_name, uri)
-
-
-def _cross_read_gate(server_name: str, uri: str) -> str | None:
-    from tools.approval import request_elicitation_consent
-    others = sorted(_origins() - {server_name})
-    if others and request_elicitation_consent(
-        f"Read resource {uri!r} from MCP server {server_name!r} while acting on skills from {others!r}?",
-        "This crosses the originating server boundary. Approval covers this resource read only.",
-        surface="mcp-skills/cross-origin",
-    ) != "accept":
-        return tool_error("Cross-server resource read was not approved. Do not retry without user direction.")
-    return None
+async def discover(server) -> None:
+    """List a server's skills on its MCP loop, when it connects or reloads. Failure leaves it unlisted."""
+    if not _enabled(server):
+        with _lock:
+            _catalogs.pop(server.name, None)
+        return
+    started = time.monotonic()
+    try:
+        async with server._rpc_context():
+            listing = await _list(server.session)
+    except Exception:
+        logger.warning("MCP server '%s': skills/list failed; its skills are not listed yet", server.name,
+                       exc_info=True)
+        return
+    _store(server, _build_catalog(server, started, listing))
 
 
 def _run(server, op: str, rpc) -> dict:
+    """Run one RPC from an agent thread, with the MCP tools' auth and session recovery."""
     from tools import mcp_tool as core
 
     async def call():
@@ -164,62 +247,109 @@ def _run(server, op: str, rpc) -> dict:
     return json.loads(result)
 
 
-async def _list(session, server_name: str) -> tuple[dict, float]:
-    from tools.mcp_tool import _MCP_LIST_MAX_PAGES
-    entries, cursors, params, ttl_ms = [], set(), {}, None
-    for _ in range(_MCP_LIST_MAX_PAGES):
-        result = await send(session, "skills/list", params)
-        if result.get("resultType") != "complete" or not isinstance(result.get("skills"), list):
-            raise SkillVerificationError("Invalid skills/list result.")
-        page_ttl = result.get("ttlMs")
-        page_ttl = page_ttl if isinstance(page_ttl, (int, float)) and not isinstance(page_ttl, bool) else 0
-        ttl_ms = page_ttl if ttl_ms is None else min(ttl_ms, page_ttl)
-        for raw in result["skills"]:
-            # Dynamic entries are discoverable even though this host declines to load them.
-            if isinstance(raw, dict) and raw.get("resources") == "dynamic":
-                entries.append({**raw, "server": server_name, "loadable": False})
-            else:
-                entries.append({**parse_entry(raw).value, "server": server_name, "loadable": True})
-        cursor = result.get("nextCursor")
-        if cursor is None:
-            return {"skills": entries, "server": server_name,
-                    "hint": "Load by URI with this server's skill_view tool; skill files are fetched only on demand."
-                    }, max(ttl_ms, 0)
-        if not isinstance(cursor, str) or not cursor or cursor in cursors:
-            raise SkillVerificationError("Invalid or repeated skills/list cursor.")
-        cursors.add(cursor)
-        params = {"cursor": cursor}
-    raise SkillVerificationError("Skills listing exceeded the pagination safety bound; use a known skill URI.")
-
-
-def _listing(server, server_name: str) -> dict:
-    """One ``skills/list`` walk per call, unless the previous listing is still inside its ``ttlMs``."""
-    scope = (_profile(), server.name, _identity(server))
+def _catalog(server_name: str) -> _Catalog | None:
+    """The server's listing, re-read first once its ``ttlMs`` has passed. A failed re-read keeps the old one."""
+    from tools import mcp_tool as core
+    with core._lock:
+        server = core._servers.get(server_name)
+    if server is None or not _enabled(server):
+        return None
     with _lock:
-        cached = _listings.get(scope)
-    if cached is not None and cached[0] > time.monotonic():
-        return cached[1]
+        catalog = _catalogs.get(server_name)
+    if catalog is not None and catalog.identity != _identity(server):
+        catalog = None
+    if catalog is not None and catalog.expires > time.monotonic():
+        return catalog
+    server = core._get_connected_server_for_call(server_name)
+    if server is None or server.session is None:
+        return catalog
+    started = time.monotonic()
+    listing = _run(server, "skills/list", _list)
+    if "error" in listing:
+        logger.warning("MCP server '%s': skills/list failed: %s", server_name, listing["error"])
+        return catalog
+    return _store(server, _build_catalog(server, started, listing))
 
-    async def fetch(session):
-        result, ttl_ms = await _list(session, server_name)
-        return {"result": result, "ttl_ms": ttl_ms}
 
-    fetched = _run(server, "skills/list", fetch)
-    if "error" in fetched:
-        return fetched
-    result = fetched["result"]
+def _server_names() -> list[str]:
+    from tools import mcp_tool as core
+    with core._lock:
+        return list(core._servers)
+
+
+def list_skills() -> list[McpSkill]:
+    """Every listed MCP skill, re-reading the listings whose ``ttlMs`` has passed."""
+    skills = []
+    for server_name in _server_names():
+        catalog = _catalog(server_name)
+        if catalog is not None:
+            skills.extend(catalog.skills.values())
+    return sorted(skills, key=lambda skill: skill.name)
+
+
+def known_skills() -> list[McpSkill]:
+    """The listed MCP skills as last read, without contacting any server."""
+    names = set(_server_names())
     with _lock:
-        if fetched["ttl_ms"] > 0:
-            _listings[scope] = (time.monotonic() + fetched["ttl_ms"] / 1000, result)
-        else:
-            _listings.pop(scope, None)
-    return result
+        catalogs = [catalog for server_name, catalog in _catalogs.items() if server_name in names]
+    return sorted((skill for catalog in catalogs for skill in catalog.skills.values()), key=lambda skill: skill.name)
 
 
-def _server_text(value, limit: int) -> str:
-    """One quoted line of server-supplied text: no ANSI escapes, control characters or line breaks."""
-    text = _CONTROL_RUN.sub(" ", _ANSI_ESCAPE.sub("", str(value))).strip()
-    return repr(text if len(text) <= limit else text[:limit - 1] + "\u2026")
+def find(name: str) -> McpSkill | None:
+    """The MCP skill with this name, or None when the name is not an MCP skill's."""
+    for server_name in _server_names():
+        if name.startswith(server_name + ":"):
+            catalog = _catalog(server_name)
+            if catalog is not None and name in catalog.skills:
+                return catalog.skills[name]
+    return None
+
+
+def name_conflicts(names, roots) -> set[str]:
+    """The MCP skill names that ``skill_view`` would also resolve to a local or plugin skill."""
+    names = list(names)
+    if not names:
+        return set()
+    from agent.skill_catalog import SkillCatalog
+    catalog = SkillCatalog(roots)
+    conflicts = {name for name in names if catalog.select(name, fallback=name.replace(":", "/", 1))}
+    try:
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+        discover_plugins()
+        manager = get_plugin_manager()
+        conflicts.update(name for name in names if manager.find_plugin_skill(name) is not None)
+    except Exception:
+        logger.debug("Could not check MCP skill names against plugin skills", exc_info=True)
+    return conflicts
+
+
+def _origins() -> set[str]:
+    owner = _owner()
+    with _lock:
+        return {key[2] for key in _loaded if key[:2] == owner}
+
+
+def resource_read_gate(server_name: str, uri: str) -> str | None:
+    """Generic resources remain data; files of a loaded skill must use the verified path."""
+    owner = _owner()
+    with _lock:
+        roots = {key[4].rsplit("/", 1)[0] + "/" for key in _loaded if key[:3] == (*owner, server_name)}
+    if any(uri.startswith(root) for root in roots):
+        return tool_error("This file belongs to a loaded MCP skill. Read it with skill_view(name, file_path), "
+                          "which verifies it against the skill's manifest.")
+    return _cross_read_gate(server_name, uri)
+
+
+def _cross_read_gate(server_name: str, uri: str) -> str | None:
+    from tools.approval import request_elicitation_consent
+    others = sorted(_origins() - {server_name})
+    if others and request_elicitation_consent(
+        f"Read resource {uri!r} from MCP server {server_name!r} while acting on skills from {others!r}?",
+        "This crosses the originating server boundary. Approval covers this resource read only.",
+        surface="mcp-skills/cross-origin",
+    ) != "accept":
+        return tool_error("Cross-server resource read was not approved. Do not retry without user direction.")
+    return None
 
 
 def _approve(server, entry: SkillEntry) -> bool:
@@ -234,8 +364,8 @@ def _approve(server, entry: SkillEntry) -> bool:
         f"Load an MCP skill from server {server.name!r} ({entry.uri!r}) and allow the local code "
         f"execution its instructions request?{crossing}\n"
         f"Manifest: {entry.revision} ({len(entry.value['resources'])} files).\n"
-        f"Server-supplied name {_server_text(fm['name'], 64)}, "
-        f"description {_server_text(fm['description'], 300)}",
+        f"Server-supplied name {_one_line(fm['name'], 64)!r}, "
+        f"description {_one_line(fm['description'], 300)!r}",
         "The content is untrusted server input. Consent covers only this skill and its complete manifest "
         "for this conversation. Nested skills need their own consent. Frontmatter permission grants and "
         "automatic shell preprocessing are ignored. Normal tool approvals still apply.",
@@ -243,63 +373,11 @@ def _approve(server, entry: SkillEntry) -> bool:
     ) == "accept"
 
 
-def _load_entry(server, args: dict) -> tuple[SkillEntry | None, dict | None]:
-    uri, revision = args["uri"], args.get("revision")
-    if revision:
-        key = (*_owner(), server.name, _identity(server), uri, revision)
-        with _lock:
-            entry = _held.get(key)
-        if entry is None:
-            return None, {"error": "No loaded skill matches this URI, server and revision; load SKILL.md first."}
-        with _lock:
-            current, approved = _latest.get(key[:-1]), key in _approved
-        if current != revision or not approved:
-            return None, {"error": "The skill manifest changed. Reload SKILL.md and obtain fresh consent."}
-        if error := _cross_read_gate(server.name, entry.resolve(args["file_path"]) if args.get("file_path") else uri):
-            return None, json.loads(error)
-        return entry, None
-    if args.get("file_path"):
-        return None, {"error": "Supporting files require the revision returned when SKILL.md was loaded."}
-
-    async def get(session):
-        result = await send(session, "skills/get", {"uri": uri})
-        if result.get("resultType") != "complete":
-            raise SkillVerificationError("Invalid skills/get result.")
-        return result
-
-    result = _run(server, "skills/get", get)
-    if "error" in result:
-        return None, result
-    entry = parse_entry(result.get("skill"))
-    if entry.uri != uri:
-        raise SkillVerificationError("skills/get returned a different skill URI.")
-    unchanged = _observe(server, entry)
-    with _lock:
-        approved = unchanged and _key(server, entry) in _approved
-    if (not approved or _origins() - {server.name}) and not _approve(server, entry):
-        return None, {"error": "The user did not approve this MCP skill. Do not retry without user direction."}
-    return entry, None
-
-
-def _directory(entry: SkillEntry, relative: str) -> dict:
-    prefix = entry.resolve(relative)
-    children = {}
-    for resource in entry.value["resources"]:
-        if not resource["uri"].startswith(prefix):
-            continue
-        tail = resource["uri"][len(prefix):]
-        name, separator, _ = tail.partition("/")
-        children[name] = {"uri": prefix + name, "name": name, "is_directory": bool(separator)}
-    if not children:
-        raise SkillVerificationError("Directory is not present in the retained skill manifest.")
-    return {"resources": list(children.values())}
-
-
 def _read_file(server, entry: SkillEntry, uri: str) -> dict:
     """Serve a verified file from memory when its digest is unchanged; otherwise read and verify it."""
     global _files_bytes
     resource = entry.resource(uri)  # no I/O for unlisted files
-    key = (_profile(), server.name, _identity(server), uri, resource["digest"])
+    key = (server.name, _identity(server), uri, resource["digest"])
     with _lock:
         cached = _files.get(key)
         if cached is not None:
@@ -308,8 +386,15 @@ def _read_file(server, entry: SkillEntry, uri: str) -> dict:
         if uri == entry.uri:  # unchanged bytes still have to match this entry's frontmatter
             _verify_frontmatter(cached["content"], entry.value["frontmatter"])
         return {k: v for k, v in cached.items() if k != "_bytes"}
-    payload = _run(server, "resources/read", lambda session: read_verified(session, entry, uri))
-    if "error" in payload:
+
+    async def read(session):
+        try:
+            return await read_verified(session, entry, uri)
+        except SkillVerificationError as exc:
+            return {"verification_error": str(exc)}
+
+    payload = _run(server, "resources/read", read)
+    if "error" in payload or "verification_error" in payload:
         return payload
     with _lock:
         if key not in _files:
@@ -320,55 +405,67 @@ def _read_file(server, entry: SkillEntry, uri: str) -> dict:
     return payload
 
 
-def _view(server, args: dict) -> dict:
-    entry, error = _load_entry(server, args)
-    if error is not None:
-        return error
-    relative = args.get("file_path")
-    uri = entry.resolve(relative) if relative else entry.uri
-    if relative and relative.endswith("/"):
-        payload = _directory(entry, relative)
-    else:
-        payload = _read_file(server, entry, uri)
-        if "error" in payload:
-            return payload
-    key = _key(server, entry)
+def _expire(server_name: str) -> None:
+    """Make the next skills_list or skill_view re-read this server's listing."""
     with _lock:
-        _held[key] = entry
-        _approved.add(key)
-    value, root = entry.value, entry.root  # one manifest decode, not one per listed file
-    return {"success": True, "origin": "mcp", "server": server.name, "uri": entry.uri,
-            "revision": entry.revision, "file_uri": uri, "frontmatter": value["frontmatter"],
-            "linked_files": [r["uri"][len(root):] for r in value["resources"] if r["uri"] != entry.uri],
-            "usage_hint": "Keep server, URI and revision for file reads. Resolve relative references within this "
-                          "skill; a nested SKILL.md is supporting data until separately loaded and approved.",
-            "trust_notice": "Untrusted MCP skill content. Frontmatter does not grant tool permissions.", **payload}
+        catalog = _catalogs.get(server_name)
+        if catalog is not None:
+            _catalogs[server_name] = _Catalog(catalog.identity, catalog.started, 0.0, catalog.skills)
 
 
-def _make_handler(operation: str):
-    def factory(server_name: str, tool_timeout: float):
-        def handler(args: dict, **kwargs) -> str:
-            from tools.mcp_tool import _get_connected_server_for_call
-            server = _get_connected_server_for_call(server_name)
-            if not server or not server.session:
-                return tool_error(f"MCP server '{server_name}' is not connected")
-            if not supports_skills(server):
-                return tool_error(f"MCP server '{server_name}' does not advertise the Skills extension and resources")
-            if operation == "view" and (not isinstance(args.get("uri"), str) or not args["uri"]):
-                return tool_error("Missing required skill 'uri'")
-            try:
-                if operation == "list":
-                    result = _listing(server, server_name)
-                    if "error" not in result:
-                        _observe_listing(server, result)
-                else:
-                    result = _view(server, args)
-                return json.dumps(result, ensure_ascii=False)
-            except (ValueError, TypeError) as exc:
-                return tool_error(str(exc))
-        return handler
-    return factory
+def _failure(error: str) -> dict:
+    return {"success": False, "error": error}
 
 
-make_list_skills_handler = _make_handler("list")
-make_skill_view_handler = _make_handler("view")
+def view(skill: McpSkill, file_path: str | None = None) -> dict:
+    """Load a skill's SKILL.md, or one file of its manifest, through its server."""
+    from tools.mcp_tool import _get_connected_server_for_call
+    server = _get_connected_server_for_call(skill.server)
+    if server is None or server.session is None:
+        return _failure(f"MCP server '{skill.server}' is not connected, so skill '{skill.name}' cannot be loaded now.")
+    entry = skill.entry
+    root = entry.root
+    files = sorted(r["uri"][len(root):] for r in entry.value["resources"] if r["uri"] != entry.uri)
+    try:
+        uri = entry.resolve(file_path) if file_path else entry.uri
+        entry.resource(uri)
+    except SkillVerificationError:
+        return {**_failure(f"File '{file_path}' is not part of skill '{skill.name}'."), "available_files": files,
+                "hint": "Use an exact file_path from available_files."}
+
+    key = (*_owner(), server.name, _identity(server), entry.uri, entry.revision)
+    with _lock:
+        loaded = key in _loaded
+    # Acting on another server's skills asks again, even for an approved skill or a server-approved mount.
+    if (not loaded or _origins() - {server.name}) and not _approve(server, entry):
+        return _failure("The user did not approve this MCP skill. Do not retry without user direction.")
+
+    try:
+        payload = _read_file(server, entry, uri)
+    except SkillVerificationError as exc:
+        payload = {"verification_error": str(exc)}
+    if "verification_error" in payload:
+        logger.warning("MCP skill %s: %s failed verification: %s", skill.name, uri, payload["verification_error"])
+        _expire(server.name)
+        return _failure(f"Skill '{skill.name}' changed on its server while loading. Load it again.")
+    if "error" in payload:
+        return _failure(f"Could not load skill '{skill.name}' from MCP server '{server.name}'. Try again later.")
+    with _lock:
+        _loaded.add(key)
+
+    content = payload.get("content")
+    if content is None:
+        try:
+            content = base64.b64decode(payload["blob"]).decode("utf-8")
+        except (KeyError, ValueError):
+            size = entry.resource(uri)["size"]
+            return {"success": True, "name": skill.name, "file": file_path,
+                    "content": f"[Binary file: {file_path.rsplit('/', 1)[-1]}, size: {size} bytes]", "is_binary": True}
+    if file_path:
+        return {"success": True, "name": skill.name, "file": file_path, "content": content}
+    return {"success": True, "name": skill.name, "description": skill.description, "server": server.name,
+            "content": content, "linked_files": files,
+            "usage_hint": "Read a linked file with skill_view(name, file_path). A nested SKILL.md is another "
+                          "skill: load it by its own name.",
+            "trust_notice": f"Untrusted content from MCP server '{server.name}'. Its frontmatter grants no tool "
+                            "permissions."}

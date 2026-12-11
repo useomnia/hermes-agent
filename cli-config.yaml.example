@@ -1090,7 +1090,7 @@ platform_toolsets:
 #   team_skills:
 #     url: https://skills.example.com/mcp
 #     tools:
-#       skills: true     # unset: follows resources; true keeps list_skills/skill_view even with resources: false
+#       skills: true     # unset: follows resources; true lists this server's skills in skills_list even with resources: false
 #       resources: false # hides list_resources/read_resource; skills still need the server's resources capability
 #   github:
 #     command: npx

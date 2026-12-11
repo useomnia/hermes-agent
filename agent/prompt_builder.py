@@ -1639,6 +1639,26 @@ def _current_session_platform_hint() -> str:
         return ""
 
 
+def _mcp_skill_index_entries(disabled: "set[str]") -> "tuple[tuple[str, str, str], ...]":
+    """(name, description, category) of each skill connected MCP servers listed, as last read.
+
+    Reads the listings already in memory and never contacts a server, so a
+    session starting before a server connects sees its skills in skills_list only.
+    """
+    mcp_skills = sys.modules.get("tools.mcp_tool_skill_loading")
+    if mcp_skills is None:
+        return ()
+    try:
+        return tuple(
+            (skill.name, skill.description, skill.category or "general")
+            for skill in mcp_skills.known_skills()
+            if skill.name not in disabled
+        )
+    except Exception as e:
+        logger.debug("Could not read MCP skills for the skills index: %s", e)
+        return ()
+
+
 def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
@@ -1660,6 +1680,11 @@ def build_skills_system_prompt(
     are read-only — they appear in the index but new skills are always created
     in the local dir.  Ambiguous names use an unambiguous relative identifier when one exists.
 
+    Skills listed by connected MCP servers join the index as ``<server>:<skill path>``,
+    from the listings already in memory. The prompt is built once per session, so
+    like local skills, MCP skills that appear or change mid-session reach the index
+    in the next session; ``skills_list`` shows them at once.
+
     ``compact_categories`` (e.g. from the coding posture — see
     agent/coding_context.py) demotes whole categories to a names-only line in
     the rendered index. Nothing is ever hidden: every skill name stays
@@ -1668,15 +1693,16 @@ def build_skills_system_prompt(
     """
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
+    _platform_hint = _current_session_platform_hint()
+    disabled = get_disabled_skill_names(_platform_hint or None)
+    mcp_entries = _mcp_skill_index_entries(disabled)
 
-    if not skills_dir.exists() and not external_dirs:
+    if not skills_dir.exists() and not external_dirs and not mcp_entries:
         return ""
 
     # ── Layer 1: in-process LRU cache ─────────────────────────────────
     # Include the resolved platform so per-platform disabled-skill lists
     # produce distinct cache entries (gateway serves multiple platforms).
-    _platform_hint = _current_session_platform_hint()
-    disabled = get_disabled_skill_names(_platform_hint or None)
     cache_key = (
         str(skills_dir),
         tuple(str(d) for d in external_dirs),
@@ -1686,6 +1712,7 @@ def build_skills_system_prompt(
         tuple(sorted(disabled)),
         tuple(sorted(compact_categories or ())),
         agent_help_guidance,
+        mcp_entries,
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1814,6 +1841,18 @@ def build_skills_system_prompt(
         skills_by_category.setdefault(entry["category"], []).append(
             (entry["name"], entry["description"])
         )
+
+    # An MCP skill whose name skill_view would also resolve to a local or plugin
+    # skill is refused there, so it is left out here; skills_list flags it.
+    if mcp_entries:
+        conflicts = sys.modules["tools.mcp_tool_skill_loading"].name_conflicts(
+            [name for name, _, _ in mcp_entries], [skills_dir, *external_dirs]
+        )
+        if conflicts:
+            logger.warning("MCP skills %s share a name with a local or plugin skill", sorted(conflicts))
+        for name, desc, category in mcp_entries:
+            if name not in conflicts:
+                skills_by_category.setdefault(category, []).append((name, desc))
 
     # Posture-driven category demotion (e.g. non-coding skills while pairing
     # on code). Demoted categories stay in the index as a single names-only

@@ -2694,7 +2694,7 @@ class MCPServerTask:
         self.initialize_result = result
 
     async def _reload_in_place(self) -> None:
-        """Refresh capabilities, tools and utilities without closing the connection."""
+        """Refresh capabilities, tools, utilities and skills without closing the connection."""
         await self._refresh_capabilities()
         if self._advertises_tools():
             await self._refresh_tools()
@@ -2702,9 +2702,10 @@ class MCPServerTask:
             async with self._refresh_lock:
                 self._tools = []
                 self._sync_registered_tools()
-        from tools.mcp_tool_skill_loading import forget_server
+        from tools import mcp_tool_skill_loading as skills
 
-        forget_server(self.name)
+        skills.forget_server(self.name)
+        await skills.discover(self)
 
     def _negotiated_stateless_http(self) -> bool:
         """True when this HTTP connection negotiated the 2026-07-28 stateless protocol.
@@ -3636,19 +3637,22 @@ class MCPServerTask:
         self._ping_unsupported = False
         if self.session is None:
             return
-        if not self._advertises_tools():
+        if self._advertises_tools():
+            async with self._rpc_context():
+                self._tools = await _paginate_full_list(
+                    self.session.list_tools, "tools", self.name
+                )
+        else:
             logger.info(
                 "MCP server '%s': does not advertise 'tools' capability — "
                 "skipping tools/list (prompts/resources remain available)",
                 self.name,
             )
             self._tools = []
-            self._register_discovered_tools_if_needed()
-            return
-        async with self._rpc_context():
-            self._tools = await _paginate_full_list(
-                self.session.list_tools, "tools", self.name
-            )
+        # Skills are listed by skills_list, not registered as tools.
+        from tools import mcp_tool_skill_loading as skills
+
+        await skills.discover(self)
         self._register_discovered_tools_if_needed()
 
     def _register_discovered_tools_if_needed(self) -> None:
@@ -6586,7 +6590,7 @@ def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
 
 
 def _build_utility_schemas(server_name: str) -> List[dict]:
-    """Build schemas for the MCP utility tools (resources, prompts & skills).
+    """Build schemas for the MCP utility tools (resources & prompts).
 
     Returns a list of (schema, handler_factory_name) tuples encoded as dicts
     with keys: schema, handler_key.
@@ -6653,51 +6657,6 @@ def _build_utility_schemas(server_name: str) -> List[dict]:
                 },
             },
             "handler_key": "get_prompt",
-        },
-        {
-            "schema": {
-                "name": mcp_prefixed_tool_name(server_name, "list_skills"),
-                "description": (
-                    f"Discover remote skills (instructions and supporting files) from MCP server '{server_name}'. "
-                    "Load a skill by its URI with this server's skill_view tool."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                },
-            },
-            "handler_key": "list_skills",
-        },
-        {
-            "schema": {
-                "name": mcp_prefixed_tool_name(server_name, "skill_view"),
-                "description": (
-                    f"Load and verify an MCP skill from server '{server_name}', with user consent. "
-                    "Read supporting files with the URI and revision returned on load. Files are fetched on demand."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "uri": {
-                            "type": "string",
-                            "description": "Full SKILL.md URI, from list_skills or supplied directly",
-                        },
-                        "file_path": {
-                            "type": "string",
-                            "description": "Relative supporting file path; end with / to list a directory",
-                        },
-                        "revision": {
-                            "type": "string",
-                            "description": (
-                                "Revision returned on load; required for supporting files. "
-                                "Omit both revision and file_path to load or refresh SKILL.md."
-                            ),
-                        },
-                    },
-                    "required": ["uri"],
-                },
-            },
-            "handler_key": "skill_view",
         },
     ]
 
@@ -6867,16 +6826,7 @@ _UTILITY_CAPABILITY_ATTRS = {
     "read_resource": "resources",
     "list_prompts": "prompts",
     "get_prompt": "prompts",
-    "list_skills": "skills",
-    "skill_view": "skills",
 }
-
-_SKILL_UTILITIES = frozenset({"list_skills", "skill_view"})
-
-
-def _skills_enabled(tools_filter: dict, resources_enabled: bool) -> bool:
-    """``tools.skills`` decides when set; unset, skill utilities follow ``tools.resources``."""
-    return _parse_boolish(tools_filter.get("skills"), default=resources_enabled)
 
 
 def _track_mcp_tool_server(
@@ -6953,12 +6903,9 @@ def mcp_tool_credits_meta(tool_name: str) -> Optional[dict]:
 
 def _select_utility_schemas(server_name: str, server: MCPServerTask, config: dict) -> List[dict]:
     """Select utility schemas based on config and server capabilities."""
-    from tools.mcp_tool_skills import supports_skills
-
     tools_filter = config.get("tools") or {}
     resources_enabled = _parse_boolish(tools_filter.get("resources"), default=True)
     prompts_enabled = _parse_boolish(tools_filter.get("prompts"), default=True)
-    skills_enabled = _skills_enabled(tools_filter, resources_enabled)
 
     # ``initialize_result.capabilities`` is the source of truth: its sub-objects
     # (``resources``, ``prompts``) are non-None iff the server advertises that
@@ -6973,19 +6920,6 @@ def _select_utility_schemas(server_name: str, server: MCPServerTask, config: dic
     selected: List[dict] = []
     for entry in _build_utility_schemas(server_name):
         handler_key = entry["handler_key"]
-        if handler_key in _SKILL_UTILITIES:
-            # Skill files are read with resources/read, so the server must advertise
-            # resources as well as the extension, even when the generic resource
-            # utilities are turned off.
-            if skills_enabled and supports_skills(server):
-                selected.append(entry)
-            else:
-                logger.debug(
-                    "MCP server '%s': skipping utility '%s' "
-                    "(skills disabled, or Skills extension or resources not advertised)",
-                    server_name, handler_key,
-                )
-            continue
         if handler_key in {"list_resources", "read_resource"} and not resources_enabled:
             logger.debug("MCP server '%s': skipping utility '%s' (resources disabled)", server_name, handler_key)
             continue
@@ -7131,17 +7065,13 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
         )
         registered_names.append(tool_name_prefixed)
 
-    # Register MCP Resources, Prompts & Skills utility tools, filtered by config
-    # and only when the server actually supports the corresponding capability.
-    from tools import mcp_tool_skill_loading as _skills
-
+    # Register MCP Resources & Prompts utility tools, filtered by config and
+    # only when the server actually supports the corresponding capability.
     _handler_factories = {
         "list_resources": _make_list_resources_handler,
         "read_resource": _make_read_resource_handler,
         "list_prompts": _make_list_prompts_handler,
         "get_prompt": _make_get_prompt_handler,
-        "list_skills": _skills.make_list_skills_handler,
-        "skill_view": _skills.make_skill_view_handler,
     }
     check_fn = _make_check_fn(name)
     for entry in _select_utility_schemas(name, server, config):
@@ -7170,9 +7100,6 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             description=schema["description"],
         )
         _track_mcp_tool_server(util_name, name)
-        if handler_key in _SKILL_UTILITIES:
-            # Skill utilities only read; loading consent is their own gate.
-            _track_mcp_tool_read_only(util_name, True)
         registered_names.append(util_name)
 
     if registered_names:

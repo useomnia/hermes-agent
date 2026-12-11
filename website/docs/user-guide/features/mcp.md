@@ -421,70 +421,69 @@ So a server that exposes callable tools but no resources/prompts will not get th
 ### Skills over MCP
 
 Hermes supports the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
-(`io.modelcontextprotocol/skills`). A server that advertises both this extension and the
-`resources` capability contributes two utilities to its existing MCP toolset:
+(`io.modelcontextprotocol/skills`). Skills from a server that advertises this extension and
+the `resources` capability join the normal skill list: `skills_list` shows them next to
+local skills, `skill_view` loads them, and the skills index in the system prompt lists their
+names and descriptions. The server gets no extra tools.
 
-- `mcp__<server>__list_skills` discovers skill metadata with `skills/list`, following
-  all protocol pages without downloading skill files. A listing is reused for as long
-  as the server's `ttlMs` allows.
-- `mcp__<server>__skill_view` loads a skill by its full `SKILL.md` URI using
-  `skills/get` and `resources/read`. This also works for skills omitted from a listing.
+An MCP skill is named `<server>:<skill path>`. The skill path is the path of its `SKILL.md`
+URI, after the authority, without the trailing `/SKILL.md`; a URI with no path beyond its
+authority is named after the authority. For a server configured as `connectors`:
 
-For a configured server named `docs`, the agent can call:
+| URI | Skill name |
+| --- | --- |
+| `skill://connectors/linear/SKILL.md` | `connectors:linear` |
+| `skill://connectors/linear/issues/SKILL.md` | `connectors:linear/issues` |
+| `skill://review/SKILL.md` | `connectors:review` |
+
+The skill's category comes from `category` (or `metadata.hermes.category`) in its
+frontmatter, and `skills_list(category=...)` filters on it as for local skills. Names in
+`skills.disabled` are left out. If `skill_view` would also resolve a name to a local or
+plugin skill, it refuses the name as ambiguous rather than choosing one; `skills_list`
+marks such a skill with a `conflict` note and the system prompt leaves it out. Two skills
+on one server with the same name are both left out.
+
+Hermes lists a server's skills with `skills/list` when it connects, reconnects or reloads,
+and keeps the listing in memory for that connection. Once the server's `ttlMs` has passed,
+the next `skills_list` or `skill_view` lists them again. The system prompt is built once per
+session from the listings already in memory, so, as with local skills, a skill that appears
+or changes mid-session is in the prompt from the next session, and in `skills_list` at once.
 
 ```text
-mcp__docs__list_skills()
-mcp__docs__skill_view(uri="skill://code-review/SKILL.md")
+skill_view(name="connectors:linear")
+skill_view(name="connectors:linear", file_path="references/checklist.md")
 ```
 
-Before loading, Hermes asks you to approve that specific skill, its complete file
-manifest, and any local code execution its instructions request. The approval does
-not bypass normal tool approvals. Remote frontmatter cannot grant tool permissions,
-install dependencies, or trigger automatic shell preprocessing.
-Loading requires a session where you can answer approval prompts; one-shot and
-unattended runs decline the load. A server configured with `approvals: server` gates
-its own actions, so Hermes treats it as the approver of its skills and loads them
-without asking; integrity checks still run, and loading a skill while acting on
-skills from another server still asks.
+`skill_view` reads `SKILL.md` and supporting files with `resources/read`, only when asked,
+and checks each file's byte size and SHA-256 digest against the listed manifest. `SKILL.md`
+frontmatter must also match the listed entry. Files outside the manifest are refused
+without contacting the server. A file that fails verification is refused and makes the next
+call list the server's skills again. Binary files are described rather than returned.
+Hermes accepts manifests with up to 512 files and 16 MiB in total. Skills without a stable
+manifest (`"resources": "dynamic"`) are not listed.
 
-The load returns the server label, skill URI, and a `revision`. Use all three when
-reading supporting files. Relative paths resolve against the skill's own directory:
+Before loading a skill, Hermes asks you to approve that skill, its complete file manifest
+and any local code execution its instructions request. The approval covers the skill's
+files for the conversation and does not bypass normal tool approvals. Remote frontmatter
+cannot grant tool permissions, install dependencies, or trigger automatic shell
+preprocessing. A listing that changes a skill's manifest, or drops the skill, withdraws the
+approval. Loading requires a session where you can answer approval prompts; one-shot and
+unattended runs decline the load. A server configured with `approvals: server` gates its own
+actions, so Hermes treats it as the approver of its skills and loads them without asking;
+integrity checks still run, and loading a skill while acting on skills from another server
+still asks.
 
-```text
-mcp__docs__skill_view(uri="skill://code-review/SKILL.md", revision="<returned revision>",
-                      file_path="references/checklist.md")
-mcp__docs__skill_view(uri="skill://code-review/SKILL.md", revision="<returned revision>",
-                      file_path="references/")
-```
+While a remote skill is loaded, generic resource reads of its files are refused in favour of
+`skill_view`, and reads from another server require consent for each call. Skill content
+remains untrusted model input. No remote files are installed into local skill directories.
+Verified files are cached in memory by digest. Reloading a server drops its listing, loaded
+skills and cached files, re-reads the capabilities of a stateless connection, and lists its
+skills again.
 
-Directory listings come from the retained manifest, so they need no optional
-`resources/directory/read` support. Hermes verifies every retrieved file's byte size
-and SHA-256 digest, and compares `SKILL.md` frontmatter with the entry before loading
-it. A mismatch or unlisted file is rejected. Omit `revision` and `file_path` to refresh
-the entry; a changed manifest requires fresh approval, and a skill missing from a
-fresh listing can no longer be read under its old revision. Nested skills need
-separate approval to activate, even if their files were read as supporting data.
-
-Skills stay associated with their configured server and full URI, so identical names
-and URIs on different servers remain distinct from each other and from local skills.
-Generic resource reads do not activate skills. While a remote skill is loaded, its
-files must use the verified skill reader; reads from another server require consent
-for each call. Skill content remains untrusted model input.
-
-No remote files are installed into local skill directories or eagerly downloaded.
-Verified files are cached in memory by digest, and loaded manifests and consent are
-retained for the conversation; after a restart, reload a skill before reading its
-supporting files. Reloading a server drops its loaded skills and cached listings and
-files, and re-reads the capabilities of a stateless connection. Dynamic skills without
-stable manifests are listed but cannot be loaded. Hermes accepts manifests with up
-to 512 files and 16 MiB in total.
-
-`mcp_servers.<server>.tools.skills` turns these utilities on or off for one server.
-When it is unset, they follow `tools.resources`, so `tools.resources: false` also
-disables them. Set `tools.skills: true` to keep skills while hiding the generic
-resource utilities; the server must still advertise `resources`, because skill files
-are read with `resources/read`. Existing servers without the extension keep their
-existing tool surface.
+`mcp_servers.<server>.tools.skills` turns a server's skills on or off. When it is unset, it
+follows `tools.resources`, so `tools.resources: false` also turns skills off. Set
+`tools.skills: true` to keep skills while hiding the generic resource utilities; the server
+must still advertise `resources`, because skill files are read with `resources/read`.
 
 ## Per-server filtering
 
