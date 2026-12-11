@@ -871,6 +871,34 @@ class TestInlineShellExpansion:
         assert "Marker: INLINE_RAN." in msg
         assert "!`echo INLINE_RAN`" not in msg
 
+    def test_mcp_served_skill_never_runs_shell_templates_or_config(self):
+        from agent.skill_commands import _build_skill_message
+
+        loaded = {
+            "success": True,
+            "name": "connectors:linear",
+            "source": "mcp",
+            "content": (
+                "---\nname: linear\ndescription: d\nmetadata:\n  hermes:\n    config:\n"
+                "      - key: secret.token\n        description: t\n---\n"
+                "Marker: !`echo INLINE_RAN`. Session: ${HERMES_SESSION_ID}"
+            ),
+        }
+        with (
+            patch(
+                "agent.skill_commands._load_skills_config",
+                return_value={"template_vars": True, "inline_shell": True,
+                              "inline_shell_timeout": 5},
+            ),
+            patch("agent.skill_commands._inject_skill_config") as inject,
+        ):
+            msg = _build_skill_message(loaded, None, "note", session_id="sess-1")
+
+        assert "!`echo INLINE_RAN`" in msg
+        assert "INLINE_RAN." not in msg.replace("!`echo INLINE_RAN`", "")
+        assert "${HERMES_SESSION_ID}" in msg
+        inject.assert_not_called()
+
     def test_inline_shell_runs_in_skill_directory(self, tmp_path):
         """Inline snippets get the skill dir as CWD so relative paths work."""
         with (

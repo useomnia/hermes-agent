@@ -290,15 +290,18 @@ def _build_skill_message(
 ) -> str:
     """Format a loaded skill into a user/system message payload."""
     content = str(loaded_skill.get("content") or "")
+    # A skill an MCP server serves is remote text: it never runs shell commands,
+    # expands templates or reads local config on this host.
+    remote = loaded_skill.get("source") == "mcp"
 
     # ── Template substitution and inline-shell expansion ──
     # Done before anything else so downstream blocks (setup notes,
     # supporting-file hints) see the expanded content.
-    skills_cfg = _load_skills_config()
+    skills_cfg = {} if remote else _load_skills_config()
     if skills_cfg.get("inline_shell", False):
         timeout = int(skills_cfg.get("inline_shell_timeout", 10) or 10)
         content = _expand_inline_shell(content, skill_dir, timeout, session_id, skills_cfg.get("template_vars", True))
-    if skills_cfg.get("template_vars", True):
+    if not remote and skills_cfg.get("template_vars", True):
         content = _substitute_template_vars(content, skill_dir, session_id)
 
     from agent.skill_path_mapping import map_skill_dir_for_backend
@@ -319,7 +322,8 @@ def _build_skill_message(
         )
 
     # ── Inject resolved skill config values ──
-    _inject_skill_config(loaded_skill, parts)
+    if not remote:
+        _inject_skill_config(loaded_skill, parts)
 
     if loaded_skill.get("setup_skipped"):
         parts.extend(

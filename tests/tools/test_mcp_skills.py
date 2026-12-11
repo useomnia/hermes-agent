@@ -178,6 +178,9 @@ def test_mcp_skills_are_listed_even_before_any_local_skill_exists(connected):
     ("skill://linear/SKILL.md", "connectors:linear"),
     ("github://team/skills/linear/SKILL.md", "connectors:skills/linear"),
     ("file:///SKILL.md", None),
+    ("skill://connectors/lin%20ear/SKILL.md", None),
+    ("skill://connectors/linear/%60rm%60/SKILL.md", None),
+    ("skill://connectors/linear/-flag/SKILL.md", None),
 ])
 def test_skill_names_are_server_and_uri_path_without_skill_md(uri, name):
     assert loading._skill_name("connectors", uri) == name
@@ -327,7 +330,7 @@ def test_view_reads_a_supporting_file_without_asking_again(connected):
     server, consent = connected
     skill_view("connectors:linear")
     reference = skill_view("connectors:linear", file_path="references/check.md")
-    assert reference == {"success": True, "name": "connectors:linear", "file": "references/check.md",
+    assert reference == {"success": True, "name": "connectors:linear", "file": "references/check.md", "source": "mcp",
                          "content": "Check correctness.\n"}
     assert consent.call_count == 1
 
