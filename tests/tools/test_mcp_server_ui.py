@@ -43,6 +43,23 @@ def test_card_limit_counts_utf8_bytes(extra, caplog):
         publish.assert_called_once_with("call-1", card)
 
 
+@pytest.mark.parametrize(
+    "payload", [{"body": "before\x00after"}, {"outer": [{"\x00": "value"}]}]
+)
+def test_card_with_null_character_is_dropped(payload, caplog):
+    publish = Mock()
+    forward_server_ui({"omnia/card": {**CARD, "payload": payload}}, "call-1", publish)
+    publish.assert_not_called()
+    assert "Dropped MCP server UI card containing a null character" in caplog.text
+
+
+def test_card_can_contain_literal_json_escape():
+    card = {**CARD, "payload": {"body": r"literal \u0000"}}
+    publish = Mock()
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+    publish.assert_called_once_with("call-1", card)
+
+
 def test_failed_publisher_does_not_break_the_tool_result(caplog):
     publish = Mock(side_effect=RuntimeError)
     forward_server_ui({"omnia/card": CARD}, "call-1", publish)

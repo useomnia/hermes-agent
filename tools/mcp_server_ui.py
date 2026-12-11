@@ -57,6 +57,11 @@ def forward_server_ui(meta: object, call_id: str, publish: Callable) -> None:
     except (TypeError, ValueError, RecursionError):
         logger.warning("Dropped malformed MCP server UI card")
         return
+    # Remove escaped backslash pairs so literal text such as "\u0000"
+    # cannot be mistaken for the JSON escape PostgreSQL rejects.
+    if b"\\u0000" in encoded.replace(b"\\\\", b""):
+        logger.warning("Dropped MCP server UI card containing a null character")
+        return
     if len(encoded) > MAX_CARD_BYTES:
         logger.warning("Dropped oversized MCP server UI card")
         return
