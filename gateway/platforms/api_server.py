@@ -3824,6 +3824,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 },
                 "run_status": True,
                 "run_events_sse": True,
+                "run_mcp_server_ui": {"apiVersion": 1},
                 "run_stop": True,
                 "run_steer": True,
                 # Steers may carry app facts that wait for the next tool batch.
@@ -9621,6 +9622,11 @@ class APIServerAdapter(BasePlatformAdapter):
                     except RuntimeError:
                         pass
 
+                def _publish_server_ui(call_id: str, card: Dict[str, Any]) -> None:
+                    loop.call_soon_threadsafe(
+                        emitter.server_ui, call_id, _redact_response_extension_value(card),
+                    )
+
                 def _run_sync():
                     from gateway.session_context import clear_session_vars
                     from tools.approval import (
@@ -9642,6 +9648,8 @@ class APIServerAdapter(BasePlatformAdapter):
                         unregister_tool_approval_notify,
                     )
 
+                    from tools.mcp_server_ui import server_ui_scope
+
                     effective_task_id = session_id or run_id
                     approval_token = None
                     tool_approval_session_token = None
@@ -9650,7 +9658,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     user_input_token = None
                     dangerous_approval_registered = False
                     session_tokens = []
-                    with self._profile_scope(request_profile):
+                    with self._profile_scope(request_profile), server_ui_scope(_publish_server_ui):
                         try:
                             # Bind approval/session identity for this API run via
                             # contextvars so concurrent runs do not share process

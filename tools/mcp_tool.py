@@ -5342,7 +5342,7 @@ def _mark_server_call_started(server: Any) -> None:
         mark_tool_call()
 
 
-def _origin_call_metadata() -> dict[str, str]:
+def _origin_call_metadata() -> dict[str, str | int]:
     """Snapshot product origin ids before crossing onto the MCP event loop."""
     from gateway.session_context import get_session_env
 
@@ -5635,6 +5635,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     """
 
     def _handler(args: dict, **kwargs) -> str:
+        from tools.mcp_server_ui import (
+            CARD_META_KEY,
+            CARD_VERSION,
+            forward_server_ui,
+            server_ui_publisher,
+        )
+
         origin_meta = _origin_call_metadata()
 
         # Circuit breaker: if this server has failed too many times
@@ -5708,15 +5715,19 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         server_approvals = config.get("approvals") == "server"
         prefixed_tool_name = mcp_prefixed_tool_name(server_name, tool_name)
         call_id = ""
-        if server_approvals:
-            from mcp.types import InputRequiredResult
-
+        publish_card = server_ui_publisher(config)
+        if server_approvals or publish_card is not None:
             from tools.approval import get_current_tool_call_id
 
             call_id = get_current_tool_call_id()
+        if server_approvals:
+            from mcp.types import InputRequiredResult
+
             if not call_id:
                 return json.dumps({"error": "MCP server approval requires a tool call ID"})
             origin_meta["omnia/toolCallId"] = call_id
+        if publish_card is not None and call_id:
+            origin_meta[CARD_META_KEY] = CARD_VERSION
 
         async def _call(
             *, approval_attempt: _ApprovalRPCAttempt | None = None, skip_if_steered: bool = False,
@@ -5797,10 +5808,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
 
             def render(payload):
                 output = json.dumps(payload, ensure_ascii=False)
+                meta = mcp_field(result, "meta", "_meta")
+                if publish_card is not None and call_id and "error" not in payload:
+                    forward_server_ui(meta, call_id, publish_card)
                 if server_approvals:
-                    return _ServerApprovalFinal(
-                        output, getattr(result, "meta", None), error=payload.get("error"),
-                    )
+                    return _ServerApprovalFinal(output, meta, error=payload.get("error"))
                 return output
 
             # MCP CallToolResult has .content (list of content blocks) and

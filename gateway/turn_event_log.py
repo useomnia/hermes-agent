@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import MAX_TODO_ITEMS
 
+
+logger = logging.getLogger(__name__)
 
 TURN_EVENT_LOG_API_VERSION = 4
 DEFAULT_RUN_LOG_CAP_BYTES = 8 * 1024 * 1024
@@ -61,6 +64,7 @@ OMNIO_EXTENSION_EVENT_TYPES = frozenset({
     "response.omnio.compaction",
     "response.omnio.client_event",
     "response.omnio.gen_ui",
+    "response.omnio.server_ui",
     "response.omnio.shared_state",
     "response.omnio.task_list",
     "response.omnio.warmup",
@@ -830,6 +834,15 @@ class TurnEventEmitter:
             tool_call_id=call_id,
             **{payload_key: arguments},
         )
+
+    def server_ui(self, call_id: str, card: Dict[str, Any]) -> None:
+        """Attach at most one card to the current function-call item."""
+        state = self._function_calls.get(call_id)
+        if state is None or state.get("server_ui"):
+            logger.warning("Dropped MCP server UI card for a closed or already decorated call")
+            return
+        state["server_ui"] = True
+        self.omnio_event("response.omnio.server_ui", tool_call_id=call_id, **card)
 
     def function_call_done(self, call_id: str) -> None:
         state = self._function_calls.pop(call_id, None)

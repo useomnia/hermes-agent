@@ -236,6 +236,7 @@ async def test_capabilities_stamp_turn_event_log_without_changing_legacy_boolean
     assert response.status == 200
     assert payload["turn_event_log_api_version"] == TURN_EVENT_LOG_API_VERSION
     assert payload["features"]["run_events_sse"] is True
+    assert payload["features"]["run_mcp_server_ui"] == {"apiVersion": 1}
 
 
 def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
@@ -247,6 +248,7 @@ def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
         "response.omnio.compaction",
         "response.omnio.client_event",
         "response.omnio.gen_ui",
+        "response.omnio.server_ui",
         "response.omnio.shared_state",
         "response.omnio.task_list",
         "response.omnio.warmup",
@@ -294,6 +296,68 @@ def test_omnio_extension_event_types_are_explicit_and_namespaced() -> None:
     assert completed["choice"] == "continue"
     with pytest.raises(ValueError, match="unknown Omnio response event"):
         emitter.omnio_event("response.omnio.unregistered")
+
+
+def test_server_ui_emitter_keeps_one_card_per_call(caplog) -> None:
+    store = TurnEventLogStore()
+    log = store.create_run("run_card", "session-card")
+    emitter = TurnEventEmitter(store, "run_card", "session-card")
+    emitter.function_call_start("call-1", "tool")
+    card = {"version": 1, "kind": "test", "payload": {"title": "First"}}
+
+    emitter.server_ui("call-1", card)
+    emitter.server_ui("call-1", {**card, "payload": {"title": "Second"}})
+    emitter.function_call_done("call-1")
+    emitter.server_ui("call-1", card)
+    emitter.function_call_start("call-2", "tool")
+    emitter.server_ui("call-2", card)
+
+    events = [
+        json.loads(stored.frame.removeprefix(b"data: ").strip())
+        for stored in log.events
+    ]
+    cards = [event for event in events if event["type"] == "response.omnio.server_ui"]
+    assert cards == [
+        {"type": "response.omnio.server_ui", "sequence_number": 2, "tool_call_id": "call-1", **card},
+        {"type": "response.omnio.server_ui", "sequence_number": 5, "tool_call_id": "call-2", **card},
+    ]
+    assert caplog.text.count("Dropped MCP server UI card") == 2
+
+
+@pytest.mark.asyncio
+async def test_run_routes_mcp_server_ui_to_its_response_stream() -> None:
+    from tools.mcp_server_ui import forward_server_ui, server_ui_publisher
+
+    adapter = _make_adapter()
+    tool_name = "mcp_example_greet"
+    call_id = "call-card"
+    card = {"version": 1, "kind": "test", "payload": {"title": "Welcome"}}
+
+    def build_agent(**callbacks: Any) -> MagicMock:
+        def run(**_kwargs: Any) -> Dict[str, Any]:
+            callbacks["tool_start_callback"](call_id, tool_name, {"private": "RAW_ARGS"})
+            publish = server_ui_publisher({"server_ui": True})
+            if publish is None:
+                raise AssertionError("MCP cards require a Turn publisher")
+            forward_server_ui({"omnia/card": card}, call_id, publish)
+            callbacks["tool_complete_callback"](call_id, tool_name, {}, "RAW_RESULT")
+            return {"final_response": "done", "messages": []}
+
+        return _agent(run)
+
+    async with TestClient(TestServer(_make_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", side_effect=build_agent):
+            started = await client.post("/v1/runs", json={"input": "use a tool"})
+            run_id = (await started.json())["run_id"]
+            response = await client.get(f"/v1/runs/{run_id}/events")
+            body = await response.text()
+
+    events = _sse_events(body)
+    server_ui = next(event for event in events if event["type"] == "response.omnio.server_ui")
+    assert server_ui["tool_call_id"] == call_id
+    assert {key: server_ui[key] for key in card} == card
+    assert "RAW_ARGS" not in body
+    assert "RAW_RESULT" not in body
 
 
 def test_task_list_emitter_bounds_and_filters_todo_items() -> None:

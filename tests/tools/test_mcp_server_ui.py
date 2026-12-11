@@ -1,0 +1,49 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from tools.mcp_server_ui import MAX_CARD_BYTES, forward_server_ui
+
+CARD = {"version": 1, "kind": "test", "payload": {"body": ""}}
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        None,
+        [CARD, CARD],
+        {**CARD, "version": True},
+        {**CARD, "version": 2},
+        {**CARD, "kind": ""},
+        {**CARD, "payload": []},
+        {**CARD, "payload": {"broken": float("nan")}},
+    ],
+)
+def test_malformed_card_does_not_publish(card, caplog):
+    publish = Mock()
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+    publish.assert_not_called()
+    assert "Dropped malformed MCP server UI card" in caplog.text
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_card_limit_counts_utf8_bytes(extra, caplog):
+    overhead = len(json.dumps(CARD, separators=(",", ":")).encode())
+    count = MAX_CARD_BYTES - overhead + extra
+    card = {**CARD, "payload": {"body": "é" * (count // 2) + "x" * (count % 2)}}
+    publish = Mock()
+
+    forward_server_ui({"omnia/card": card}, "call-1", publish)
+
+    if extra:
+        publish.assert_not_called()
+        assert "Dropped oversized MCP server UI card" in caplog.text
+    else:
+        publish.assert_called_once_with("call-1", card)
+
+
+def test_failed_publisher_does_not_break_the_tool_result(caplog):
+    publish = Mock(side_effect=RuntimeError)
+    forward_server_ui({"omnia/card": CARD}, "call-1", publish)
+    assert "Could not publish MCP server UI card" in caplog.text
