@@ -16,7 +16,7 @@ class _Server:
         self.stopped = False
         self.refresh_error: Exception | None = None
 
-    async def _refresh_tools(self) -> None:
+    async def _reload_in_place(self) -> None:
         if self.refresh_error is not None:
             raise self.refresh_error
         self.refreshes += 1

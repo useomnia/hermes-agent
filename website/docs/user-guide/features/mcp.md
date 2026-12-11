@@ -417,6 +417,7 @@ These utility tools are now capability-aware:
 - Hermes only registers prompt utilities if the MCP session actually supports prompt operations
 
 So a server that exposes callable tools but no resources/prompts will not get those extra wrappers.
+
 ### Skills over MCP
 
 Hermes supports the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
@@ -424,7 +425,8 @@ Hermes supports the [Skills extension](https://modelcontextprotocol.io/extension
 `resources` capability contributes two utilities to its existing MCP toolset:
 
 - `mcp__<server>__list_skills` discovers skill metadata with `skills/list`, following
-  all protocol pages without downloading skill files.
+  all protocol pages without downloading skill files. A listing is reused for as long
+  as the server's `ttlMs` allows.
 - `mcp__<server>__skill_view` loads a skill by its full `SKILL.md` URI using
   `skills/get` and `resources/read`. This also works for skills omitted from a listing.
 
@@ -440,7 +442,10 @@ manifest, and any local code execution its instructions request. The approval do
 not bypass normal tool approvals. Remote frontmatter cannot grant tool permissions,
 install dependencies, or trigger automatic shell preprocessing.
 Loading requires a session where you can answer approval prompts; one-shot and
-unattended runs decline the load.
+unattended runs decline the load. A server configured with `approvals: server` gates
+its own actions, so Hermes treats it as the approver of its skills and loads them
+without asking; integrity checks still run, and loading a skill while acting on
+skills from another server still asks.
 
 The load returns the server label, skill URI, and a `revision`. Use all three when
 reading supporting files. Relative paths resolve against the skill's own directory:
@@ -456,8 +461,9 @@ Directory listings come from the retained manifest, so they need no optional
 `resources/directory/read` support. Hermes verifies every retrieved file's byte size
 and SHA-256 digest, and compares `SKILL.md` frontmatter with the entry before loading
 it. A mismatch or unlisted file is rejected. Omit `revision` and `file_path` to refresh
-the entry; a changed manifest requires fresh approval. Nested skills need separate
-approval to activate, even if their files were read as supporting data.
+the entry; a changed manifest requires fresh approval, and a skill missing from a
+fresh listing can no longer be read under its old revision. Nested skills need
+separate approval to activate, even if their files were read as supporting data.
 
 Skills stay associated with their configured server and full URI, so identical names
 and URIs on different servers remain distinct from each other and from local skills.
@@ -466,16 +472,19 @@ files must use the verified skill reader; reads from another server require cons
 for each call. Skill content remains untrusted model input.
 
 No remote files are installed into local skill directories or eagerly downloaded.
-Loaded manifests and consent are retained for the conversation in memory; after a
-restart, reload a skill before reading its supporting files. Dynamic skills without
+Verified files are cached in memory by digest, and loaded manifests and consent are
+retained for the conversation; after a restart, reload a skill before reading its
+supporting files. Reloading a server drops its loaded skills and cached listings and
+files, and re-reads the capabilities of a stateless connection. Dynamic skills without
 stable manifests are listed but cannot be loaded. Hermes accepts manifests with up
 to 512 files and 16 MiB in total.
 
-To disable these utilities for one server, set `mcp_servers.<server>.tools.skills: false`.
-Setting `tools.resources: false` also disables Skills utilities. Existing servers
-without the extension keep their existing tool surface. These settings take effect
-on the next MCP connection; a loaded conversation's prompt is not rebuilt.
-
+`mcp_servers.<server>.tools.skills` turns these utilities on or off for one server.
+When it is unset, they follow `tools.resources`, so `tools.resources: false` also
+disables them. Set `tools.skills: true` to keep skills while hiding the generic
+resource utilities; the server must still advertise `resources`, because skill files
+are read with `resources/read`. Existing servers without the extension keep their
+existing tool surface.
 
 ## Per-server filtering
 

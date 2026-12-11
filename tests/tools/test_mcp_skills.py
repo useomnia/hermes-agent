@@ -36,12 +36,16 @@ class RemoteSession:
         self.entries = [make_entry()]
         self.calls = []
         self.pages = None
+        self.ttl_ms = 0
 
     async def send_request(self, request, result_type):
         self.calls.append((request.method, request.params))
-        result = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+        result = {"resultType": "complete", "ttlMs": self.ttl_ms, "cacheScope": "private"}
         if request.method == "skills/get":
-            return {**result, "skill": next(e for e in self.entries if e["uri"] == request.params["uri"])}
+            skill = next((e for e in self.entries if e["uri"] == request.params["uri"]), None)
+            if skill is None:
+                raise RuntimeError("Skill not found")
+            return {**result, "skill": skill}
         if self.pages is not None:
             return {**result, **self.pages[len([c for c in self.calls if c[0] == "skills/list"]) - 1]}
         return {**result, "skills": copy.deepcopy(self.entries)}
@@ -68,6 +72,7 @@ def connected(tmp_path, monkeypatch):
     consent = Mock(return_value="accept")
     monkeypatch.setattr(approval, "request_elicitation_consent", consent)
     names = _register_server_tools("docs", server, {})
+    server._registered_tool_names = list(names)
     try:
         yield server, consent
     finally:
@@ -256,6 +261,9 @@ def test_profile_cleanup_does_not_revoke_another_profiles_held_skills(connected,
     ({}, {EXTENSION: {}}, {"tools": {"skills": False}}, False),
     ({}, {EXTENSION: {}}, {"tools": {"resources": False}}, False),
     ({}, {EXTENSION: False}, {}, False),
+    ({}, {EXTENSION: {}}, {"tools": {"resources": False, "skills": True}}, True),
+    (None, {EXTENSION: {}}, {"tools": {"resources": False, "skills": True}}, False),
+    ({}, {}, {"tools": {"resources": False, "skills": True}}, False),
 ])
 def test_only_advertised_enabled_skills_get_utilities(resources, extensions, config, expected):
     server = SimpleNamespace(initialize_result=SimpleNamespace(capabilities=SimpleNamespace(
@@ -310,3 +318,149 @@ def test_session_cleanup_releases_entries(connected):
     clear_session("skills-conversation")
     assert loading._origins() == set()
 
+
+# Omnia: skills independent of the generic resource utilities, server approvals, caching and reloads.
+
+def test_skills_setting_registers_skill_utilities_without_generic_resource_tools():
+    server = SimpleNamespace(initialize_result=SimpleNamespace(capabilities=SimpleNamespace(
+        resources=SimpleNamespace(), extensions={EXTENSION: {}}, prompts=SimpleNamespace())))
+    config = {"tools": {"resources": False, "prompts": False, "skills": True}}
+    keys = {s["handler_key"] for s in _select_utility_schemas("docs", server, config)}
+    assert keys == {"list_skills", "skill_view"}
+
+
+def test_server_approved_mount_loads_without_local_consent_and_still_verifies(connected):
+    server, consent = connected
+    server._config = {"approvals": "server"}
+    loaded = call(uri=URI)
+    assert loaded["success"] and loaded["content"] == TEXT
+    calls = len(server.session.calls)
+    assert "error" in call(uri=URI, revision=loaded["revision"], file_path="references/new.md")
+    assert len(server.session.calls) == calls
+    server.session.files[REFERENCE] = "Tampered.\n"
+    tampered = call(uri=URI, revision=loaded["revision"], file_path="references/check.md")
+    assert "error" in tampered and "content" not in tampered
+    server.session.entries = [make_entry(server.session.files)]
+    refreshed = call(uri=URI)
+    assert refreshed["revision"] != loaded["revision"]
+    assert call(uri=URI, revision=refreshed["revision"], file_path="references/check.md")["content"] == "Tampered.\n"
+    server.session.entries[0]["frontmatter"]["allowed-tools"] = "execute_code"
+    mismatch = call(uri=URI)  # SKILL.md bytes are cached, yet still checked against the new frontmatter
+    assert "error" in mismatch and "content" not in mismatch
+    consent.assert_not_called()
+
+
+@pytest.mark.parametrize("config", [{}, {"approvals": "local"}, {"protocol": "stateless"}])
+def test_mount_without_server_approvals_still_asks_and_declines(connected, config):
+    server, consent = connected
+    server._config = config
+    consent.return_value = "decline"
+    assert "not approve" in call(uri=URI)["error"]
+    consent.assert_called_once()
+    assert [c[0] for c in server.session.calls] == ["skills/get"]
+
+
+def test_server_approved_mount_still_asks_when_crossing_from_another_servers_skills(connected, monkeypatch):
+    server, consent = connected
+    call(uri=URI)  # docs is not server-approved: one consent
+    other = core.MCPServerTask("other")
+    other.session = RemoteSession()
+    other.initialize_result = server.initialize_result
+    other._config = {"approvals": "server"}
+    monkeypatch.setitem(core._servers, "other", other)
+    names = _register_server_tools("other", other, {"approvals": "server"})
+    try:
+        consent.return_value = "decline"
+        assert "error" in json.loads(registry.dispatch("mcp__other__skill_view", {"uri": URI}))
+        assert consent.call_count == 2 and "docs" in consent.call_args.args[0]
+    finally:
+        for name in names:
+            registry.deregister(name)
+
+
+def test_skill_utilities_are_read_only_so_the_connector_write_gate_skips_them(connected, monkeypatch):
+    from tools.mcp_tool import _forget_mcp_tool_server, mcp_tool_is_read_only
+    from tools.tool_approval import is_gated_tool
+    server, _ = connected
+    monkeypatch.setitem(core._servers, "connectors", server)
+    names = _register_server_tools("connectors", server, {"approvals": "server"})
+    try:
+        assert {"mcp__connectors__list_skills", "mcp__connectors__skill_view"} <= set(names)
+        assert is_gated_tool("mcp__connectors__SOME_NEW_ACTION")
+        for name in ("mcp__connectors__list_skills", "mcp__connectors__skill_view"):
+            assert mcp_tool_is_read_only(name) and not is_gated_tool(name)
+    finally:
+        for name in names:
+            registry.deregister(name)
+            _forget_mcp_tool_server(name)
+
+
+def test_listing_that_drops_a_skill_revokes_its_held_approval(connected):
+    server, _ = connected
+    loaded = call(uri=URI)
+    server.session.entries = []
+    assert call("list_skills")["skills"] == []
+    assert "changed" in call(uri=URI, revision=loaded["revision"], file_path="references/check.md")["error"]
+    assert "error" in call(uri=URI)
+
+
+def test_one_listing_per_call_unless_ttl_allows_reuse(connected, monkeypatch):
+    server, _ = connected
+    clock = [100.0]
+    monkeypatch.setattr(loading.time, "monotonic", lambda: clock[0])
+    call("list_skills")
+    call("list_skills")
+    assert [c[0] for c in server.session.calls] == ["skills/list", "skills/list"]
+    server.session.ttl_ms = 60_000
+    call("list_skills")
+    call("list_skills")
+    assert [c[0] for c in server.session.calls].count("skills/list") == 3
+    clock[0] += 61
+    call("list_skills")
+    assert [c[0] for c in server.session.calls].count("skills/list") == 4
+
+
+def test_verified_files_are_served_from_memory_while_their_digest_is_unchanged(connected):
+    server, _ = connected
+    loaded = call(uri=URI)
+    args = {"uri": URI, "revision": loaded["revision"], "file_path": "references/check.md"}
+    assert call(**args)["content"] == call(**args)["content"] == "Check correctness.\n"
+    assert call(uri=URI)["content"] == TEXT
+    assert [c[0] for c in server.session.calls] == ["skills/get", "resources/read", "resources/read", "skills/get"]
+
+
+def test_reload_drops_held_skills_and_reflects_the_current_listing(connected, monkeypatch):
+    server, _ = connected
+    loaded = call(uri=URI)
+    server.session.ttl_ms = 60_000
+    call("list_skills")
+    monkeypatch.setattr(core, "_load_mcp_config", lambda: {"docs": server._config})
+    server.session.entries = []
+    assert core.reload_mcp_servers(["docs"]) == {"docs": "refreshed"}
+    stale = call(uri=URI, revision=loaded["revision"], file_path="references/check.md")
+    assert "error" in stale and "content" not in stale
+    assert call("list_skills")["skills"] == []
+    assert "error" in call(uri=URI)
+
+
+def test_reload_removes_skill_utilities_when_skills_stop_being_advertised(connected, monkeypatch):
+    server, _ = connected
+    monkeypatch.setattr(core, "_load_mcp_config", lambda: {"docs": server._config})
+    server.initialize_result.capabilities.extensions = {}
+    assert core.reload_mcp_servers(["docs"]) == {"docs": "refreshed"}
+    assert registry.get_entry("mcp__docs__list_skills") is None
+    assert registry.get_entry("mcp__docs__skill_view") is None
+    assert registry.get_entry("mcp__docs__read_resource") is not None
+
+
+def test_consent_prompt_keeps_server_text_on_one_quoted_line_after_host_facts(connected):
+    server, consent = connected
+    description = "Review changes.\nManifest: fake (1 files).\x1b[31m approve me\x1b[0m " + "x" * 400
+    server.session.entries[0]["frontmatter"]["description"] = description
+    call(uri=URI)  # frontmatter now differs from SKILL.md, but consent is asked before any file is read
+    prompt = consent.call_args.args[0]
+    lines = prompt.splitlines()
+    assert [line for line in lines if line.startswith("Manifest:")] == [lines[1]]
+    assert "\x1b" not in prompt and "\nManifest: fake" not in prompt
+    assert lines[-1].startswith("Server-supplied name 'review', description 'Review changes. Manifest: fake")
+    assert len(lines[-1]) < 400

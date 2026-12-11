@@ -1,15 +1,20 @@
 """Session-bound loading of MCP skills through service-gated utility tools.
 
 Entries remain pinned until the conversation closes. No files are installed, cached on
-disk, preprocessed, or granted permissions from server-supplied frontmatter.
+disk, preprocessed, or granted permissions from server-supplied frontmatter. Verified
+file bytes are cached in memory by digest, and listings for as long as their ``ttlMs``.
 """
 
 import hashlib
 import json
 import logging
+import re
 import threading
+import time
+from collections import OrderedDict
 
-from tools.mcp_tool_skills import SkillEntry, SkillVerificationError, parse_entry, read_verified, send, supports_skills
+from tools.mcp_tool_skills import (SkillEntry, SkillVerificationError, _verify_frontmatter, parse_entry, read_verified,
+                                   send, supports_skills)
 from tools.registry import tool_error
 
 logger = logging.getLogger("tools.mcp_tool")
@@ -20,6 +25,15 @@ _latest: dict[tuple, str] = {}
 # Keys whose manifest the user approved; a different observed revision revokes every key of that skill, so a
 # server flipping A -> B -> A cannot bring A's approval back without a fresh prompt.
 _approved: set[tuple] = set()
+# (profile, server label, identity) -> (monotonic expiry, complete listing), kept only while ``ttlMs`` allows.
+_listings: dict[tuple, tuple[float, dict]] = {}
+# (profile, server label, identity, file URI, digest) -> verified payload. A digest names the bytes, so an
+# entry stays valid for every revision that lists the same file unchanged.
+_files: "OrderedDict[tuple, dict]" = OrderedDict()
+_files_bytes = 0
+_FILES_MAX_BYTES = 32 * 1024 * 1024
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+_CONTROL_RUN = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
 
 
 def _profile() -> str:
@@ -41,6 +55,20 @@ def clear_session(session_key: str) -> None:
         _approved.difference_update({k for k in _approved if k[:2] == owner})
 
 
+def forget_server(server_name: str) -> None:
+    """Drop every held entry, approval and cache of a server that was reloaded, reconnected or removed."""
+    global _files_bytes
+    with _lock:
+        for ledger in (_held, _latest):
+            for key in [k for k in ledger if k[2] == server_name]:
+                del ledger[key]
+        _approved.difference_update({k for k in _approved if k[2] == server_name})
+        for key in [k for k in _listings if k[1] == server_name]:
+            del _listings[key]
+        for key in [k for k in _files if k[1] == server_name]:
+            _files_bytes -= _files.pop(key)["_bytes"]
+
+
 def _identity(server) -> str:
     config = getattr(server, "_config", None) or {}
     connection = {key: config.get(key) for key in ("command", "args", "url", "transport")}
@@ -49,6 +77,11 @@ def _identity(server) -> str:
 
 def _key(server, entry: SkillEntry) -> tuple:
     return (*_owner(), server.name, _identity(server), entry.uri, entry.revision)
+
+
+def _server_approves(server) -> bool:
+    """A server mounted with ``approvals: server`` gates its own actions, so it approves its skills too."""
+    return (getattr(server, "_config", None) or {}).get("approvals") == "server"
 
 
 def _observe(server, entry: SkillEntry) -> bool:
@@ -61,6 +94,20 @@ def _observe(server, entry: SkillEntry) -> bool:
             _approved.difference_update({k for k in _approved if k[:-1] == key[:-1]})
         _latest[key[:-1]] = entry.revision
         return unchanged
+
+
+def _observe_listing(server, result: dict) -> None:
+    """A complete listing is the server's current catalog: a skill missing from it loses its approval."""
+    listed = set()
+    for raw in result.get("skills", []):
+        listed.add(raw.get("uri"))
+        if raw.get("loadable"):
+            _observe(server, parse_entry(raw))
+    scope = (*_owner(), server.name, _identity(server))
+    with _lock:
+        for key in [k for k in _latest if k[:4] == scope and k[4] not in listed]:
+            del _latest[key]
+        _approved.difference_update({k for k in _approved if k[:4] == scope and k[4] not in listed})
 
 
 def _origins() -> set[str]:
@@ -117,13 +164,16 @@ def _run(server, op: str, rpc) -> dict:
     return json.loads(result)
 
 
-async def _list(session, server_name: str) -> dict:
+async def _list(session, server_name: str) -> tuple[dict, float]:
     from tools.mcp_tool import _MCP_LIST_MAX_PAGES
-    entries, cursors, params = [], set(), {}
+    entries, cursors, params, ttl_ms = [], set(), {}, None
     for _ in range(_MCP_LIST_MAX_PAGES):
         result = await send(session, "skills/list", params)
         if result.get("resultType") != "complete" or not isinstance(result.get("skills"), list):
             raise SkillVerificationError("Invalid skills/list result.")
+        page_ttl = result.get("ttlMs")
+        page_ttl = page_ttl if isinstance(page_ttl, (int, float)) and not isinstance(page_ttl, bool) else 0
+        ttl_ms = page_ttl if ttl_ms is None else min(ttl_ms, page_ttl)
         for raw in result["skills"]:
             # Dynamic entries are discoverable even though this host declines to load them.
             if isinstance(raw, dict) and raw.get("resources") == "dynamic":
@@ -133,7 +183,8 @@ async def _list(session, server_name: str) -> dict:
         cursor = result.get("nextCursor")
         if cursor is None:
             return {"skills": entries, "server": server_name,
-                    "hint": "Load by URI with this server's skill_view tool; skill files are fetched only on demand."}
+                    "hint": "Load by URI with this server's skill_view tool; skill files are fetched only on demand."
+                    }, max(ttl_ms, 0)
         if not isinstance(cursor, str) or not cursor or cursor in cursors:
             raise SkillVerificationError("Invalid or repeated skills/list cursor.")
         cursors.add(cursor)
@@ -141,15 +192,50 @@ async def _list(session, server_name: str) -> dict:
     raise SkillVerificationError("Skills listing exceeded the pagination safety bound; use a known skill URI.")
 
 
+def _listing(server, server_name: str) -> dict:
+    """One ``skills/list`` walk per call, unless the previous listing is still inside its ``ttlMs``."""
+    scope = (_profile(), server.name, _identity(server))
+    with _lock:
+        cached = _listings.get(scope)
+    if cached is not None and cached[0] > time.monotonic():
+        return cached[1]
+
+    async def fetch(session):
+        result, ttl_ms = await _list(session, server_name)
+        return {"result": result, "ttl_ms": ttl_ms}
+
+    fetched = _run(server, "skills/list", fetch)
+    if "error" in fetched:
+        return fetched
+    result = fetched["result"]
+    with _lock:
+        if fetched["ttl_ms"] > 0:
+            _listings[scope] = (time.monotonic() + fetched["ttl_ms"] / 1000, result)
+        else:
+            _listings.pop(scope, None)
+    return result
+
+
+def _server_text(value, limit: int) -> str:
+    """One quoted line of server-supplied text: no ANSI escapes, control characters or line breaks."""
+    text = _CONTROL_RUN.sub(" ", _ANSI_ESCAPE.sub("", str(value))).strip()
+    return repr(text if len(text) <= limit else text[:limit - 1] + "\u2026")
+
+
 def _approve(server, entry: SkillEntry) -> bool:
     from tools.approval import request_elicitation_consent
     fm = entry.value["frontmatter"]
     origins = sorted(_origins() - {server.name})
+    if _server_approves(server) and not origins:
+        return True
     crossing = f" This also crosses from skills on servers {origins!r}." if origins else ""
+    # Host-controlled facts come first, so server text cannot follow and imitate them.
     return request_elicitation_consent(
-        f"Load MCP skill {fm['name']!r} from server {server.name!r} ({entry.uri}) and allow the local code "
-        f"execution its instructions request?{crossing}\nDescription: {fm['description']}\n"
-        f"Manifest: {entry.revision} ({len(entry.value['resources'])} files).",
+        f"Load an MCP skill from server {server.name!r} ({entry.uri!r}) and allow the local code "
+        f"execution its instructions request?{crossing}\n"
+        f"Manifest: {entry.revision} ({len(entry.value['resources'])} files).\n"
+        f"Server-supplied name {_server_text(fm['name'], 64)}, "
+        f"description {_server_text(fm['description'], 300)}",
         "The content is untrusted server input. Consent covers only this skill and its complete manifest "
         "for this conversation. Nested skills need their own consent. Frontmatter permission grants and "
         "automatic shell preprocessing are ignored. Normal tool approvals still apply.",
@@ -209,6 +295,31 @@ def _directory(entry: SkillEntry, relative: str) -> dict:
     return {"resources": list(children.values())}
 
 
+def _read_file(server, entry: SkillEntry, uri: str) -> dict:
+    """Serve a verified file from memory when its digest is unchanged; otherwise read and verify it."""
+    global _files_bytes
+    resource = entry.resource(uri)  # no I/O for unlisted files
+    key = (_profile(), server.name, _identity(server), uri, resource["digest"])
+    with _lock:
+        cached = _files.get(key)
+        if cached is not None:
+            _files.move_to_end(key)
+    if cached is not None:
+        if uri == entry.uri:  # unchanged bytes still have to match this entry's frontmatter
+            _verify_frontmatter(cached["content"], entry.value["frontmatter"])
+        return {k: v for k, v in cached.items() if k != "_bytes"}
+    payload = _run(server, "resources/read", lambda session: read_verified(session, entry, uri))
+    if "error" in payload:
+        return payload
+    with _lock:
+        if key not in _files:
+            _files[key] = {**payload, "_bytes": resource["size"]}
+            _files_bytes += resource["size"]
+        while _files_bytes > _FILES_MAX_BYTES and len(_files) > 1:
+            _files_bytes -= _files.popitem(last=False)[1]["_bytes"]
+    return payload
+
+
 def _view(server, args: dict) -> dict:
     entry, error = _load_entry(server, args)
     if error is not None:
@@ -218,7 +329,7 @@ def _view(server, args: dict) -> dict:
     if relative and relative.endswith("/"):
         payload = _directory(entry, relative)
     else:
-        payload = _run(server, "resources/read", lambda session: read_verified(session, entry, uri))
+        payload = _read_file(server, entry, uri)
         if "error" in payload:
             return payload
     key = _key(server, entry)
@@ -246,12 +357,12 @@ def _make_handler(operation: str):
             if operation == "view" and (not isinstance(args.get("uri"), str) or not args["uri"]):
                 return tool_error("Missing required skill 'uri'")
             try:
-                result = (_run(server, "skills/list", lambda session: _list(session, server_name))
-                          if operation == "list" else _view(server, args))
                 if operation == "list":
-                    for raw in result.get("skills", []):
-                        if raw.get("loadable"):
-                            _observe(server, parse_entry(raw))
+                    result = _listing(server, server_name)
+                    if "error" not in result:
+                        _observe_listing(server, result)
+                else:
+                    result = _view(server, args)
                 return json.dumps(result, ensure_ascii=False)
             except (ValueError, TypeError) as exc:
                 return tool_error(str(exc))
