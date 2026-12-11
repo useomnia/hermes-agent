@@ -1640,10 +1640,12 @@ def _current_session_platform_hint() -> str:
 
 
 def _mcp_skill_index_entries(disabled: "set[str]") -> "tuple[tuple[str, str, str], ...]":
-    """(name, description, category) of each skill connected MCP servers listed, as last read.
+    """(name, description, category) of each skill connected MCP servers list.
 
-    Reads the listings already in memory and never contacts a server, so a
-    session starting before a server connects sees its skills in skills_list only.
+    Uses the listings in memory and re-reads an expired one within a short
+    deadline, so a session starting after a listing's ``ttlMs`` still indexes its
+    skills. A session starting before a server connects, or whose re-read fails,
+    sees that server's skills in skills_list only.
     """
     mcp_skills = sys.modules.get("tools.mcp_tool_skill_loading")
     if mcp_skills is None:
@@ -1651,7 +1653,7 @@ def _mcp_skill_index_entries(disabled: "set[str]") -> "tuple[tuple[str, str, str
     try:
         return tuple(
             (skill.name, skill.description, skill.category or "general")
-            for skill in mcp_skills.known_skills()
+            for skill in mcp_skills.index_skills()
             if skill.name not in disabled
         )
     except Exception as e:
@@ -1681,7 +1683,7 @@ def build_skills_system_prompt(
     in the local dir.  Ambiguous names use an unambiguous relative identifier when one exists.
 
     Skills listed by connected MCP servers join the index as ``<server>:<skill path>``,
-    from the listings already in memory. The prompt is built once per session, so
+    re-reading a listing whose ``ttlMs`` has passed. The prompt is built once per session, so
     like local skills, MCP skills that appear or change mid-session reach the index
     in the next session; ``skills_list`` shows them at once.
 

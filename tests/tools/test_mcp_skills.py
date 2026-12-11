@@ -231,7 +231,7 @@ def test_failed_discovery_leaves_skills_unlisted_until_the_next_listing(connecte
 
     server.session.send_request = fail
     discover(server)
-    assert loading.known_skills() == []
+    assert "connectors" not in loading._catalogs
     server.session.send_request = broken
     assert "connectors:linear" in listed(skills_list())
 
@@ -288,10 +288,9 @@ def test_expired_listing_is_absent_when_refresh_fails(connected, listing_clock, 
 
     calls = len(server.session.calls)
     assert "connectors:linear" not in build_skills_system_prompt()
-    assert len(server.session.calls) == calls
     assert skills_list()["skills"] == []
     assert "not found" in skill_view("connectors:linear")["error"]
-    assert methods(server)[calls:] == ["skills/list", "skills/list"]
+    assert methods(server)[calls:] == ["skills/list", "skills/list", "skills/list"]
     assert "skills/list failed" in caplog.text
 
     server.session.fail_lists = None
@@ -309,6 +308,55 @@ def test_expired_listing_is_absent_when_reconnect_raises(connected, listing_cloc
     monkeypatch.setattr(core, "_get_connected_server_for_call", fail_reconnect)
     assert skills_list()["skills"] == []
     assert "not found" in skill_view("connectors:linear")["error"]
+    assert "skills/list failed" in caplog.text
+
+
+def test_prompt_index_re_reads_an_expired_listing_once(connected, listing_clock):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    server, _ = connected
+    listing_clock()
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    calls = len(server.session.calls)
+
+    assert "    - connectors:linear: Work with Linear issues." in build_skills_system_prompt()
+    assert methods(server)[calls:] == ["skills/list"]
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    assert "connectors:linear" in build_skills_system_prompt()
+    assert methods(server)[calls:] == ["skills/list"]
+
+
+def test_prompt_index_re_read_has_a_short_deadline_and_skills_list_does_not(connected, listing_clock,
+                                                                            monkeypatch):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    server, _ = connected
+    server.tool_timeout = 120
+    timeouts = []
+
+    def run(factory, **kw):
+        timeouts.append(kw.get("timeout"))
+        return asyncio.run(factory())
+
+    monkeypatch.setattr(core, "_run_on_mcp_loop", run)
+    listing_clock()
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    build_skills_system_prompt()
+    listing_clock()
+    skills_list()
+    assert timeouts == [loading.INDEX_LISTING_TIMEOUT_S, 120]
+
+
+def test_prompt_index_omits_skills_when_the_re_read_times_out(connected, listing_clock, monkeypatch, caplog):
+    from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
+
+    def time_out(factory, **kw):
+        raise TimeoutError(f"MCP call timed out after {kw['timeout']:.1f}s")
+
+    listing_clock()
+    monkeypatch.setattr(core, "_run_on_mcp_loop", time_out)
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    assert "connectors:linear" not in build_skills_system_prompt()
     assert "skills/list failed" in caplog.text
 
 
@@ -360,10 +408,11 @@ def test_zero_ttl_requires_a_listing_for_each_use(connected):
     server, _ = connected
     calls = len(server.session.calls)
     assert "connectors:linear" in listed(skills_list())
-    assert "connectors:linear" not in build_skills_system_prompt()
+    assert "connectors:linear" in build_skills_system_prompt()
     assert skill_view("connectors:linear")["content"] == TEXT
     assert skill_view("connectors:linear")["content"] == TEXT
-    assert methods(server)[calls:] == ["skills/list", "skills/list", "resources/read", "skills/list"]
+    assert methods(server)[calls:] == ["skills/list", "skills/list", "skills/list", "resources/read",
+                                       "skills/list"]
 
 
 @pytest.mark.parametrize("published", ["unchanged", "changed", "removed"])
