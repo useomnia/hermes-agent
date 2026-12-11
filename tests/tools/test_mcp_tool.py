@@ -2478,16 +2478,18 @@ class TestConfigurableTimeouts:
 class TestUtilitySchemas:
     """Tests for _build_utility_schemas() and the schema format of utility tools."""
 
-    def test_builds_four_utility_schemas(self):
+    def test_builds_six_utility_schemas(self):
         from tools.mcp_tool import _build_utility_schemas
 
         schemas = _build_utility_schemas("myserver")
-        assert len(schemas) == 4
+        assert len(schemas) == 6
         names = [s["schema"]["name"] for s in schemas]
         assert "mcp__myserver__list_resources" in names
         assert "mcp__myserver__read_resource" in names
         assert "mcp__myserver__list_prompts" in names
         assert "mcp__myserver__get_prompt" in names
+        assert "mcp__myserver__list_skills" in names
+        assert "mcp__myserver__skill_view" in names
 
     def test_hyphens_sanitized_in_utility_names(self):
         from tools.mcp_tool import _build_utility_schemas

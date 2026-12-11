@@ -2284,6 +2284,13 @@ def clear_session(session_key: str) -> None:
         # immediately so the old run can unwind instead of idling until timeout.
         entry.result = "deny"
         entry.event.set()
+    # MCP skills loaded in this conversation are held, and approved, until it closes.
+    try:
+        from tools.mcp_tool_skill_loading import clear_session as clear_mcp_skills
+
+        clear_mcp_skills(session_key)
+    except Exception:
+        logger.debug("MCP skill cleanup failed for session %s", session_key, exc_info=True)
 
 
 def is_session_yolo_enabled(session_key: str) -> bool:

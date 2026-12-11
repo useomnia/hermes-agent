@@ -6070,6 +6070,9 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
         uri = args.get("uri")
         if not uri:
             return tool_error("Missing required parameter 'uri'")
+        from tools.mcp_tool_skill_loading import resource_read_gate
+        if error := resource_read_gate(server_name, uri):
+            return error
 
         async def _call():
             _mark_server_call_started(server)
@@ -6541,7 +6544,7 @@ def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
 
 
 def _build_utility_schemas(server_name: str) -> List[dict]:
-    """Build schemas for the MCP utility tools (resources & prompts).
+    """Build schemas for the MCP utility tools (resources, prompts & skills).
 
     Returns a list of (schema, handler_factory_name) tuples encoded as dicts
     with keys: schema, handler_key.
@@ -6608,6 +6611,51 @@ def _build_utility_schemas(server_name: str) -> List[dict]:
                 },
             },
             "handler_key": "get_prompt",
+        },
+        {
+            "schema": {
+                "name": mcp_prefixed_tool_name(server_name, "list_skills"),
+                "description": (
+                    f"Discover remote skills (instructions and supporting files) from MCP server '{server_name}'. "
+                    "Load a skill by its URI with this server's skill_view tool."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+            "handler_key": "list_skills",
+        },
+        {
+            "schema": {
+                "name": mcp_prefixed_tool_name(server_name, "skill_view"),
+                "description": (
+                    f"Load and verify an MCP skill from server '{server_name}', with user consent. "
+                    "Read supporting files with the URI and revision returned on load. Files are fetched on demand."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uri": {
+                            "type": "string",
+                            "description": "Full SKILL.md URI, from list_skills or supplied directly",
+                        },
+                        "file_path": {
+                            "type": "string",
+                            "description": "Relative supporting file path; end with / to list a directory",
+                        },
+                        "revision": {
+                            "type": "string",
+                            "description": (
+                                "Revision returned on load; required for supporting files. "
+                                "Omit both revision and file_path to load or refresh SKILL.md."
+                            ),
+                        },
+                    },
+                    "required": ["uri"],
+                },
+            },
+            "handler_key": "skill_view",
         },
     ]
 
@@ -6777,7 +6825,11 @@ _UTILITY_CAPABILITY_ATTRS = {
     "read_resource": "resources",
     "list_prompts": "prompts",
     "get_prompt": "prompts",
+    "list_skills": "skills",
+    "skill_view": "skills",
 }
+
+_SKILL_UTILITIES = frozenset({"list_skills", "skill_view"})
 
 
 def _track_mcp_tool_server(
@@ -6854,9 +6906,12 @@ def mcp_tool_credits_meta(tool_name: str) -> Optional[dict]:
 
 def _select_utility_schemas(server_name: str, server: MCPServerTask, config: dict) -> List[dict]:
     """Select utility schemas based on config and server capabilities."""
+    from tools.mcp_tool_skills import supports_skills
+
     tools_filter = config.get("tools") or {}
     resources_enabled = _parse_boolish(tools_filter.get("resources"), default=True)
     prompts_enabled = _parse_boolish(tools_filter.get("prompts"), default=True)
+    skills_enabled = resources_enabled and _parse_boolish(tools_filter.get("skills"), default=True)
 
     # ``initialize_result.capabilities`` is the source of truth: its sub-objects
     # (``resources``, ``prompts``) are non-None iff the server advertises that
@@ -6871,6 +6926,18 @@ def _select_utility_schemas(server_name: str, server: MCPServerTask, config: dic
     selected: List[dict] = []
     for entry in _build_utility_schemas(server_name):
         handler_key = entry["handler_key"]
+        if handler_key in _SKILL_UTILITIES:
+            # Skill files are read with resources/read, so the server must advertise
+            # resources as well as the extension.
+            if skills_enabled and supports_skills(server):
+                selected.append(entry)
+            else:
+                logger.debug(
+                    "MCP server '%s': skipping utility '%s' "
+                    "(skills disabled, or Skills extension or resources not advertised)",
+                    server_name, handler_key,
+                )
+            continue
         if handler_key in {"list_resources", "read_resource"} and not resources_enabled:
             logger.debug("MCP server '%s': skipping utility '%s' (resources disabled)", server_name, handler_key)
             continue
@@ -7016,13 +7083,17 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
         )
         registered_names.append(tool_name_prefixed)
 
-    # Register MCP Resources & Prompts utility tools, filtered by config and
-    # only when the server actually supports the corresponding capability.
+    # Register MCP Resources, Prompts & Skills utility tools, filtered by config
+    # and only when the server actually supports the corresponding capability.
+    from tools import mcp_tool_skill_loading as _skills
+
     _handler_factories = {
         "list_resources": _make_list_resources_handler,
         "read_resource": _make_read_resource_handler,
         "list_prompts": _make_list_prompts_handler,
         "get_prompt": _make_get_prompt_handler,
+        "list_skills": _skills.make_list_skills_handler,
+        "skill_view": _skills.make_skill_view_handler,
     }
     check_fn = _make_check_fn(name)
     for entry in _select_utility_schemas(name, server, config):
