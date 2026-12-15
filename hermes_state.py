@@ -3404,6 +3404,17 @@ class SessionDB:
                             "reconcile %s.%s: %s", table_name, col_name, exc,
                         )
 
+    def _create_base_schema(self, cursor: sqlite3.Cursor) -> None:
+        if cursor.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+            # In autocommit mode each CREATE would incur a separate durable
+            # commit. Put BEGIN inside the script because executescript can
+            # commit a pending transaction before its first statement.
+            with self._conn:
+                cursor.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
+        else:
+            # Opening an existing database must not require a new writer lock.
+            cursor.executescript(SCHEMA_SQL)
+
     def _init_schema(self):
         """Create tables and FTS if they don't exist, reconcile columns.
 
@@ -3419,7 +3430,7 @@ class SessionDB:
         """
         cursor = self._conn.cursor()
 
-        cursor.executescript(SCHEMA_SQL)
+        self._create_base_schema(cursor)
 
         # ── Declarative column reconciliation ──────────────────────────
         # Diff live tables against SCHEMA_SQL and ADD any missing columns.
