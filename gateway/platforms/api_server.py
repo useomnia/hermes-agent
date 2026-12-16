@@ -2433,6 +2433,8 @@ class APIServerAdapter(BasePlatformAdapter):
 
     def _submit_run_reservation_io(self, profile, method, *args, **kwargs):
         def execute():
+            if method == "reserve":
+                _bench_stage("reserve_worker")
             store = self._run_idempotency_store_for_profile(profile)
             return getattr(store, method)(*args, **kwargs)
 
@@ -4259,9 +4261,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
     async def _conversation_history_for_session(self, session_id: str) -> List[Dict[str, Any]]:
         db = await self._ensure_session_db_async()
+        _bench_stage("db_ready")
         if db is None:
             return []
         try:
+            _bench_stage("load_submit")
             return await asyncio.to_thread(db.get_messages_as_conversation, session_id)
         except Exception as exc:
             logger.warning("Failed to load session history for %s: %s", session_id, exc)
@@ -8524,6 +8528,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if limited is not None:
                 return limited
             return web.json_response(_openai_error("Invalid JSON"), status=400)
+        _bench_stage("parsed")
         if not isinstance(body, dict):
             if limited is not None:
                 return limited
@@ -8770,6 +8775,7 @@ class APIServerAdapter(BasePlatformAdapter):
         stored_session_id = None
         uses_session_history = bool(explicit_session_id and self._api_key)
         if uses_session_history:
+            _bench_stage("history")
             conversation_history = await self._conversation_history_for_session(
                 explicit_session_id
             )
@@ -8841,6 +8847,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if interaction_forbidden:
             instructions = with_unattended_guidance(instructions)
 
+        _bench_stage("history_done")
         session_id = explicit_session_id or stored_session_id
         route = self._resolve_route(body.get("model"))
         agent_overrides = _request_agent_overrides(body, virtual_model=self._model_name)
@@ -8865,6 +8872,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if unsupported is not None:
             return unsupported
 
+        _bench_stage("route_done")
         request_profile = self._effective_request_profile()
         run_id = f"run_{uuid.uuid4().hex}"
         # Do not include turn_id itself in the fingerprint. The caller's
@@ -8903,6 +8911,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=400,
                 )
             try:
+                _bench_stage("reserve_submit")
                 record, is_new = await self._run_reservation_io(
                     request_profile, "reserve",
                     turn_id=turn_id,
@@ -8923,6 +8932,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=503,
                     headers={"Retry-After": "1"},
                 )
+            _bench_stage("reserve_done")
             if not is_new:
                 status = self._restore_idempotent_run(record)
                 response_headers = (
@@ -8958,6 +8968,7 @@ class APIServerAdapter(BasePlatformAdapter):
         )
         created_at = time.time()
         try:
+            _bench_stage("event_log")
             self._turn_event_logs.create_run(
                 run_id,
                 session_id,
@@ -8989,6 +9000,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 ),
                 status=503,
             )
+        _bench_stage("event_ready")
         emitter = TurnEventEmitter(self._turn_event_logs, run_id, session_id)
         _emit_submitted_state(emitter, f"{run_id}:input", body.get("ag_ui_state"))
         if continuation_closed or continuation_note:
@@ -10130,6 +10142,7 @@ class APIServerAdapter(BasePlatformAdapter):
         run_coro = _run_and_close()
         try:
             self._activate_admitted_request()
+            _bench_stage("schedule")
             task = asyncio.create_task(run_coro)
         except Exception:
             run_coro.close()

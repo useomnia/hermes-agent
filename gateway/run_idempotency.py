@@ -23,6 +23,21 @@ from hermes_state import apply_wal_with_fallback
 from hermes_state_errors import is_sqlite_lock_error
 
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 _TABLE = "api_run_idempotency"
 # Steers a run accepted, by caller steer id. Kept as long as the run's row, so
 # a caller can learn after a gateway restart whether a steer reached the run.
@@ -135,11 +150,16 @@ class RunIdempotencyStore:
 
     @contextmanager
     def _transaction(self):
+        _bench_stage("tx_lock")
         with self._lock:
+            _bench_stage("tx_begin")
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                _bench_stage("tx_ready")
                 yield self._conn
+                _bench_stage("tx_commit")
                 self._conn.commit()
+                _bench_stage("tx_done")
             except BaseException:
                 self._conn.rollback()
                 raise
@@ -172,15 +192,18 @@ class RunIdempotencyStore:
         session_id: str,
         owner_profile: str | None,
     ) -> tuple[RunIdempotencyRecord, bool]:
+        _bench_stage("store_enter")
         now = time.time()
         try:
             with self._transaction() as conn:
+                _bench_stage("first_select")
                 row = conn.execute(
                     f"SELECT * FROM {_TABLE} WHERE turn_id = ?",
                     (turn_id,),
                 ).fetchone()
                 if row is not None:
                     return self._replay(self._record(row), request_fingerprint, owner_profile)
+                _bench_stage("insert")
                 conn.execute(
                     f"""INSERT INTO {_TABLE} (
                         turn_id, run_id, request_fingerprint, session_id,
@@ -196,6 +219,7 @@ class RunIdempotencyStore:
                         now,
                     ),
                 )
+                _bench_stage("reselect")
                 row = conn.execute(
                     f"SELECT * FROM {_TABLE} WHERE turn_id = ?", (turn_id,)
                 ).fetchone()

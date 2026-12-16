@@ -41,6 +41,21 @@ from hermes_cli.sqlite_runtime import (
 )
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
 except ImportError:  # pragma: no cover - stripped/scaffold installs only
@@ -7748,12 +7763,15 @@ class SessionDB:
         Inspection/export consumers keep the default and see the transcript
         verbatim.
         """
+        _bench_stage("load_worker")
         session_ids = [session_id]
         if include_ancestors:
             session_ids = self._session_lineage_root_to_tip(session_id)
 
         active_clause = "" if include_inactive else " AND active = 1"
+        _bench_stage("hist_lock")
         with self._lock:
+            _bench_stage("hist_locked")
             placeholders = ",".join("?" for _ in session_ids)
             rows = self._conn.execute(
                 "SELECT role, content, tool_call_id, tool_calls, tool_name, effect_disposition, "
@@ -7773,6 +7791,7 @@ class SessionDB:
                 tuple(session_ids),
             ).fetchall()
 
+        _bench_stage("hist_query_done")
         return self._rows_to_conversation(
             rows,
             session_id=session_id,
