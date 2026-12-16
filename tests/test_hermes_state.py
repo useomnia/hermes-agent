@@ -3967,6 +3967,72 @@ class TestSanitizeTitle:
 
 
 class TestSchemaInit:
+    @pytest.mark.parametrize("precreated", [False, True])
+    def test_failed_base_schema_does_not_publish_partial_tables(
+        self, tmp_path, monkeypatch, precreated
+    ):
+        path = tmp_path / "state.db"
+        if precreated:
+            path.touch()
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                hermes_state, "SCHEMA_SQL",
+                SCHEMA_SQL + "\nSELECT * FROM missing_setup_table;",
+            )
+            with pytest.raises(sqlite3.OperationalError, match="missing_setup_table"):
+                SessionDB(path)
+
+        reader = sqlite3.connect(path)
+        try:
+            assert reader.execute("SELECT name FROM sqlite_master").fetchall() == []
+        finally:
+            reader.close()
+        db = SessionDB(path)
+        try:
+            db.create_session("retry", source="cli")
+            assert db.get_session("retry")["source"] == "cli"
+        finally:
+            db.close()
+
+    def test_fresh_schema_is_not_visible_mid_script(self, tmp_path, monkeypatch):
+        path = tmp_path / "state.db"
+        observed = []
+        connect = hermes_state._connect_tracked_db
+
+        def open_with_observer(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+
+            def observe(action, name, *_):
+                if action == sqlite3.SQLITE_CREATE_TABLE and name == "messages":
+                    reader = sqlite3.connect(path)
+                    try:
+                        observed.append(reader.execute("SELECT name FROM sqlite_master").fetchall())
+                    finally:
+                        reader.close()
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(observe)
+            return conn
+
+        monkeypatch.setattr(hermes_state, "_connect_tracked_db", open_with_observer)
+        db = SessionDB(path)
+        db.close()
+        assert observed == [[]]
+
+    def test_reopening_existing_schema_preserves_sessions(self, tmp_path):
+        path = tmp_path / "state.db"
+        db = SessionDB(path)
+        try:
+            db.create_session("existing", source="cli")
+        finally:
+            db.close()
+        reopened = SessionDB(path)
+        try:
+            assert reopened.get_session("existing")["source"] == "cli"
+            assert not reopened._conn.in_transaction
+        finally:
+            reopened.close()
+
     def test_wal_mode(self, db):
         """Prefer WAL on fixed SQLite; DELETE on WAL-reset-vulnerable builds (#69784)."""
         from hermes_state import is_sqlite_wal_reset_vulnerable
