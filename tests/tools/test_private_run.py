@@ -3,9 +3,9 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
 import pytest
 
+from tools.mcp_http_guard import httpx
 from tools.private_run import PrivateRun, bind_run, current_run, run_headers, REFERENCE_HEADER
 from tools.thread_context import propagate_context_to_thread, propagate_origin_context_to_thread
 

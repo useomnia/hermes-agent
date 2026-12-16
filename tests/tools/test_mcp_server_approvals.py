@@ -75,7 +75,7 @@ def connectors(monkeypatch):
     server_state = SimpleNamespace(
         calls=[], run_headers=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
         response=None, reply_gate=None, legacy=False, rolled_back=False,
-        approval_ids={}, drop_replies={}, pending_reply_gate=None,
+        approval_ids={}, drop_replies={}, call_status=None, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
         reconcile_failures=0, answer_failures=0, hold_initial=False,
@@ -122,6 +122,9 @@ def connectors(monkeypatch):
                 }
             elif method == "tools/call":
                 server_state.calls.append((self.path, params))
+                if server_state.call_status is not None:
+                    self.send_error(server_state.call_status)
+                    return
                 if (
                     server_state.reconcile_failures
                     and "requestState" in params
@@ -1381,3 +1384,55 @@ def test_private_generated_code_uses_bound_rpc_without_receiving_secret(connecto
     assert "ran" in result["output"], result
     assert "secret-script-ref" not in repr((state.calls, result))
     assert state.run_headers == [("tools/list", "secret-script-ref"), ("tools/call", "secret-script-ref")]
+
+
+@pytest.mark.parametrize("status", [502, 504, 403, None])
+def test_private_write_reports_uncertainty_without_replaying(connectors, status):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True, legacy=True)
+    state.call_status = status
+    if status is None:
+        state.drop_replies["initial"] = 1
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert "approval_id" not in events.get(timeout=3)["interaction"]["approval"]
+        assert _reply("once")
+        result = call.result(timeout=3)
+    assert len(state.calls) == 1
+    assert "private-ref" not in repr(result)
+    if status is not None:
+        assert f"HTTP {status}" in result["error"]
+    if status == 403:
+        assert "outcome_uncertain" not in result
+    else:
+        assert result["outcome_uncertain"] is True
+        assert "before re-invoking it" in result["error"]
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_private_approved_write_recovers_with_the_same_call_id(connectors, dropped):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    if dropped:
+        state.drop_replies["retry"] = 1
+    else:
+        state.answer_failures = 1
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        result = call.result(timeout=3)
+    assert len(state.calls) == 3
+    assert state.calls[1] == state.calls[2]
+    assert all(header == "private-ref" for _, header in state.run_headers)
+    assert state.executions == ["write-call"]
+    if dropped:
+        assert result["outcome_uncertain"] is True
+    else:
+        assert result == {"result": "ran"}

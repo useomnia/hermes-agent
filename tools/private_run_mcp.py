@@ -12,9 +12,8 @@ import logging
 import threading
 from dataclasses import dataclass
 
-import httpx
-
 from tools import mcp_tool as mcp
+from tools.mcp_http_guard import RequestScopedFailureClient
 from tools.private_run import PrivateRun, current_run, require_local_endpoint
 from tools.registry import ToolEntry
 
@@ -49,7 +48,7 @@ class _RunSession:
             "MCP-Protocol-Version": protocol,
             "Accept": "application/json, text/event-stream",
         }
-        async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
+        async with RequestScopedFailureClient(trust_env=False, timeout=self.timeout) as client:
             response = await client.post(self.url, headers=headers, json={
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
             })
@@ -60,7 +59,14 @@ class _RunSession:
         else:
             messages = [response.json()]
         for reply in messages:
-            if reply.get("id") == 1 and isinstance(reply.get("result"), dict):
+            if reply.get("id") != 1:
+                continue
+            if "error" in reply:
+                from mcp.shared.exceptions import MCPError
+                from mcp.types import ErrorData
+
+                raise MCPError.from_error_data(ErrorData.model_validate(reply["error"]))
+            if isinstance(reply.get("result"), dict):
                 return reply["result"]
         raise RuntimeError("Private MCP request did not return a result")
 
