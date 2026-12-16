@@ -311,6 +311,12 @@ def get_tool_definitions(
     from tools.tool_search import BRIDGE_TOOL_NAMES, bridge_tool_schemas
 
     visible = [td for td in tools if td["function"]["name"] not in BRIDGE_TOOL_NAMES]
+    if run.catalog.skill_servers(enabled_toolsets, disabled_toolsets):
+        for index, tool in enumerate(visible):
+            schema = tool["function"]
+            if schema["name"] == "skills_list":
+                hint = " Discover additional skills available to this run from connected services."
+                visible[index] = {**tool, "function": {**schema, "description": schema["description"] + hint}}
     return visible + bridge_tool_schemas(None)
 
 
@@ -1504,6 +1510,11 @@ def handle_function_call(
                         "status": "interrupted",
                         "error": "Script execution ended before this tool could run.",
                     })
+                if run and function_name in {"skills_list", "skill_view"}:
+                    from tools.private_run import skill_scope
+
+                    with skill_scope(enabled_toolsets, disabled_toolsets):
+                        return _dispatch(next_args)
                 return _dispatch(next_args)
 
             result = run_tool_execution_middleware(

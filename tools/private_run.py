@@ -60,3 +60,23 @@ def private_tool(name: str):
     if run is not None and name.startswith("mcp__"):
         return run.catalog.lookup(name)
     return None
+
+
+# Skill handlers do not receive the agent's toolsets. Only expose the mounts
+# of the agent invoking skills_list / skill_view, including delegated agents.
+_skill_servers = contextvars.ContextVar("private_skill_servers", default=None)
+
+
+@contextmanager
+def skill_scope(enabled, disabled):
+    run = current_run()
+    servers = run.catalog.skill_servers(enabled, disabled) if run is not None else {}
+    token = _skill_servers.set(servers)
+    try:
+        yield
+    finally:
+        _skill_servers.reset(token)
+
+
+def private_skill_servers():
+    return _skill_servers.get() or {}

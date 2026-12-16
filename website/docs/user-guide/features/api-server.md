@@ -524,6 +524,12 @@ and authorization. Shared discovery skips those mounts. Each run can
 search its own tools with `tool_search`, which refreshes the list. A run
 without a reference cannot use these mounts.
 
+On a private mount, enable `tools.skills: true` to discover skills on demand
+through `skills_list` and `skill_view`. The relay must support `skills/list`
+and `resources/read`. Hermes verifies files against the run's manifest.
+Private names and descriptions stay out of the initial system prompt.
+Listings, grants and file contents stay out of shared skill caches.
+
 The reference travels with delegated workers and stays inside the harness
 when scripts call tools. A configured Sprites backend must also point at a
 trusted loopback proxy to receive it. A retry of the original request uses

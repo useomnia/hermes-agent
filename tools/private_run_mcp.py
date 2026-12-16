@@ -70,6 +70,14 @@ class _RunSession:
                 return reply["result"]
         raise RuntimeError("Private MCP request did not return a result")
 
+    async def send_request(self, request, result_type):
+        return result_type.validate_python(await self.request(request.method, request.params))
+
+    async def read_resource(self, uri):
+        from mcp.types import ReadResourceResult
+
+        return ReadResourceResult.model_validate(await self.request("resources/read", {"uri": uri}))
+
     async def list_tools(self, cursor=None):
         from mcp.types import ListToolsResult
 
@@ -130,6 +138,8 @@ class RunCatalog:
         self._lock = threading.Lock()
         self._servers = {}
         self._loaded = {}
+        self.skill_catalogs = {}
+        self.loaded_skills = set()
         self.generation = 0
         for name, cfg in mcp._load_mcp_config().items():
             if cfg.get("private_run_context") is not True or not mcp._parse_boolish(cfg.get("enabled")):
@@ -149,6 +159,10 @@ class RunCatalog:
             if disabled and aliases.intersection(disabled):
                 continue
             yield name
+
+    def skill_servers(self, enabled, disabled):
+        return {name: self._servers[name] for name in self.allowed(enabled, disabled)
+                if (self._servers[name]._config.get("tools") or {}).get("skills") is True}
 
     def _load(self, names):
         missing = [self._servers[name] for name in names if name not in self._loaded]
