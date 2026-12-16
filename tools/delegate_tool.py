@@ -695,6 +695,9 @@ def _is_mcp_toolset_name(name: str) -> bool:
         return False
     if str(name).startswith("mcp-"):
         return True
+    from tools.private_run import current_run
+    if (run := current_run()) and any(run.catalog.allowed([name], None)):
+        return True
     try:
         from tools.registry import registry
 

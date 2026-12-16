@@ -508,6 +508,28 @@ context in `instructions` without encoding these mechanics in a prompt.
 }
 ```
 
+#### Private run context
+
+A trusted orchestrator can check `features.private_run_context.apiVersion` in
+`GET /v1/capabilities` before using this feature. Version 1 accepts
+`X-Hermes-Run-Reference` on an API-key authenticated `POST /v1/runs`. The
+orchestrator issues the opaque reference and verifies its validity at each
+protected operation. The optional JSON field `run_prompt` adds up to 4,096
+characters of model-visible guidance for this run. Keep secrets out of it.
+
+Set `private_run_context: true` only for MCP mounts served by a trusted
+stateless HTTP relay on `127.0.0.1` or `[::1]`. Hermes sends the reference
+as a header when it lists or calls tools. The relay owns upstream sessions
+and authorization. Shared discovery skips those mounts. Each run can
+search its own tools with `tool_search`, which refreshes the list. A run
+without a reference cannot use these mounts.
+
+The reference travels with delegated workers and stays inside the harness
+when scripts call tools. A configured Sprites backend must also point at a
+trusted loopback proxy to receive it. A retry of the original request uses
+the existing run. Restarting Hermes loses the in-memory binding, so a new
+execution requires fresh authorization.
+
 ### GET /v1/runs/\{run_id\}
 
 Poll the current run state. This is useful for dashboards that need status without holding an SSE connection open, or for UIs that reconnect after navigation.

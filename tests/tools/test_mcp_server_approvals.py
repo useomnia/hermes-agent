@@ -73,7 +73,7 @@ def connectors(monkeypatch):
         pytest.skip("server-enforced approval requires the pinned MCP 2.x SDK")
     monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 10)
     server_state = SimpleNamespace(
-        calls=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
+        calls=[], run_headers=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
         response=None, reply_gate=None, legacy=False, rolled_back=False,
         approval_ids={}, drop_replies={}, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
@@ -87,6 +87,7 @@ def connectors(monkeypatch):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = request["method"]
+            server_state.run_headers.append((method, self.headers.get("X-Hermes-Run-Reference")))
             params = request.get("params", {})
             if method == "server/discover":
                 result = {
@@ -212,7 +213,7 @@ def connectors(monkeypatch):
         thread = threading.Thread(target=lambda: http_server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
 
-        def start(*, timeout=2, legacy=False):
+        def start(*, timeout=2, legacy=False, private=False):
             server_state.legacy = legacy
             path = "/api/agents/omnio/connectors-mcp/brand" if legacy else V2_PATH
             config = {
@@ -227,6 +228,10 @@ def connectors(monkeypatch):
             }
             if not legacy:
                 config.update(approvals="server", protocol="stateless")
+            if private:
+                config["private_run_context"] = True
+                monkeypatch.setattr(mcp_tool, "_load_mcp_config", lambda: {"connectors": config})
+                return
             assert set(mcp_tool.register_mcp_servers({"connectors": config})) == {WRITE_TOOL, READ_TOOL}
 
         try:
@@ -1333,3 +1338,46 @@ def test_resend_timeout_preserves_uncertainty_after_connect_error(
         assert state.executions == ["write-call"]
         assert result.get("outcome_uncertain") is True
     assert events.get(timeout=1)["interaction"] == {"timed_out": True}
+
+
+def test_private_run_keeps_the_same_reference_across_the_approval_round(connectors):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        assert call.result(timeout=3) == {"result": "ran"}
+    assert state.run_headers == [
+        ("tools/list", "private-ref"), ("tools/call", "private-ref"), ("tools/call", "private-ref"),
+    ]
+    assert state.executions == ["write-call"]
+    assert "private-ref" not in repr(state.calls)
+    _, params = state.calls[-1]
+    assert params["_meta"][MCP_META + "clientCapabilities"]["elicitation"] == {"form": {}}
+    assert params["requestState"] == APPROVAL_ID
+
+
+def test_private_generated_code_uses_bound_rpc_without_receiving_secret(connectors, monkeypatch):
+    from model_tools import _uncollapse_bridge_tool_names
+    from tools import code_execution_tool
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _ = connectors
+    start(private=True)
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setattr(code_execution_tool, "_load_config", lambda: {"timeout": 5, "mode": "strict"})
+    monkeypatch.setattr("tools.approval.check_execute_code_guard", lambda *_a, **_kw: {"approved": True})
+    with bind_run(PrivateRun("secret-script-ref")), _approval_context():
+        tools = _uncollapse_bridge_tool_names(["tool_call"], ["connectors"], [])
+        assert READ_TOOL in tools
+        result = json.loads(code_execution_tool.execute_code(
+            f"from hermes_tools import {READ_TOOL}\nprint({READ_TOOL}())",
+            "test-task", tools,
+        ))
+    assert "ran" in result["output"], result
+    assert "secret-script-ref" not in repr((state.calls, result))
+    assert state.run_headers == [("tools/list", "secret-script-ref"), ("tools/call", "secret-script-ref")]

@@ -331,8 +331,13 @@ class ToolRegistry:
 
     def get_entry(self, name: str) -> Optional[ToolEntry]:
         """Return a registered tool entry by name, or None."""
+        from tools.private_run import private_tool
+
         with self._lock:
-            return self._tools.get(name)
+            entry = self._tools.get(name)
+        if entry is None and (tool := private_tool(name)):
+            return tool.entry
+        return entry
 
     def get_registered_toolset_names(self) -> List[str]:
         """Return sorted unique toolset names present in the registry."""

@@ -651,7 +651,7 @@ def build_catalog_listing_with_form(
 
 
 def bridge_tool_schemas(
-    deferred_count: int,
+    deferred_count: Optional[int],
     listing: Optional[str] = None,
     listing_form: str = "",
 ) -> List[Dict[str, Any]]:
@@ -670,8 +670,9 @@ def bridge_tool_schemas(
     sees the exact name; the server-summary form ("groups") tells it which
     DOMAINS are reachable and that search is mandatory for tool discovery.
     """
+    count = f"{deferred_count} " if deferred_count is not None else ""
     desc_search = (
-        f"Search {deferred_count} additional tools that are loaded on demand. "
+        f"Search {count}additional tools that are loaded on demand. "
         "Returns up to ``limit`` matches with name and description. Follow "
         f"with `{TOOL_DESCRIBE_NAME}` to load a tool's full parameter schema, "
         f"then `{TOOL_CALL_NAME}` to invoke it. Tools listed at the top of this "

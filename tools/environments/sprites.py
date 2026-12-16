@@ -305,6 +305,9 @@ class SpritesEnvironment(BaseEnvironment):
         }
         from gateway.session_context import current_session_id
 
+        from tools.private_run import run_headers
+
+        headers.update(run_headers(self.toolbox_url))
         session_id = current_session_id()
         if session_id is not None:
             headers["X-Hermes-Session-Id"] = session_id

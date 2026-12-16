@@ -297,6 +297,29 @@ def get_tool_definitions(
     quiet_mode: bool = False,
     skip_tool_search_assembly: bool = False,
 ) -> List[Dict[str, Any]]:
+    """Overlay run-only definitions after resolving the shared, memoized tool list."""
+    from tools.private_run import current_run
+
+    tools = _shared_tool_definitions(
+        enabled_toolsets, disabled_toolsets, quiet_mode, skip_tool_search_assembly,
+    )
+    run = current_run()
+    if run is None or not any(run.catalog.allowed(enabled_toolsets, disabled_toolsets)):
+        return tools
+    if skip_tool_search_assembly:
+        return tools + run.catalog.definitions(enabled_toolsets, disabled_toolsets)
+    from tools.tool_search import BRIDGE_TOOL_NAMES, bridge_tool_schemas
+
+    visible = [td for td in tools if td["function"]["name"] not in BRIDGE_TOOL_NAMES]
+    return visible + bridge_tool_schemas(None)
+
+
+def _shared_tool_definitions(
+    enabled_toolsets: Optional[List[str]] = None,
+    disabled_toolsets: Optional[List[str]] = None,
+    quiet_mode: bool = False,
+    skip_tool_search_assembly: bool = False,
+) -> List[Dict[str, Any]]:
     """
     Get tool definitions for model API calls with toolset-based filtering.
 
@@ -1204,6 +1227,14 @@ def handle_function_call(
     Returns:
         Function result as a JSON string.
     """
+    from tools.private_run import current_run
+
+    run = current_run()
+    if run and function_name.startswith("mcp__") and not run.catalog.permits(
+        function_name, enabled_toolsets, disabled_toolsets,
+    ):
+        return json.dumps({"error": "Tool is not available in this session."})
+
     # Coerce string arguments to their schema-declared types (e.g. "42"→42)
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):
@@ -1236,6 +1267,8 @@ def handle_function_call(
             # the deferred catalog identical to the deferrable subset of the
             # session's own tool list, and avoids polluting the process-global
             # _last_resolved_tool_names with out-of-scope tools.
+            if function_name == _ts_mod.TOOL_SEARCH_NAME and run:
+                run.catalog.refresh()
             current_defs = get_tool_definitions(
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
