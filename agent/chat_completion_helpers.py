@@ -46,6 +46,21 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from tools.terminal_tool import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 logger = logging.getLogger(__name__)
 _OPENROUTER_PROVIDER_SORT_VALUES = {"throughput", "latency", "price"}
 
@@ -626,8 +641,10 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         # MoA is a virtual chat-completions provider backed by the
         # in-process MoAClient facade. Do not rebuild a request-local
         # OpenAI client from the virtual runtime metadata.
+        _bench_stage("request_ns")
         return agent.client.chat.completions.create(**api_kwargs)
     request_client = make_client("chat_completion_request")
+    _bench_stage("request_ns")
     return request_client.chat.completions.create(**bypass_chat_sdk_request_transform(api_kwargs, request_client))
 
 
@@ -2977,6 +2994,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
 
     def _fire_first_delta():
+        _bench_stage("delta")
         if not first_delta_fired["done"] and on_first_delta:
             first_delta_fired["done"] = True
             try:
@@ -3068,7 +3086,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         # ``request_client_holder["diag"]`` for closure access.
         _diag = agent._stream_diag_init()
         request_client_holder["diag"] = _diag
+        _bench_stage("request")
         stream = request_client.chat.completions.create(**bypass_chat_sdk_request_transform(stream_kwargs, request_client))
+        _bench_stage("headers")
         if agent.provider == "moa":
             # The MoA facade is a shared singleton — abort/close of the
             # registered client is a no-op, so register the stream handle
@@ -3155,7 +3175,11 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         role = "assistant"
         reasoning_parts: list = []
         usage_obj = None
+        _bench_first = True
         for chunk in stream:
+            if _bench_first:
+                _bench_first = False
+                _bench_stage("chunk")
             # Stop the moment a newer attempt has claimed the delta sink
             # (#65991): this attempt has been superseded, so it must neither
             # fire deltas (incl. the tool-suppressed raw-callback path below)

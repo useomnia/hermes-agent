@@ -101,6 +101,21 @@ from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches, env_var_enabled
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 logger = logging.getLogger(__name__)
 
 
@@ -1204,6 +1219,7 @@ def run_conversation(
     # ``build_turn_context``.  It mutates ``agent`` exactly as the inline code
     # did and returns the locals the loop below reads back.  See
     # ``agent/turn_context.py``.
+    _bench_stage("context")
     _ctx = build_turn_context(
         agent,
         user_message,
@@ -1229,6 +1245,7 @@ def run_conversation(
     original_user_message = _ctx.original_user_message
     messages = _ctx.messages
     conversation_history = _ctx.conversation_history
+    _bench_stage("context_ready")
     active_system_prompt = _ctx.active_system_prompt
     effective_task_id = _ctx.effective_task_id
     turn_id = _ctx.turn_id
@@ -1703,6 +1720,7 @@ def run_conversation(
             if msg is _continuation_prefill_anchor:
                 continuation_prefill_index = len(api_messages)
 
+        _bench_stage("prompt")
         # Build the final system message: cached prompt + ephemeral system prompt.
         # Ephemeral additions are API-call-time only (not persisted to session DB).
         # External recall context is injected into the user message, not the system
@@ -2234,6 +2252,7 @@ def run_conversation(
                 # unless the active provider needs it) so the fallback request
                 # isn't sent with stale, primary-shaped reasoning fields.
                 agent._reapply_reasoning_echo_for_provider(api_messages)
+                _bench_stage("api_kwargs")
                 api_kwargs = agent._build_api_kwargs(api_messages)
                 if (
                     truncated_tool_call_retries > 0
@@ -2422,6 +2441,7 @@ def run_conversation(
                         raise InterruptedError("Operation interrupted before model dispatch")
                     # Calling the transport is the submission boundary, even if it
                     # returns no response. A later Stop must not replay this input.
+                    _bench_stage("inference")
                     agent._unsubmitted_steers = []
                     if _use_streaming:
                         _response = agent._interruptible_streaming_api_call(

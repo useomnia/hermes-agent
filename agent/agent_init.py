@@ -57,6 +57,21 @@ from utils import base_url_host_matches, is_truthy_value
 # capture our warnings.  (run_agent.py also does
 # ``logger = logging.getLogger(__name__)``, which resolves to "run_agent"
 # from inside that module.)
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 logger = logging.getLogger("run_agent")
 
 
@@ -605,6 +620,7 @@ def init_agent(
     """
     _install_safe_stdio()
 
+    _bench_stage("init_enter")
     agent.model = model
     agent.max_iterations = max_iterations
     # Shared iteration budget — parent creates, children inherit.
@@ -1027,6 +1043,7 @@ def init_agent(
     # every client construction path below (Anthropic native, OpenAI-wire,
     # router-based implicit auth) can apply it consistently.  Bedrock
     # Claude uses its own timeout path and is not covered here.
+    _bench_stage("provider_config")
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
 
     if agent.api_mode == "anthropic_messages":
@@ -1368,6 +1385,7 @@ def init_agent(
             from agent.ssl_guard import verify_ca_bundle_with_fallback
 
             verify_ca_bundle_with_fallback()
+            _bench_stage("client")
             agent.client = agent._create_openai_client(client_kwargs, reason="agent_init", shared=True)
             if not agent.quiet_mode:
                 print(f"🤖 AI Agent initialized with model: {agent.model}")
@@ -1394,6 +1412,7 @@ def init_agent(
     # recovered, so the mutable API-key value alone cannot reliably attribute
     # the failure to its source entry.
     from agent.agent_runtime_helpers import sync_credential_pool_entry_id
+    _bench_stage("client_ready")
     sync_credential_pool_entry_id(agent)
     
     # Provider fallback chain — ordered list of backup providers tried
@@ -1429,6 +1448,7 @@ def init_agent(
         agent._tool_snapshot_generation = _snapshot_registry._generation
     except Exception:
         agent._tool_snapshot_generation = 0
+    _bench_stage("tools")
     agent.tools = _ra().get_tool_definitions(
         enabled_toolsets=enabled_toolsets,
         disabled_toolsets=disabled_toolsets,
@@ -1436,6 +1456,7 @@ def init_agent(
     )
     
     # Show tool configuration and store valid tool names for validation
+    _bench_stage("tools_ready")
     agent.valid_tool_names = set()
     if agent.tools:
         agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools}
@@ -1578,6 +1599,7 @@ def init_agent(
     # background skill/memory review fork so its harness turn can't leak into
     # the user's real session and hijack the next live turn. Default False.
     agent._persist_disabled = False
+    _bench_stage("session_config")
     agent._session_init_model_config = {
         "max_iterations": agent.max_iterations,
         "reasoning_config": reasoning_config,
@@ -1675,6 +1697,7 @@ def init_agent(
 
     # Memory provider plugin (external — one at a time, alongside built-in)
     # Reads memory.provider from config to select which plugin to activate.
+    _bench_stage("memory")
     agent._memory_manager = None
     if not skip_memory:
         try:
@@ -1754,6 +1777,7 @@ def init_agent(
 
     # Skill categories the index lists by name only (config.yaml →
     # skills.compact_categories). Combined with any posture-driven demotion.
+    _bench_stage("memory_ready")
     agent._skill_compact_categories = frozenset()
     _skills_section = _agent_cfg.get("skills", {})
     if isinstance(_skills_section, dict):

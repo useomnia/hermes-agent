@@ -50,6 +50,21 @@ from agent.model_metadata import (
     resolve_openrouter_preset_context,
 )
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 logger = logging.getLogger(__name__)
 
 
@@ -727,8 +742,10 @@ def build_turn_context(
 
     # ── System prompt (cached per session for prefix caching) ──
     if agent._cached_system_prompt is None:
+        _bench_stage("system")
         restore_or_build_system_prompt(agent, system_message, conversation_history)
 
+    _bench_stage("system_ready")
     active_system_prompt = agent._cached_system_prompt
 
     # Create the DB session row now that _cached_system_prompt is populated, so
@@ -1268,6 +1285,7 @@ def build_turn_context(
             pass
 
     # External memory provider: prefetch once before the tool loop.
+    _bench_stage("prefetch")
     ext_prefetch_cache = ""
     if agent._memory_manager:
         try:
@@ -1339,6 +1357,7 @@ def build_turn_context(
     # Keep row creation and the marker-based append in the same per-agent
     # critical section as CLI close persistence, and retry the row create if
     # the pre-compression attempt above failed transiently.
+    _bench_stage("persist")
     def _ensure_and_persist() -> None:
         agent._ensure_db_session()
         agent._persist_session(messages, conversation_history)

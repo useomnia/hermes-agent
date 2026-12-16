@@ -70,6 +70,21 @@ from urllib.request import Request, urlopen
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
 # names a profile this gateway does not serve (→ 404). Distinct from None
 # (no prefix / multiplexing off → handle as the default profile).
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 _PROFILE_REJECTED = object()
 
 # Profile selected by the /p/<profile>/ URL prefix for the current request.
@@ -3157,9 +3172,11 @@ class APIServerAdapter(BasePlatformAdapter):
         # _handle_runs()) distinguish this from an unrelated RuntimeError
         # elsewhere in the call graph.
         try:
+            _bench_stage("resolve_provider")
             runtime_kwargs = _resolve_runtime_agent_kwargs()
         except RuntimeError as exc:
             raise _ProviderAuthResolutionError(str(exc)) from exc
+        _bench_stage("resolved")
         reasoning_config = GatewayRunner._load_reasoning_config()
         model = _resolve_gateway_model()
 
@@ -3390,6 +3407,7 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception:
                 request_overrides = {}
 
+        _bench_stage("tool_config")
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
 
@@ -3450,7 +3468,9 @@ class APIServerAdapter(BasePlatformAdapter):
             "prefill_messages": prefill_messages,
         }
 
+        _bench_stage("agent_init")
         agent = AIAgent(**agent_kwargs)
+        _bench_stage("agent_ready")
         agent._gateway_response_format = response_format
         agent._hermes_api_runtime = {
             "provider": runtime_kwargs.get("provider") or getattr(agent, "provider", "") or "",
@@ -8489,6 +8509,7 @@ class APIServerAdapter(BasePlatformAdapter):
     async def _admit_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs — start an agent run, return run_id immediately."""
         # Long-term memory scope header (see chat_completions for details).
+        _bench_stage("gateway_post")
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
@@ -9132,6 +9153,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if reasoning_started:
                 _close_reasoning_item()
             if not text_started:
+                _bench_stage("text")
                 emitter.output_text_start(message_id)
                 text_started = True
             emitter.output_text_delta(message_id, delta)
@@ -9169,6 +9191,7 @@ class APIServerAdapter(BasePlatformAdapter):
             if text_started:
                 _close_text_item()
             if not reasoning_started:
+                _bench_stage("reasoning")
                 emitter.reasoning_start(reasoning_message_id)
                 reasoning_started = True
             emitter.reasoning_text_delta(reasoning_message_id, delta)
@@ -9232,6 +9255,7 @@ class APIServerAdapter(BasePlatformAdapter):
             _close_reasoning_item()
             strip_tool_separator_on_next_message = True
             args_copy = copy.deepcopy(function_args) if isinstance(function_args, dict) else {}
+            _bench_stage("tool")
             started_tool_calls[tool_call_id] = (tool_name, args_copy)
             emitter.function_call_start(tool_call_id, tool_name)
             emitter.function_call_arguments(
@@ -9271,6 +9295,7 @@ class APIServerAdapter(BasePlatformAdapter):
             _close_text_item()
             _close_reasoning_item()
             strip_tool_separator_on_next_message = True
+            _bench_stage("gen_tool")
             started_tool_calls[tool_call_id] = (tool_name, {})
             emitter.function_call_start(tool_call_id, tool_name, early=True)
 
@@ -9458,6 +9483,7 @@ class APIServerAdapter(BasePlatformAdapter):
             result: Any = None
             agent: Any = None
             try:
+                _bench_stage("gw_run")
                 admitted_status = self._set_run_status(run_id, "running")
                 emitter.response_started()
                 if (
@@ -9515,6 +9541,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             disabled_toolsets=unattended_disabled_toolsets,
                         )
 
+                _bench_stage("build")
                 agent = await self._run_in_executor_tracked(_build_agent)
                 agent._preserve_durable_user_turns = uses_session_history and turn_id is not None
                 agent.context_notes_callback = _context_notes_cb
@@ -9548,6 +9575,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         )
 
                 agent.background_review_callback = _memory_review_cb
+                _bench_stage("publish")
                 await self._publish_run_agent(run_id, agent)
                 if run_id in self._stopping_run_ids:
                     missed_steer = await self._close_run_steering(run_id, agent)
@@ -9753,6 +9781,7 @@ class APIServerAdapter(BasePlatformAdapter):
                                         )
                                         continued_history = [*continued_history, row]
                                         _context_notes_cb([{"text": outcome}])
+                                _bench_stage("conversation")
                                 r = agent.run_conversation(
                                     user_message=(
                                         expanded_message

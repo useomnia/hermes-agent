@@ -26,6 +26,21 @@ from typing import Any, Callable, Dict, List
 from agent.sdk_transform_bypass import bypass_responses_sdk_request_transform
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 
+
+def _bench_stage(label):
+    import os
+    import time
+    stamp = time.perf_counter_ns()
+    wall = time.time_ns()
+    try:
+        fd = os.open("/tmp/omnio-probe-58f8a77b-stages", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.write(fd, f"{label} {stamp} {wall} {os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 logger = logging.getLogger(__name__)
 
 
@@ -1022,7 +1037,12 @@ def _consume_codex_event_stream(
     terminal_error: Any = None
     saw_terminal = False
 
+    _bench_stage("consuming")
+    _bench_first = True
     for event in event_iter:
+        if _bench_first:
+            _bench_first = False
+            _bench_stage("chunk")
         if on_event is not None:
             try:
                 on_event(event)
@@ -1283,6 +1303,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         attempt_early_function_call_ids.clear()
 
         try:
+            _bench_stage("request")
             event_stream = active_client.responses.create(**bypass_responses_sdk_request_transform(stream_kwargs, active_client))
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
             if attempt < max_stream_retries:
