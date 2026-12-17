@@ -422,6 +422,7 @@ a monotonic clock and are in milliseconds. Each stage is part of the total.
 | `hermes-lock` | Time waiting for the admission lock |
 | `hermes-history` | Loading session history, when requested from the session database |
 | `hermes-reserve` | Waiting for the durable Turn reservation, including executor queueing and commit, when a `turn_id` is present |
+| `hermes-commit` | Time inside SQLite's commit call for that reservation. This is included in `hermes-reserve`. |
 
 Runs accept a simple `input` string and optional `session_id`, `instructions`,
 `conversation_history`, `previous_response_id`, or `interaction_policy`. When

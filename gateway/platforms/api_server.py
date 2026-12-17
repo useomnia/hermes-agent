@@ -123,6 +123,7 @@ from gateway.turn_event_log import (
 )
 from gateway.run_idempotency import (
     RunReservationBusy,
+    RunReservationTiming,
     RunIdempotencyMismatch,
     RunIdempotencyRecord,
     RunIdempotencyStore,
@@ -1737,6 +1738,7 @@ class _RunAdmissionTiming:
         self.lock_wait = 0.0
         self.history: float | None = None
         self.reserve: float | None = None
+        self.reservation = RunReservationTiming()
         self.published = False
 
     def server_timing(self) -> str:
@@ -1745,6 +1747,7 @@ class _RunAdmissionTiming:
             ("lock", self.lock_wait),
             ("history", self.history),
             ("reserve", self.reserve),
+            ("commit", self.reservation.commit_seconds),
         )
         return ", ".join(
             f"hermes-{name};dur={seconds * 1000:.2f}"
@@ -8925,6 +8928,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     request_fingerprint=idempotency_fingerprint,
                     session_id=session_id or run_id,
                     owner_profile=request_profile,
+                    timing=timing.reservation,
                 )
                 timing.reserve = time.monotonic() - reserve_started
             except RunIdempotencyMismatch:

@@ -27,10 +27,13 @@ async def test_new_run_reports_monotonic_admission_stages(monkeypatch):
     clock = MagicMock(wraps=time)
     clock.monotonic.return_value = 10.0
     monkeypatch.setattr("gateway.platforms.api_server.time", clock)
+    monkeypatch.setattr("gateway.run_idempotency.time", clock)
     lock = adapter._run_admission_lock
     acquire_lock = lock.acquire
     history = adapter._conversation_history_for_session
-    reservation = adapter._run_reservation_io
+    # Advance only the first transaction. Background status writes can also
+    # run before the HTTP response is sent.
+    first_commit = True
 
     async def acquire():
         clock.monotonic.return_value += 1
@@ -40,14 +43,17 @@ async def test_new_run_reports_monotonic_admission_stages(monkeypatch):
         clock.monotonic.return_value += 2
         return await history(session_id)
 
-    async def perform_io(profile, method, *args, **kwargs):
-        if method == "reserve":
-            clock.monotonic.return_value += 4
-        return await reservation(profile, method, *args, **kwargs)
+    def advance_database_clock(statement):
+        nonlocal first_commit
+        if first_commit and statement == "BEGIN IMMEDIATE":
+            clock.monotonic.return_value += 1
+        if first_commit and statement == "COMMIT":
+            clock.monotonic.return_value += 3
+            first_commit = False
 
     monkeypatch.setattr(lock, "acquire", acquire)
     monkeypatch.setattr(adapter, "_conversation_history_for_session", read_history)
-    monkeypatch.setattr(adapter, "_run_reservation_io", perform_io)
+    adapter._run_idempotency._conn.set_trace_callback(advance_database_clock)
     monkeypatch.setattr(adapter, "_create_agent", MagicMock(return_value=_agent()))
     try:
         async with TestClient(TestServer(_create_runs_app(adapter))) as client:
@@ -59,7 +65,8 @@ async def test_new_run_reports_monotonic_admission_stages(monkeypatch):
             assert response.status == 202
             assert response.headers["Server-Timing"] == (
                 "hermes-total;dur=7000.00, hermes-lock;dur=1000.00, "
-                "hermes-history;dur=2000.00, hermes-reserve;dur=4000.00"
+                "hermes-history;dur=2000.00, hermes-reserve;dur=4000.00, "
+                "hermes-commit;dur=3000.00"
             )
             await asyncio.gather(*adapter._active_run_tasks.values())
     finally:
