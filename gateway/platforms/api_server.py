@@ -123,6 +123,7 @@ from gateway.turn_event_log import (
 )
 from gateway.run_idempotency import (
     RunReservationBusy,
+    RunReservationTiming,
     RunIdempotencyMismatch,
     RunIdempotencyRecord,
     RunIdempotencyStore,
@@ -1727,6 +1728,31 @@ def _project_subagent_progress(preview: Any, fields: Dict[str, Any]) -> Dict[str
             item = redact_sensitive_text(item, force=True)
         value[wire_key] = item
     return value
+
+
+class _RunAdmissionTiming:
+    """One HTTP request, including the wait for its shielded admission task."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.lock_wait = 0.0
+        self.history: float | None = None
+        self.reserve: float | None = None
+        self.reservation = RunReservationTiming()
+        self.published = False
+
+    def server_timing(self) -> str:
+        stages = (
+            ("total", time.monotonic() - self.started),
+            ("lock", self.lock_wait),
+            ("history", self.history),
+            ("reserve", self.reserve),
+            ("commit", self.reservation.commit_seconds),
+        )
+        return ", ".join(
+            f"hermes-{name};dur={seconds * 1000:.2f}"
+            for name, seconds in stages if seconds is not None
+        )
 
 
 class APIServerAdapter(BasePlatformAdapter):
@@ -3800,6 +3826,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "responses_api": True,
                 "responses_streaming": True,
                 "run_submission": True,
+                "run_admission_timing": True,
                 "run_ag_ui_state": True,
                 "run_continuation_notes": True,
                 "run_note_aware_continuation_close": {"apiVersion": 1},
@@ -8464,11 +8491,15 @@ class APIServerAdapter(BasePlatformAdapter):
 
     @_admit_api_agent_request
     async def _handle_runs(self, request: "web.Request") -> "web.Response":
+        timing = _RunAdmissionTiming()
+
         async def admit():
             # A duplicate cannot restore a queued reservation as interrupted
             # while its first submitter is still publishing the execution.
+            waiting = time.monotonic()
             async with self._run_admission_lock:
-                return await self._admit_run(request)
+                timing.lock_wait = time.monotonic() - waiting
+                return await self._admit_run(request, timing)
 
         task = asyncio.get_running_loop().create_task(admit(), name="run-admission")
         self._run_admission_tasks.add(task)
@@ -8484,9 +8515,14 @@ class APIServerAdapter(BasePlatformAdapter):
         task.add_done_callback(settled)
         # An HTTP disconnect must not cancel the owner of an in-flight SQLite
         # reservation: it finishes publication so same-ID recovery can find it.
-        return await asyncio.shield(task)
+        response = await asyncio.shield(task)
+        if timing.published:
+            response.headers["Server-Timing"] = timing.server_timing()
+        return response
 
-    async def _admit_run(self, request: "web.Request") -> "web.Response":
+    async def _admit_run(
+        self, request: "web.Request", timing: _RunAdmissionTiming
+    ) -> "web.Response":
         """POST /v1/runs — start an agent run, return run_id immediately."""
         # Long-term memory scope header (see chat_completions for details).
         gateway_session_key, key_err = self._parse_session_key_header(request)
@@ -8749,9 +8785,11 @@ class APIServerAdapter(BasePlatformAdapter):
         stored_session_id = None
         uses_session_history = bool(explicit_session_id and self._api_key)
         if uses_session_history:
+            history_started = time.monotonic()
             conversation_history = await self._conversation_history_for_session(
                 explicit_session_id
             )
+            timing.history = time.monotonic() - history_started
         else:
             # Retain the legacy request/response precedence: explicit body
             # history > previous_response_id > multi-message input.
@@ -8882,6 +8920,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=400,
                 )
             try:
+                reserve_started = time.monotonic()
                 record, is_new = await self._run_reservation_io(
                     request_profile, "reserve",
                     turn_id=turn_id,
@@ -8889,7 +8928,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     request_fingerprint=idempotency_fingerprint,
                     session_id=session_id or run_id,
                     owner_profile=request_profile,
+                    timing=timing.reservation,
                 )
+                timing.reserve = time.monotonic() - reserve_started
             except RunIdempotencyMismatch:
                 return web.json_response(
                     _openai_error("turn_id was already used with different request semantics", code="turn_id_conflict"),
@@ -10148,6 +10189,7 @@ class APIServerAdapter(BasePlatformAdapter):
         response_headers = (
             {"X-Hermes-Session-Key": gateway_session_key} if gateway_session_key else {}
         )
+        timing.published = True
         return web.json_response(
             {"run_id": run_id, "status": "started"},
             status=202,

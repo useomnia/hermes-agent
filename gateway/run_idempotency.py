@@ -37,6 +37,13 @@ class RunReservationBusy(sqlite3.OperationalError):
     """The reservation write rolled back and a read confirmed no accepted ID."""
 
 
+@dataclass(slots=True)
+class RunReservationTiming:
+    """One reservation attempt, populated by the worker before it returns."""
+
+    commit_seconds: float | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class RunIdempotencyRecord:
     turn_id: str
@@ -134,15 +141,18 @@ class RunIdempotencyStore:
             conn.close()
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, timing: RunReservationTiming | None = None):
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+                started = time.monotonic() if timing is not None else None
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
+            if timing is not None and started is not None:
+                timing.commit_seconds = time.monotonic() - started
 
     @staticmethod
     def _record(row: sqlite3.Row) -> RunIdempotencyRecord:
@@ -171,10 +181,11 @@ class RunIdempotencyStore:
         request_fingerprint: str,
         session_id: str,
         owner_profile: str | None,
+        timing: RunReservationTiming | None = None,
     ) -> tuple[RunIdempotencyRecord, bool]:
         now = time.time()
         try:
-            with self._transaction() as conn:
+            with self._transaction(timing) as conn:
                 row = conn.execute(
                     f"SELECT * FROM {_TABLE} WHERE turn_id = ?",
                     (turn_id,),
