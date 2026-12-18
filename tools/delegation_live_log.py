@@ -275,6 +275,12 @@ class LiveTranscriptWriter:
         if entry.get("error"):
             parts.append(f"error: {_one_line(entry['error'], _RESULT_MAX)}")
         self.marker(" ".join(parts))
+        # A text-only worker can finish without another command or file read.
+        # Refresh the originating run's publications before its binding ends.
+        from tools.credential_files import sprites_profile_cache_sync_disabled, sync_published_cache
+
+        if self._ok and sprites_profile_cache_sync_disabled():
+            sync_published_cache()
 
 
 def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):

@@ -180,6 +180,35 @@ def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, 
     assert len(requests) == 3
 
 
+def test_shared_text_only_worker_publishes_final_log_under_its_original_run(shared_pair):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_context_to_thread
+
+    _, toolbox, env, requests = shared_pair
+    with bind_run(PrivateRun("ana")):
+        _, writers, paths = create_live_transcripts([{"goal": "report"}])
+        writer = writers[0]
+        log = toolbox / paths[0].lstrip("/")
+        assert "goal: report" in log.read_text()
+
+        def finish():
+            writer.add_stream_delta("final response")
+            writer.finalize({"status": "completed"})
+
+        complete = propagate_context_to_thread(finish)
+
+    with bind_run(PrivateRun("jorge")), ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(complete).result(timeout=3)
+        # A different Turn cannot refresh the original run's host file.
+        env.sync_projected_path(paths[0])
+
+    assert [r["reference"] for r in requests] == ["ana", "ana"]
+    content = log.read_text()
+    assert "final response" in content and "end status=completed" in content
+
+
 def test_shared_sprites_do_not_publish_unbound_or_unsafe_files(shared_pair, monkeypatch):
     from tools.credential_files import publish_cache_path
     from tools.private_run import PrivateRun, bind_run
