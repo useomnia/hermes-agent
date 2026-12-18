@@ -452,21 +452,14 @@ def publish_cache_path(host_path: str) -> str:
     A failed push retains the translated path for a later read-time retry.
     """
     agent_path = to_agent_visible_cache_path(host_path)
-    if agent_path != host_path:
-        sync_published_cache(published_path=host_path)
+    if _terminal_backend() == "sprites" and agent_path != host_path:
+        try:
+            from tools.file_tools import _get_file_ops
+
+            _get_file_ops().env.sync_cache_files(published_path=host_path)
+        except Exception:
+            logger.warning("Cache publication failed; read-time sync will retry", exc_info=True)
     return agent_path
-
-
-def sync_published_cache(*, published_path: str | None = None) -> None:
-    """Refresh existing publications, optionally adding one new artifact."""
-    if _terminal_backend() != "sprites":
-        return
-    try:
-        from tools.file_tools import _get_file_ops
-
-        _get_file_ops().env.sync_cache_files(published_path=published_path)
-    except Exception:
-        logger.warning("Cache publication failed; read-time sync will retry", exc_info=True)
 
 
 def _terminal_backend() -> str:

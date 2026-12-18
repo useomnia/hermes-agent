@@ -127,15 +127,19 @@ def pair(tmp_path, monkeypatch):
 
 @pytest.fixture
 def shared_pair(pair, monkeypatch):
-    from tools import file_tools, terminal_tool
-
     home, toolbox, env, requests = pair
     monkeypatch.setenv("SPRITES_DISABLE_PROFILE_CACHE_SYNC", "1")
     monkeypatch.setattr(SpritesEnvironment, "init_session", lambda self: None)
+    return home, toolbox, _replace_environment(env, monkeypatch), requests
+
+
+def _replace_environment(env, monkeypatch):
+    from tools import file_tools, terminal_tool
+
     shared = SpritesEnvironment(env.toolbox_url, env.bearer_token, env.brand)
     monkeypatch.setattr(terminal_tool, "_active_environments", {"default": shared})
     monkeypatch.setattr(file_tools, "_file_ops_cache", {"default": SpritesFileOperations(shared)})
-    return home, toolbox, shared, requests
+    return shared
 
 
 def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, monkeypatch):
@@ -180,11 +184,15 @@ def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, 
     assert len(requests) == 3
 
 
-@pytest.mark.parametrize(("outcome", "upload_failed"), [
-    ("completed", False), ("error", False), ("timeout", False), ("completed", True),
+@pytest.mark.parametrize(("outcome", "upload_failed", "expired"), [
+    ("completed", False, False),
+    ("error", False, False),
+    ("timeout", False, False),
+    ("completed", True, False),
+    ("completed", False, True),
 ])
 def test_detached_worker_publishes_final_log_before_any_terminal_signal(
-    shared_pair, monkeypatch, outcome, upload_failed,
+    shared_pair, monkeypatch, outcome, upload_failed, expired,
 ):
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
@@ -238,6 +246,9 @@ def test_detached_worker_publishes_final_log_before_any_terminal_signal(
     log = toolbox / path.lstrip("/")
     assert "goal: report" in log.read_text()
 
+    if expired:
+        # A text-only worker can outlive its idle terminal environment.
+        env = _replace_environment(env, monkeypatch)
     upload = env._write_raw_artifact
 
     def final_upload(path, data):
