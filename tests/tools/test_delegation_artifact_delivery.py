@@ -180,33 +180,88 @@ def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, 
     assert len(requests) == 3
 
 
-def test_shared_text_only_worker_publishes_final_log_under_its_original_run(shared_pair):
+@pytest.mark.parametrize(("outcome", "upload_failed"), [
+    ("completed", False), ("error", False), ("timeout", False), ("completed", True),
+])
+def test_detached_worker_publishes_final_log_before_any_terminal_signal(
+    shared_pair, monkeypatch, outcome, upload_failed,
+):
     from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
 
+    from tools import async_delegation, delegate_tool
     from tools.private_run import PrivateRun, bind_run
     from tools.thread_context import propagate_context_to_thread
 
     _, toolbox, env, requests = shared_pair
+    parent = MagicMock(_delegate_depth=0, session_id="parent", _interrupt_requested=False,
+                       _active_children=[], _active_children_lock=None)
+    dispatch, observations = {}, []
+
+    def capture(**record):
+        dispatch.update(record, runner=propagate_context_to_thread(record["runner"]))
+        return {"status": "dispatched", "delegation_id": record["delegation_id"]}
+
+    def run_conversation(*, stream_callback, **kwargs):
+        stream_callback("text-only reply")
+        if outcome == "timeout":
+            raise TimeoutError("deadline")
+        if outcome == "error":
+            raise RuntimeError("worker failed")
+        return {"completed": True, "final_response": "done", "api_calls": 1}
+
+    def observe(label):
+        payloads, _ = async_delegation._progress_report_payload(dispatch, 0)
+        observations.append((label, payloads[0]["status"], len(requests)))
+
+    def callback(event, *args, **kwargs):
+        if event == "subagent.complete":
+            observe("event" if "_terminal_entry" not in kwargs else "leaked internal entry")
+
+    child = SimpleNamespace(
+        _subagent_id="worker", _delegate_role="leaf", session_id="child",
+        run_conversation=run_conversation, tool_progress_callback=callback,
+        get_activity_summary=lambda: {"api_call_count": 1}, close=lambda: observe("closed"),
+    )
+    creds = dict(model="m", provider=None, base_url=None, api_key=None, api_mode=None)
+    monkeypatch.setattr(delegate_tool, "_build_child_agent", lambda **kw: child)
+    monkeypatch.setattr(delegate_tool, "_resolve_delegation_credentials", lambda *args: creds)
+    monkeypatch.setattr(async_delegation, "_current_origin_turn_id", lambda: "parent-turn")
+    monkeypatch.setattr(async_delegation, "dispatch_async_delegation_batch", capture)
+    monkeypatch.setattr(async_delegation, "request_progress_flush", lambda: observe("sweep"))
+
     with bind_run(PrivateRun("ana")):
-        _, writers, paths = create_live_transcripts([{"goal": "report"}])
-        writer = writers[0]
-        log = toolbox / paths[0].lstrip("/")
-        assert "goal: report" in log.read_text()
+        result = json.loads(delegate_tool.delegate_task(goal="report", background=True, parent_agent=parent))
+    assert result["status"] == "dispatched"
+    path = result["live_transcripts"][0]
+    log = toolbox / path.lstrip("/")
+    assert "goal: report" in log.read_text()
 
-        def finish():
-            writer.add_stream_delta("final response")
-            writer.finalize({"status": "completed"})
+    upload = env._write_raw_artifact
 
-        complete = propagate_context_to_thread(finish)
+    def final_upload(path, data):
+        observe("upload")
+        if upload_failed:
+            raise SpritesToolboxError("offline")
+        upload(path, data)
 
+    monkeypatch.setattr(env, "_write_raw_artifact", final_upload)
     with bind_run(PrivateRun("jorge")), ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(complete).result(timeout=3)
-        # A different Turn cannot refresh the original run's host file.
-        env.sync_projected_path(paths[0])
+        combined = pool.submit(dispatch["runner"]).result(timeout=5)
+        env.sync_projected_path(path)
 
-    assert [r["reference"] for r in requests] == ["ana", "ana"]
-    content = log.read_text()
-    assert "final response" in content and "end status=completed" in content
+    assert combined["results"][0]["status"] == outcome
+    count = 1 if upload_failed else 2
+    assert observations == [
+        ("upload", "running", 1), ("event", "running", count),
+        ("sweep", outcome, count), ("closed", outcome, count),
+    ]
+    assert [r["reference"] for r in requests] == ["ana"] * count
+    content = Path(child._live_transcript_path).read_text()
+    assert "text-only reply" in content and content.count(f"end status={outcome}") == 1
+    if not upload_failed:
+        assert log.read_text() == content
 
 
 def test_shared_sprites_do_not_publish_unbound_or_unsafe_files(shared_pair, monkeypatch):
