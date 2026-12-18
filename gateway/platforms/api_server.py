@@ -3829,6 +3829,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_steer": True,
                 # Steers may carry app facts that wait for the next tool batch.
                 "run_steer_context_notes": {"apiVersion": 1},
+                "private_run_context": {"apiVersion": 1},
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers
                 # whether the run accepted it, across gateway restarts.
@@ -8514,6 +8515,21 @@ class APIServerAdapter(BasePlatformAdapter):
         if limited is not None:
             return limited
 
+        from tools.private_run import REFERENCE_HEADER, PrivateRun, bind_run
+
+        reference = request.headers.get(REFERENCE_HEADER)
+        private_run = None
+        run_prompt = body.get("run_prompt")
+        if reference is not None or run_prompt is not None:
+            if not self._api_key or self._check_auth(request) is not None:
+                return web.json_response(_openai_error("Run context requires authentication"), status=401)
+            if run_prompt is not None and (not isinstance(run_prompt, str) or len(run_prompt) > 4096):
+                return web.json_response(_openai_error("Invalid run prompt"), status=400)
+            try:
+                private_run = PrivateRun(reference or "")
+            except ValueError:
+                return web.json_response(_openai_error("Invalid run reference"), status=400)
+
         raw_input = body.get("input")
         continuation = "continuation" in body
         continuation_close: Optional[Dict[str, Any]] = None
@@ -8930,6 +8946,8 @@ class APIServerAdapter(BasePlatformAdapter):
         approval_session_key = run_id
         tool_approval_surface_key = run_id
         ephemeral_system_prompt = instructions
+        if run_prompt:
+            ephemeral_system_prompt = f"{instructions}\n\n{run_prompt}" if instructions else run_prompt
         loop = asyncio.get_running_loop()
         tool_approval_grant_session_key = self._scoped_tool_approval_session_key(
             session_id,
@@ -9493,7 +9511,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     # ContextVars do not follow executor threads. Re-enter the
                     # 0.19 multiplex profile scope where agent construction and
                     # its config reads actually happen.
-                    with self._profile_scope(request_profile):
+                    with self._profile_scope(request_profile), bind_run(private_run):
                         return self._create_agent(
                             ephemeral_system_prompt=ephemeral_system_prompt,
                             prefill_messages=ag_ui_prefill,
@@ -9658,7 +9676,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     user_input_token = None
                     dangerous_approval_registered = False
                     session_tokens = []
-                    with self._profile_scope(request_profile), server_ui_scope(_publish_server_ui):
+                    with self._profile_scope(request_profile), bind_run(private_run), server_ui_scope(_publish_server_ui):
                         try:
                             # Bind approval/session identity for this API run via
                             # contextvars so concurrent runs do not share process

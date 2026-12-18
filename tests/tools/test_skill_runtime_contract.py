@@ -30,24 +30,36 @@ def write_skill(root, relative, body='Use the helper.'):
     return directory
 
 
-@pytest.mark.parametrize('consumer', ['command', 'file'])
-def test_warm_toolbox_receives_new_helper_before_use(catalog, monkeypatch, consumer):
-    import threading
+@pytest.fixture(params=['0', '1'], ids=['personal', 'shared'])
+def skill_toolbox(catalog, monkeypatch, request):
     from tools.environments import file_sync
-    from tools.environments.sprites import SpritesEnvironment, SpritesFileOperations
+    from tools.environments.sprites import SpritesEnvironment, SpritesToolboxError
 
     directory = write_skill(catalog, 'ops/helper')
     remote = {}
+    offline = set()
+
+    def upload(self, files):
+        for host, target in files:
+            if target in offline:
+                raise SpritesToolboxError('offline')
+            remote[target] = Path(host).read_bytes()
+
     monkeypatch.setattr(file_sync, '_monotonic', lambda: 100.0)
-    env = SpritesEnvironment.__new__(SpritesEnvironment)
-    env.cwd = '/brand'
-    env._cache_sync_lock = threading.Lock()
-    env._sync_manager = file_sync.FileSyncManager(
-        get_files_fn=lambda: file_sync.iter_sprites_sync_files('/skills'),
-        upload_fn=lambda host, target: remote.update({target: Path(host).read_bytes()}),
-        delete_fn=lambda paths: [remote.pop(path, None) for path in paths],
-    )
-    env._sync_manager.sync(force=True)
+    monkeypatch.setenv('TERMINAL_ENV', 'sprites')
+    monkeypatch.setenv('SPRITES_DISABLE_PROFILE_CACHE_SYNC', request.param)
+    monkeypatch.setattr(SpritesEnvironment, 'init_session', lambda self: None)
+    monkeypatch.setattr(SpritesEnvironment, '_sprites_bulk_upload', upload)
+    env = SpritesEnvironment('http://127.0.0.1:8123', 'test-token', 'brand')
+    assert remote['/skills/ops/helper/SKILL.md'] == (directory / 'SKILL.md').read_bytes()
+    return directory, env, remote, offline
+
+
+@pytest.mark.parametrize('consumer', ['command', 'file'])
+def test_warm_toolbox_receives_new_helper_before_use(skill_toolbox, consumer):
+    from tools.environments.sprites import SpritesFileOperations
+
+    directory, env, remote, _ = skill_toolbox
     helper = directory / 'run.py'
     helper.write_text("print('new helper')\n")
     target = '/skills/ops/helper/run.py'
@@ -62,23 +74,17 @@ def test_warm_toolbox_receives_new_helper_before_use(catalog, monkeypatch, consu
     assert remote[target] == helper.read_bytes()
 
 
-def test_failed_skill_sync_prevents_execution_with_stale_helpers(catalog):
-    import threading
-    from tools.environments.file_sync import FileSyncManager, iter_sprites_sync_files
-    from tools.environments.sprites import SpritesEnvironment, SpritesToolboxError
+def test_failed_skill_sync_prevents_execution_with_stale_helpers(skill_toolbox):
+    from tools.environments.sprites import SpritesToolboxError
 
-    write_skill(catalog, 'helper')
-    env = SpritesEnvironment.__new__(SpritesEnvironment)
-    env._cache_sync_lock = threading.Lock()
-    def fail_upload(host, target):
-        raise SpritesToolboxError('offline')
-    env._sync_manager = FileSyncManager(
-        get_files_fn=lambda: iter_sprites_sync_files('/skills'),
-        upload_fn=fail_upload,
-        delete_fn=lambda paths: None,
-    )
+    directory, env, remote, offline = skill_toolbox
+    helper = directory / 'run.py'
+    helper.write_text("print('new helper')\n")
+    target = '/skills/ops/helper/run.py'
+    offline.add(target)
     with pytest.raises(SpritesToolboxError, match='offline'):
         env._before_execute()
+    assert target not in remote
 
 
 def test_skill_view_publishes_runtime_directory_but_internal_load_keeps_host(catalog, monkeypatch):

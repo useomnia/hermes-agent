@@ -124,11 +124,14 @@ def propagate_origin_context_to_thread(target: Callable) -> Callable:
     """Capture only product origin IDs for a worker with its own session policy."""
     from gateway.session_context import bound_origin_context, get_session_env
 
+    from tools.private_run import bind_run, current_run
+
+    run = current_run()
     turn_id = get_session_env("HERMES_ORIGIN_TURN_ID", "") or ""
     conversation_id = get_session_env("HERMES_ORIGIN_CONVERSATION_ID", "") or ""
 
     def _runner(*args, **kwargs):
-        with bound_origin_context(turn_id, conversation_id):
+        with bound_origin_context(turn_id, conversation_id), bind_run(run):
             return target(*args, **kwargs)
 
     return _runner
