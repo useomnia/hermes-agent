@@ -5939,10 +5939,22 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 return render({"result": structured})
             return render({"result": text_result})
 
+        # A private relay has no reconnect/replay path. Track admission even
+        # for a single call: the caller's timeout can beat the HTTP response
+        # after a write has already reached the relay.
+        direct_attempt = (
+            _ApprovalRPCAttempt() if private_server is not None and not server_approvals else None
+        )
+
         def _call_once():
             if server_approvals:
                 return _drive_server_approval(
                     server, _call, prefixed_tool_name, args, call_id, tool_timeout,
+                )
+            if direct_attempt is not None:
+                return _run_on_mcp_loop(
+                    lambda: _call(approval_attempt=direct_attempt),
+                    timeout=tool_timeout, approval_attempt=direct_attempt,
                 )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 
@@ -6023,6 +6035,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             if may_have_side_effects and (
                 not server_approvals or isinstance(exc, _ApprovalRPCOutcomeUnknown)
             ):
+                if direct_attempt is not None and direct_attempt.outcome_may_be_unknown(exc):
+                    exc = _ApprovalRPCOutcomeUnknown(_exc_str(exc))
                 uncertain = _write_outcome_unknown(server_name, exc, transport_retry=server_approvals)
             if uncertain is not None:
                 logger.warning(

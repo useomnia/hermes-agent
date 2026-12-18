@@ -119,6 +119,39 @@ def test_private_search_refreshes_catalog_after_connection_change(relay):
     assert all(method != "tools/call" for _, method in relay)
 
 
+@pytest.mark.parametrize(("identity", "dispatched", "uncertain"), [
+    ("bravo", True, True),
+    ("bravo", False, False),
+    ("alpha", True, False),
+])
+def test_private_call_deadline_distinguishes_dispatched_writes(
+    relay, monkeypatch, identity, dispatched, uncertain,
+):
+    from tools import mcp_tool
+    from tools.registry import registry
+
+    run_on_loop = mcp_tool._run_on_mcp_loop
+
+    def expire(call, **kwargs):
+        # Lose the final reply after the relay accepted the request, or
+        # exhaust the same wait before the loop had a chance to send it.
+        if dispatched:
+            run_on_loop(call, **kwargs)
+        raise TimeoutError("MCP call timed out")
+
+    with bind_run(PrivateRun(f"secret-{identity}")):
+        entry = registry.get_entry(f"mcp__local__find_{identity}")
+        monkeypatch.setattr(mcp_tool, "_run_on_mcp_loop", expire)
+        result = json.loads(entry.handler({}))
+
+    assert "error" in result
+    assert result.get("outcome_uncertain", False) is uncertain
+    if uncertain:
+        assert "before re-invoking it" in result["error"]
+    assert relay == [(identity, "tools/list")] + [(identity, "tools/call")] * int(dispatched)
+    assert "secret-" not in repr(result)
+
+
 def test_restricted_child_cannot_call_or_probe_private_mount(relay):
     import model_tools
     with bind_run(PrivateRun("secret-alpha")):
