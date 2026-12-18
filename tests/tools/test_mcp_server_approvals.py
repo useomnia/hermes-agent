@@ -79,7 +79,7 @@ def connectors(monkeypatch):
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
         reconcile_failures=0, answer_failures=0, hold_initial=False,
-        already_started_error=ALREADY_STARTED,
+        already_started_error=ALREADY_STARTED, answer_payload=None,
     )
     admission_lock = threading.Lock()
 
@@ -193,8 +193,11 @@ def connectors(monkeypatch):
             else:
                 raise AssertionError(f"Unexpected MCP method {method}")
             body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+            content_type = "application/json"
+            if server_state.answer_payload and "inputResponses" in params:
+                content_type, body = server_state.answer_payload
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
@@ -1410,6 +1413,31 @@ def test_private_write_reports_uncertainty_without_replaying(connectors, status)
     else:
         assert result["outcome_uncertain"] is True
         assert "before re-invoking it" in result["error"]
+
+
+@pytest.mark.parametrize("reply", [
+    ("text/event-stream", b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"error":{"message":"Missing code"}}'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":{"content":"Malformed"}}'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required"}}'),
+])
+def test_private_approved_write_with_incomplete_final_reply_is_uncertain(connectors, reply):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    state.answer_payload = reply
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        result = call.result(timeout=3)
+    assert state.executions == ["write-call"]
+    assert len(state.calls) == 2
+    assert result["outcome_uncertain"] is True
+    assert "private-ref" not in repr(result)
 
 
 @pytest.mark.parametrize("dropped", [False, True])

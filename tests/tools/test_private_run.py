@@ -119,13 +119,14 @@ def test_private_search_refreshes_catalog_after_connection_change(relay):
     assert all(method != "tools/call" for _, method in relay)
 
 
+@pytest.mark.parametrize("failure", [TimeoutError, InterruptedError])
 @pytest.mark.parametrize(("identity", "dispatched", "uncertain"), [
     ("bravo", True, True),
     ("bravo", False, False),
     ("alpha", True, False),
 ])
-def test_private_call_deadline_distinguishes_dispatched_writes(
-    relay, monkeypatch, identity, dispatched, uncertain,
+def test_private_call_interruption_distinguishes_dispatched_writes(
+    relay, monkeypatch, identity, dispatched, uncertain, failure,
 ):
     from tools import mcp_tool
     from tools.registry import registry
@@ -137,7 +138,7 @@ def test_private_call_deadline_distinguishes_dispatched_writes(
         # exhaust the same wait before the loop had a chance to send it.
         if dispatched:
             run_on_loop(call, **kwargs)
-        raise TimeoutError("MCP call timed out")
+        raise failure("MCP call stopped")
 
     with bind_run(PrivateRun(f"secret-{identity}")):
         entry = registry.get_entry(f"mcp__local__find_{identity}")
@@ -148,8 +149,76 @@ def test_private_call_deadline_distinguishes_dispatched_writes(
     assert result.get("outcome_uncertain", False) is uncertain
     if uncertain:
         assert "before re-invoking it" in result["error"]
+    elif failure is InterruptedError:
+        assert "interrupted" in result["error"]
     assert relay == [(identity, "tools/list")] + [(identity, "tools/call")] * int(dispatched)
     assert "secret-" not in repr(result)
+
+
+@pytest.mark.parametrize("identity", ["alpha", "bravo"])
+@pytest.mark.parametrize(("content_type", "body", "complete"), [
+    ("text/event-stream", 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n', False),
+    ("application/json", '{"jsonrpc":"2.0","id":1,"result":', False),
+    ("application/json", '{"jsonrpc":"2.0","id":2,"result":{"content":[]}}', False),
+    ("application/json", '{"jsonrpc":"2.0","id":1,"error":{"message":"Missing code"}}', False),
+    ("application/json", '{"jsonrpc":"2.0","id":1,"result":{"content":"Malformed"}}', False),
+    ("application/json", '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Bad argument"}}', True),
+])
+def test_private_relay_requires_a_matching_final_reply(
+    relay, monkeypatch, identity, content_type, body, complete,
+):
+    from tools.registry import registry
+
+    calls = []
+
+    async def finish(self, request, **kwargs):
+        calls.append(json.loads(request.content)["method"])
+        return httpx.Response(200, text=body, request=request, headers={"content-type": content_type})
+
+    with bind_run(PrivateRun(f"secret-{identity}")):
+        entry = registry.get_entry(f"mcp__local__find_{identity}")
+        monkeypatch.setattr(httpx.AsyncClient, "send", finish)
+        result = json.loads(entry.handler({}))
+    assert calls == ["tools/call"]
+    assert "error" in result
+    assert result.get("outcome_uncertain", False) is (identity == "bravo" and not complete)
+    if complete:
+        assert "Bad argument" in result["error"]
+
+
+def test_private_invalid_arguments_fail_before_dispatch(relay):
+    from tools.registry import registry
+
+    with bind_run(PrivateRun("secret-bravo")):
+        entry = registry.get_entry("mcp__local__find_bravo")
+        result = json.loads(entry.handler(["expected an object"]))
+    assert "error" in result and "outcome_uncertain" not in result
+    assert relay == [("bravo", "tools/list")]
+
+
+def test_private_mcp_stub_preserves_schema_text_as_data(relay, monkeypatch):
+    from tools.code_execution_tool import _mcp_stub_source
+
+    description = r'Look up """quoted""" labels in C:\new\reports.'
+    key = 'label"""with\\slashes'
+    name = "mcp__local__quoted"
+
+    async def list_schema(self, request, **kwargs):
+        schema = {
+            "name": "quoted", "description": description,
+            "inputSchema": {"type": "object", "properties": {key: {"type": "string"}}},
+        }
+        envelope = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [schema]}}
+        return httpx.Response(200, json=envelope, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", list_schema)
+    with bind_run(PrivateRun("secret-alpha")):
+        source = _mcp_stub_source(name)
+    namespace = {"_call": lambda tool, args: (tool, args)}
+    exec(compile(source, "hermes_tools.py", "exec"), namespace)
+    stub = namespace[name]
+    assert description in stub.__doc__ and key in stub.__doc__
+    assert stub(**{key: "hello"}) == (name, {key: "hello"})
 
 
 def test_restricted_child_cannot_call_or_probe_private_mount(relay):

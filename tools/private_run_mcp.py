@@ -13,11 +13,21 @@ import threading
 from dataclasses import dataclass
 
 from tools import mcp_tool as mcp
-from tools.mcp_http_guard import RequestScopedFailureClient
+from tools.mcp_http_guard import MCPIncompleteReplyError, RequestScopedFailureClient
 from tools.private_run import PrivateRun, current_run, require_local_endpoint
 from tools.registry import ToolEntry
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_reply(model, payload):
+    """Keep response validation separate from pre-dispatch argument errors."""
+    from pydantic import ValidationError
+
+    try:
+        return model.model_validate(payload)
+    except ValidationError as exc:
+        raise MCPIncompleteReplyError(f"Invalid private MCP {model.__name__} reply") from exc
 
 
 class _RunSession:
@@ -53,22 +63,29 @@ class _RunSession:
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
             })
             response.raise_for_status()
+        try:
+            return self._read_reply(response)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise MCPIncompleteReplyError("Private MCP response contained invalid JSON") from exc
+
+    @staticmethod
+    def _read_reply(response):
         if response.headers.get("content-type", "").startswith("text/event-stream"):
             messages = (json.loads(line[5:]) for line in response.iter_lines()
                         if line.startswith("data:"))
         else:
             messages = [response.json()]
         for reply in messages:
-            if reply.get("id") != 1:
+            if not isinstance(reply, dict) or reply.get("id") != 1:
                 continue
             if "error" in reply:
                 from mcp.shared.exceptions import MCPError
                 from mcp.types import ErrorData
 
-                raise MCPError.from_error_data(ErrorData.model_validate(reply["error"]))
+                raise MCPError.from_error_data(_validate_reply(ErrorData, reply["error"]))
             if isinstance(reply.get("result"), dict):
                 return reply["result"]
-        raise RuntimeError("Private MCP request did not return a result")
+        raise MCPIncompleteReplyError("Private MCP request ended without a matching final reply")
 
     async def send_request(self, request, result_type):
         return result_type.validate_python(await self.request(request.method, request.params))
@@ -97,8 +114,8 @@ class _RunSession:
         ))
         if allow_input_required and result.get("resultType") == "input_required":
             from mcp.types import InputRequiredResult
-            return InputRequiredResult.model_validate(result)
-        return CallToolResult.model_validate(result)
+            return _validate_reply(InputRequiredResult, result)
+        return _validate_reply(CallToolResult, result)
 
 
 @dataclass(frozen=True)

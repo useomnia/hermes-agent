@@ -5996,10 +5996,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             from tools.tool_approval import server_tool_approval_denial
 
             return server_tool_approval_denial("superseded")
-        except InterruptedError:
-            return _interrupted_call_result()
         except Exception as exc:
             may_have_side_effects = not mcp_tool_is_read_only(prefixed_tool_name)
+            if direct_attempt is not None and may_have_side_effects and direct_attempt.outcome_may_be_unknown(exc):
+                exc = _ApprovalRPCOutcomeUnknown(_exc_str(exc))
+            elif isinstance(exc, InterruptedError):
+                return _interrupted_call_result()
             if private_server is None and not server_approvals:
                 # Auth-specific recovery path: consult the manager, signal
                 # reconnect if viable, retry once. Returns None to fall
@@ -6035,8 +6037,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             if may_have_side_effects and (
                 not server_approvals or isinstance(exc, _ApprovalRPCOutcomeUnknown)
             ):
-                if direct_attempt is not None and direct_attempt.outcome_may_be_unknown(exc):
-                    exc = _ApprovalRPCOutcomeUnknown(_exc_str(exc))
                 uncertain = _write_outcome_unknown(server_name, exc, transport_retry=server_approvals)
             if uncertain is not None:
                 logger.warning(
