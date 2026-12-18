@@ -118,6 +118,9 @@ class LiveTranscriptWriter:
 
     def __init__(self, delegation_id: str, task_index: int, goal: str,
                  context: Optional[str] = None, root: Optional[Path] = None):
+        from gateway.session_context import current_session_id
+
+        self._publication_session = current_session_id()
         self.delegation_id = delegation_id
         self.task_index = task_index
         self._ok = True
@@ -284,7 +287,12 @@ class LiveTranscriptWriter:
         from tools.credential_files import publish_cache_path, sprites_profile_cache_sync_disabled
 
         if self._ok and self.path is not None and sprites_profile_cache_sync_disabled():
-            publish_cache_path(str(self.path))
+            from gateway.session_context import bound_session_id
+
+            # Batch workers have their own sessions. The transcript belongs
+            # to the same parent session that received its initial path.
+            with bound_session_id(self._publication_session):
+                publish_cache_path(str(self.path))
 
 
 def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):

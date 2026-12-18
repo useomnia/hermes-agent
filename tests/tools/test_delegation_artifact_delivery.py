@@ -92,6 +92,7 @@ def pair(tmp_path, monkeypatch):
             requests.append({
                 "operation": "raw-write", "path": query["path"][0],
                 "reference": self.headers.get("X-Hermes-Run-Reference"),
+                "session": self.headers.get("X-Hermes-Session-Id"),
             })
             self.reply({"bytesWritten": len(data)})
 
@@ -273,6 +274,48 @@ def test_detached_worker_publishes_final_log_before_any_terminal_signal(
     assert "text-only reply" in content and content.count(f"end status={outcome}") == 1
     if not upload_failed:
         assert log.read_text() == content
+
+
+def test_parallel_workers_publish_transcripts_with_dispatch_session_and_run(shared_pair, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from gateway.session_context import bound_session_id, current_session_id
+    from tools import delegate_tool
+    from tools.private_run import PrivateRun, bind_run
+
+    _, toolbox, _, requests = shared_pair
+    parent = MagicMock(_delegate_depth=0, session_id="parent", _interrupt_requested=False,
+                       _active_children=[], _active_children_lock=None)
+
+    def build(task_index, **kwargs):
+        def run_conversation(*, stream_callback, **kwargs):
+            assert current_session_id() == f"child-{task_index}"
+            stream_callback(f"finished {task_index}")
+            return {"completed": True, "final_response": "done", "api_calls": 1}
+
+        return SimpleNamespace(
+            _subagent_id=f"worker-{task_index}", _delegate_role="leaf",
+            session_id=f"child-{task_index}", run_conversation=run_conversation,
+            tool_progress_callback=None, close=lambda: None,
+        )
+
+    creds = dict(model="m", provider=None, base_url=None, api_key=None, api_mode=None)
+    monkeypatch.setattr(delegate_tool, "_build_child_agent", build)
+    monkeypatch.setattr(delegate_tool, "_resolve_delegation_credentials", lambda *args: creds)
+    tasks = [{"goal": "first"}, {"goal": "second"}]
+    with bound_session_id("parent"), bind_run(PrivateRun("ana")):
+        result = json.loads(delegate_tool.delegate_task(tasks=tasks, parent_agent=parent))
+        assert current_session_id() == "parent"
+
+    assert [entry["status"] for entry in result["results"]] == ["completed", "completed"]
+    for entry in result["results"]:
+        path = entry["live_transcript"]
+        content = (toolbox / path.lstrip("/")).read_text()
+        assert f"finished {entry['task_index']}" in content and "end status=completed" in content
+        writes = [r for r in requests if r["path"] == path]
+        assert len(writes) >= 2
+        assert {(r["session"], r["reference"]) for r in writes} == {("parent", "ana")}
 
 
 def test_shared_sprites_do_not_publish_unbound_or_unsafe_files(shared_pair, monkeypatch):
