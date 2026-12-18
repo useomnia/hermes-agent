@@ -536,6 +536,13 @@ trusted loopback proxy to receive it. A retry of the original request uses
 the existing run. Restarting Hermes loses the in-memory binding, so a new
 execution requires fresh authorization.
 
+When several members use one Sprites profile, set
+`SPRITES_DISABLE_PROFILE_CACHE_SYNC=1` on the gateway. Hermes then transfers
+only artifacts explicitly published by the current private run. Its workers
+can update live files, and image reads use the caller's Toolbox. Calls without
+a run reference cannot publish files from the profile cache. Shared skills
+still sync normally. Leave the switch unset for a single-member profile.
+
 ### GET /v1/runs/\{run_id\}
 
 Poll the current run state. This is useful for dashboards that need status without holding an SSE connection open, or for UIs that reconnect after navigation.

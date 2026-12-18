@@ -340,6 +340,31 @@ class TestExecReadSafety:
         }
 
     @pytest.mark.asyncio
+    async def test_shared_sprites_vision_reads_only_the_member_toolbox(
+        self, tmp_path, monkeypatch,
+    ):
+        home = tmp_path / "hermes"
+        isrc = _reload(monkeypatch, home)
+        monkeypatch.setenv("TERMINAL_ENV", "sprites")
+        monkeypatch.setenv("SPRITES_DISABLE_PROFILE_CACHE_SYNC", "1")
+        host = home / "cache/images/private.png"
+        host.parent.mkdir(parents=True, exist_ok=True)
+        host.write_bytes(PNG + b"another member")
+        remote = "/tmp/omnio-session/cache/images/private.png"
+        paths = []
+
+        def read_file_bytes(path, max_bytes):
+            paths.append(path)
+            return PNG
+
+        env = SimpleNamespace(read_file_bytes=read_file_bytes)
+        with patch("tools.image_source._acquire_sandbox_env", return_value=env):
+            for path in (remote, str(host)):
+                result = await isrc.resolve_image_source(path, isrc.ResolveContext())
+                assert result.origin == "container" and result.data == PNG
+        assert paths == [remote, str(host)]
+
+    @pytest.mark.asyncio
     async def test_sprites_backend_preserves_tilde_for_toolbox_expansion(
         self, tmp_path, monkeypatch
     ):

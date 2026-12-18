@@ -89,7 +89,10 @@ def pair(tmp_path, monkeypatch):
             path = stored_path(query["path"][0])
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-            requests.append({"operation": "raw-write", "path": query["path"][0]})
+            requests.append({
+                "operation": "raw-write", "path": query["path"][0],
+                "reference": self.headers.get("X-Hermes-Run-Reference"),
+            })
             self.reply({"bytesWritten": len(data)})
 
         def reply(self, result):
@@ -120,6 +123,107 @@ def pair(tmp_path, monkeypatch):
     server.shutdown()
     server.server_close()
     thread.join(timeout=5)
+
+
+@pytest.fixture
+def shared_pair(pair, monkeypatch):
+    from tools import file_tools, terminal_tool
+
+    home, toolbox, env, requests = pair
+    monkeypatch.setenv("SPRITES_DISABLE_PROFILE_CACHE_SYNC", "1")
+    monkeypatch.setattr(SpritesEnvironment, "init_session", lambda self: None)
+    shared = SpritesEnvironment(env.toolbox_url, env.bearer_token, env.brand)
+    monkeypatch.setattr(terminal_tool, "_active_environments", {"default": shared})
+    monkeypatch.setattr(file_tools, "_file_ops_cache", {"default": SpritesFileOperations(shared)})
+    return home, toolbox, shared, requests
+
+
+def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, monkeypatch):
+    from tools.credential_files import publish_cache_path
+    from tools.private_run import PrivateRun, bind_run
+
+    home, toolbox, env, requests = shared_pair
+    ana, jorge = PrivateRun("ana"), PrivateRun("jorge")
+    cache = home / "cache/delegation"
+    cache.mkdir(parents=True)
+    log = cache / "task.log"
+    log.write_text("first")
+    (cache / "other.log").write_text("another member")
+    skills = []
+    monkeypatch.setattr(env._sync_manager, "sync", lambda **kw: skills.append(kw))
+    with bind_run(ana):
+        path = publish_cache_path(str(log))
+    assert path == f"{SPRITES_DELEGATION_ROOT}/task.log"
+    assert from_agent_visible_cache_path(path) == path
+    assert (toolbox / path.lstrip("/")).read_text() == "first"
+    log.write_text("second observation")
+    with bind_run(jorge):
+        env._before_execute()
+        env.sync_projected_path(path)
+        env.sync_cache_files()
+    env._before_execute()
+    assert len(skills) == 2
+    assert [r["reference"] for r in requests] == ["ana"]
+    with bind_run(ana):
+        env.sync_projected_path(path)
+        env._before_execute()
+    assert (toolbox / path.lstrip("/")).read_text() == "second observation"
+    # Even identical files need a separate first transfer to another member.
+    with bind_run(jorge):
+        assert publish_cache_path(str(log)) == path
+    assert [(r["reference"], r["path"]) for r in requests] == [
+        ("ana", path), ("ana", path), ("jorge", path),
+    ]
+    log.unlink()
+    with bind_run(PrivateRun("next")):
+        env.sync_cache_files()
+    assert len(requests) == 3
+
+
+def test_shared_sprites_do_not_publish_unbound_or_unsafe_files(shared_pair, monkeypatch):
+    from tools.credential_files import publish_cache_path
+    from tools.private_run import PrivateRun, bind_run
+
+    home, _, env, requests = shared_pair
+    directory = home / "cache/web"
+    directory.mkdir(parents=True)
+    source = directory / "secret.md"
+    source.write_text("other run")
+    publish_cache_path(str(source))
+    alias = directory / "alias.md"
+    alias.symlink_to(source)
+    nested = directory / "nested"
+    nested.symlink_to(directory, target_is_directory=True)
+    with bind_run(PrivateRun("ana")):
+        publish_cache_path(str(alias))
+        publish_cache_path(str(nested / source.name))
+        monkeypatch.setattr(file_sync, "SPRITES_CACHE_FILE_MAX_BYTES", 4)
+        publish_cache_path(str(source))
+        env.sync_cache_files()
+    assert requests == []
+
+
+def test_shared_sprites_retry_publication_only_for_the_original_run(shared_pair, monkeypatch):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    _, toolbox, env, requests = shared_pair
+    ana = PrivateRun("ana")
+
+    def offline(*args):
+        raise SpritesToolboxError("offline")
+
+    with bind_run(ana):
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(env, "_write_raw_artifact", offline)
+            path = _spill_summary_to_file(0, "private summary")
+        resume = propagate_origin_context_to_thread(env.sync_cache_files)
+    with bind_run(PrivateRun("jorge")):
+        env.sync_projected_path(path)
+        assert requests == []
+        resume()
+    assert [r["reference"] for r in requests] == ["ana"]
+    assert (toolbox / path.lstrip("/")).read_text() == "private summary"
 
 
 def test_summary_path_can_be_read_completely_from_toolbox(pair):
@@ -333,6 +437,7 @@ def test_symlinked_profile_home_still_maps(tmp_path, monkeypatch):
     page.write_text("stored")
     assert to_agent_visible_cache_path(str(page)) == f"{SPRITES_CACHE_ROOT}/web/page.md"
     assert to_agent_visible_cache_path(str(page.resolve())) == f"{SPRITES_CACHE_ROOT}/web/page.md"
+    assert iter_sprites_cache_files({page.resolve()}) == [(str(page), f"{SPRITES_CACHE_ROOT}/web/page.md")]
 
 
 def test_paths_are_not_translated_on_other_backends(tmp_path, monkeypatch):
