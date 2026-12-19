@@ -11,6 +11,7 @@ Covers:
 import asyncio
 import builtins
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -2501,3 +2502,219 @@ async def test_invalid_private_context_rejected_before_start(key, reference, pro
         }, json={"input": "hello", "run_prompt": prompt})
         assert response.status == status
         assert not adapter._run_statuses
+
+
+# ---------------------------------------------------------------------------
+# Run binding: the orchestrator owns per-run context and targeting
+# ---------------------------------------------------------------------------
+
+
+def _real_agent_builder(monkeypatch, adapter, on_run):
+    """Run the real ``_create_agent`` with a fake model loop.
+
+    Returns the list of AIAgent kwargs captured per build.
+    """
+    builds = []
+
+    def agent_factory(**kwargs):
+        builds.append(kwargs)
+        agent = MagicMock()
+        agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+        agent.run_conversation.side_effect = lambda **run_kwargs: on_run(kwargs, run_kwargs)
+        return agent
+
+    monkeypatch.setattr("run_agent.AIAgent", agent_factory)
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: {"provider": "openrouter"})
+    monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: "test-model")
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {})
+    monkeypatch.setattr("gateway.run.GatewayRunner._load_reasoning_config", staticmethod(lambda: None))
+    monkeypatch.setattr("gateway.run.GatewayRunner._load_fallback_model", staticmethod(lambda: None))
+    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_: set())
+    monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_complete", lambda: None)
+    monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+    return builds
+
+
+def _identities_for_current_execution():
+    """Every Brand-bearing request Hermes builds for a paired Toolbox."""
+    from tools import browser_tool, browser_use_cli, file_tools
+    from tools.environments.sprites import SpritesEnvironment
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    def build():
+        sprites = SpritesEnvironment.__new__(SpritesEnvironment)
+        sprites.toolbox_url = os.environ["OMNIO_TOOLBOX_URL"]
+        sprites.bearer_token = "pair-secret"
+        sprites.brand = os.environ["OMNIO_TOOLBOX_BRAND"]
+        _, exec_headers, _ = browser_use_cli._omnio_remote_binding("task")
+        return {
+            "browser": browser_tool._toolbox_browser_binding("task")[1],
+            "browser_exec": exec_headers,
+            "sprites": sprites._identity_headers(),
+            "file_hook": {
+                **file_tools._durable_hook_headers(os.environ["OMNIO_FILE_FETCH_HOOK"]),
+                **file_tools._durable_hook_brand(),
+            },
+        }
+
+    result = {}
+    thread = threading.Thread(target=propagate_origin_context_to_thread(lambda: result.update(build())))
+    thread.start()
+    thread.join(5)
+    return {"direct": build(), "worker": dict(result)}
+
+
+@pytest.fixture
+def two_brand_env(monkeypatch):
+    local = "http://127.0.0.1:8642/internal"
+    monkeypatch.setenv("OMNIO_TOOLBOX_URL", f"{local}/toolbox")
+    monkeypatch.setenv("OMNIO_TOOLBOX_BEARER", "pair-secret")
+    monkeypatch.setenv("OMNIO_BROWSER_EXEC_URL", f"{local}/toolbox/browser/exec")
+    monkeypatch.setenv("OMNIO_INTERNAL_TOKEN", "service-token")
+    monkeypatch.setenv("OMNIO_FILE_FETCH_HOOK", f"{local}/files/fetch")
+
+    def start_as(brand):
+        monkeypatch.setenv("OMNIO_TOOLBOX_BRAND", brand)
+        monkeypatch.setenv("OMNIO_BRAND_ID", brand)
+
+    return start_as
+
+
+@pytest.mark.asyncio
+async def test_capabilities_advertise_run_binding(auth_adapter):
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        response = await cli.get("/v1/capabilities", headers={"Authorization": "Bearer sk-secret"})
+        features = (await response.json())["features"]
+    assert features["run_binding"] == {
+        "apiVersion": 1, "contextMaxChars": 32768, "referenceHeader": "X-Hermes-Run-Reference",
+    }
+    assert features["private_run_context"] == {"apiVersion": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_brand", ["brand-a", "brand-b"])
+@pytest.mark.parametrize("start_order", [("A", "B"), ("B", "A")])
+async def test_two_brands_overlap_on_one_worker_regardless_of_startup_brand(
+    auth_adapter, monkeypatch, two_brand_env, startup_brand, start_order,
+):
+    """Local gate from gateway-checks: one process, two Brands, overlapping runs.
+
+    Without a binding both runs read the startup Brand's context and browser
+    target. With one, each run's prompt, memory sources and every Toolbox
+    request follow its own binding, whichever Brand the process started with.
+    """
+    from tools.private_run import current_run
+
+    two_brand_env(startup_brand)
+    overlap = threading.Barrier(2, timeout=5)
+    observed = {}
+    done = {name: threading.Event() for name in ("A", "B")}
+
+    def on_run(agent_kwargs, run_kwargs):
+        name = agent_kwargs["ephemeral_system_prompt"].rsplit(" ", 1)[1]
+        overlap.wait()
+        observed[name] = {
+            "prompt": agent_kwargs["ephemeral_system_prompt"],
+            "skip_memory": agent_kwargs.get("skip_memory"),
+            "skip_context_files": agent_kwargs.get("skip_context_files"),
+            **_identities_for_current_execution(),
+        }
+        done[name].set()
+        return {"final_response": "done"}
+
+    builds = _real_agent_builder(monkeypatch, auth_adapter, on_run)
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        for name in start_order:
+            response = await cli.post("/v1/runs", headers={
+                "Authorization": "Bearer sk-secret", "X-Hermes-Run-Reference": f"ref-{name}",
+            }, json={
+                "input": "hello", "instructions": "Be brief",
+                "run_binding": {"context": f"Brand context for {name}"},
+            })
+            assert response.status == 202
+            assert f"ref-{name}" not in await response.text()
+        for event in done.values():
+            assert await _wait_for_thread_event(event, timeout=10)
+
+    assert len(builds) == 2
+    for name in ("A", "B"):
+        run = observed[name]
+        assert run["prompt"] == f"Be brief\n\nBrand context for {name}"
+        assert run["skip_memory"] is True and run["skip_context_files"] is True
+        for scope in ("direct", "worker"):
+            for request, headers in run[scope].items():
+                assert headers.get("X-Hermes-Run-Reference") == f"ref-{name}", (scope, request)
+                assert "X-Omnio-Brand" not in headers, (scope, request)
+                assert startup_brand not in json.dumps(headers), (scope, request)
+    assert current_run() is None
+    assert "ref-" not in str(auth_adapter._run_statuses)
+
+
+@pytest.mark.asyncio
+async def test_unbound_runs_still_follow_the_startup_brand(auth_adapter, monkeypatch, two_brand_env):
+    two_brand_env("brand-a")
+    observed = {}
+    done = threading.Event()
+
+    def on_run(agent_kwargs, run_kwargs):
+        observed.update(_identities_for_current_execution()["worker"])
+        observed["skip_memory"] = agent_kwargs.get("skip_memory")
+        done.set()
+        return {"final_response": "done"}
+
+    _real_agent_builder(monkeypatch, auth_adapter, on_run)
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        response = await cli.post("/v1/runs", headers={"Authorization": "Bearer sk-secret"}, json={
+            "input": "hello",
+        })
+        assert response.status == 202
+        assert await _wait_for_thread_event(done, timeout=10)
+    assert observed["skip_memory"] is None
+    for request in ("browser", "browser_exec", "sprites"):
+        assert observed[request]["X-Omnio-Brand"] == "brand-a"
+        assert "X-Hermes-Run-Reference" not in observed[request]
+    assert observed["file_hook"]["brand"] == "brand-a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,reference,body,status", [
+    ("", "ref", {"run_binding": {"context": "x"}}, 401),
+    ("sk", "", {"run_binding": {"context": "x"}}, 400),
+    ("sk", None, {"run_binding": {"context": "x"}}, 400),
+    ("sk", "bad ref", {"run_binding": {}}, 400),
+    ("sk", "ref", {"run_binding": "context"}, 400),
+    ("sk", "ref", {"run_binding": {"context": 3}}, 400),
+    ("sk", "ref", {"run_binding": {"context": "x" * 32769}}, 400),
+    ("sk", "ref", {"run_binding": {"context": "x", "brand_id": "b"}}, 400),
+    ("sk", "ref", {"run_binding": {"context": "x"}, "run_prompt": "y"}, 400),
+])
+async def test_invalid_run_binding_rejected_before_start(key, reference, body, status):
+    adapter = _make_adapter(key)
+    headers = {"Authorization": "Bearer sk"}
+    if reference is not None:
+        headers["X-Hermes-Run-Reference"] = reference
+    async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+        response = await cli.post("/v1/runs", headers=headers, json={"input": "hello", **body})
+        assert response.status == status
+        assert not adapter._run_statuses
+
+
+@pytest.mark.asyncio
+async def test_run_binding_without_context_starts_and_still_drops_profile_memory(auth_adapter, monkeypatch):
+    observed = {}
+    done = threading.Event()
+
+    def on_run(agent_kwargs, run_kwargs):
+        observed.update(agent_kwargs)
+        done.set()
+        return {"final_response": "done"}
+
+    _real_agent_builder(monkeypatch, auth_adapter, on_run)
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        response = await cli.post("/v1/runs", headers={
+            "Authorization": "Bearer sk-secret", "X-Hermes-Run-Reference": "ref",
+        }, json={"input": "hello", "instructions": "Be brief", "run_binding": {}})
+        assert response.status == 202
+        assert await _wait_for_thread_event(done, timeout=10)
+    assert observed["ephemeral_system_prompt"] == "Be brief"
+    assert observed["skip_memory"] is True and observed["skip_context_files"] is True

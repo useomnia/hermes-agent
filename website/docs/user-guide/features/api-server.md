@@ -543,6 +543,37 @@ can update live files, and image reads use the caller's Toolbox. Calls without
 a run reference cannot publish files from the profile cache. Shared skills
 still sync normally. Leave the switch unset for a single-member profile.
 
+#### Run binding
+
+A trusted orchestrator that prepares each run itself can check
+`features.run_binding.apiVersion` in `GET /v1/capabilities`. Version 1 adds
+the JSON field `run_binding` to an API-key authenticated `POST /v1/runs` that
+also carries `X-Hermes-Run-Reference`:
+
+```json
+{
+  "input": "Draft the weekly report",
+  "instructions": "Be concise.",
+  "run_binding": { "context": "Prepared guidance and memory for this run" }
+}
+```
+
+`context` is optional and limited to `contextMaxChars` (32,768). Other keys
+are refused, and `run_binding` cannot be combined with `run_prompt`. Hermes
+appends the context to the run's ephemeral system prompt and keeps it out of
+the stored transcript. The run reads no profile memory, memory provider or
+working-directory context files, and cannot write profile memory.
+
+The reference becomes the run's only identity on outbound requests. Paired
+Toolbox, browser and durable-file requests carry `X-Hermes-Run-Reference`
+instead of a Brand from the process environment. Their endpoints must be
+HTTP loopback; otherwise the tool fails. The run's Sprites artifacts stay
+private as if `SPRITES_DISABLE_PROFILE_CACHE_SYNC=1` were set. The binding
+follows worker threads and delegated children, including background
+children that outlive the response. It is held in memory, so a Hermes restart
+ends it. Hermes keys terminal environments by session, so never reuse a
+session ID across Brands or members.
+
 ### GET /v1/runs/\{run_id\}
 
 Poll the current run state. This is useful for dashboards that need status without holding an SSE connection open, or for UIs that reconnect after navigation.

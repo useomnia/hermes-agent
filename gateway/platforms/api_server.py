@@ -1362,6 +1362,19 @@ def _redact_api_error_text(value: Any, *, limit: int | None = None) -> str:
     return redacted
 
 
+_RUN_BINDING_CONTEXT_MAX_CHARS = 32768
+
+
+def _run_binding_context(binding: Any) -> Optional[str]:
+    """The prepared context of a ``run_binding`` v1 object, or None if invalid."""
+    if not isinstance(binding, dict) or set(binding) - {"context"}:
+        return None
+    context = binding.get("context", "")
+    if not isinstance(context, str) or len(context) > _RUN_BINDING_CONTEXT_MAX_CHARS:
+        return None
+    return context
+
+
 def _openai_error(message: str, err_type: str = "invalid_request_error", param: str = None, code: str = None) -> Dict[str, Any]:
     """OpenAI-style error envelope."""
     return {
@@ -3450,6 +3463,14 @@ class APIServerAdapter(BasePlatformAdapter):
             "prefill_messages": prefill_messages,
         }
 
+        from tools.private_run import bound_targeting
+
+        if bound_targeting():
+            # The binding's context replaces the profile's memory, memory
+            # provider and working-directory context files.
+            agent_kwargs["skip_memory"] = True
+            agent_kwargs["skip_context_files"] = True
+
         agent = AIAgent(**agent_kwargs)
         agent._gateway_response_format = response_format
         agent._hermes_api_runtime = {
@@ -3830,6 +3851,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 # Steers may carry app facts that wait for the next tool batch.
                 "run_steer_context_notes": {"apiVersion": 1},
                 "private_run_context": {"apiVersion": 1},
+                # A trusted orchestrator owns per-run context and targeting.
+                "run_binding": {
+                    "apiVersion": 1,
+                    "contextMaxChars": _RUN_BINDING_CONTEXT_MAX_CHARS,
+                    "referenceHeader": "X-Hermes-Run-Reference",
+                },
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers
                 # whether the run accepted it, across gateway restarts.
@@ -8520,13 +8547,22 @@ class APIServerAdapter(BasePlatformAdapter):
         reference = request.headers.get(REFERENCE_HEADER)
         private_run = None
         run_prompt = body.get("run_prompt")
-        if reference is not None or run_prompt is not None:
+        binding = "run_binding" in body
+        if reference is not None or run_prompt is not None or binding:
             if not self._api_key or self._check_auth(request) is not None:
                 return web.json_response(_openai_error("Run context requires authentication"), status=401)
-            if run_prompt is not None and (not isinstance(run_prompt, str) or len(run_prompt) > 4096):
+            if binding:
+                if run_prompt is not None:
+                    return web.json_response(
+                        _openai_error("run_prompt cannot be combined with run_binding"), status=400,
+                    )
+                run_prompt = _run_binding_context(body["run_binding"])
+                if run_prompt is None:
+                    return web.json_response(_openai_error("Invalid run binding"), status=400)
+            elif run_prompt is not None and (not isinstance(run_prompt, str) or len(run_prompt) > 4096):
                 return web.json_response(_openai_error("Invalid run prompt"), status=400)
             try:
-                private_run = PrivateRun(reference or "")
+                private_run = PrivateRun(reference or "", owns_targeting=binding)
             except ValueError:
                 return web.json_response(_openai_error("Invalid run reference"), status=400)
 

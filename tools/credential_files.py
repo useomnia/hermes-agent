@@ -434,10 +434,14 @@ OMNIO_TOOLBOX_CACHE_BASE = "/tmp/omnio-session"
 
 
 def sprites_profile_cache_sync_disabled() -> bool:
-    """Keep the harness profile's cache private on multi-user Sprites."""
+    """Keep the harness profile's cache private on multi-user Sprites.
+
+    A run binding is always private: its worker may serve other runs.
+    """
+    from tools.private_run import bound_targeting
     from utils import env_var_enabled
 
-    return env_var_enabled("SPRITES_DISABLE_PROFILE_CACHE_SYNC")
+    return bound_targeting() or env_var_enabled("SPRITES_DISABLE_PROFILE_CACHE_SYNC")
 
 
 def publish_cache_path(host_path: str) -> str:
