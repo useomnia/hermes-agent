@@ -206,3 +206,24 @@ def test_a_bound_run_publishes_only_its_own_artifacts_on_a_shared_profile(paired
         monkeypatch.setattr(manager, "sync", lambda **kwargs: synced.append(kwargs))
         env.sync_cache_files()
     assert synced == [{"force": True, "raise_on_error": True}]
+
+
+def test_bound_environment_leaves_the_skill_mount_to_the_gateway(paired_env, monkeypatch):
+    from tools.environments.sprites import FileSyncManager, SpritesEnvironment
+
+    synced = []
+    monkeypatch.setattr(FileSyncManager, "sync", lambda self, **kwargs: synced.append(kwargs))
+    monkeypatch.setattr(SpritesEnvironment, "init_session", lambda self: None)
+    with bind_run(PrivateRun("a", owns_targeting=True)):
+        env = SpritesEnvironment(LOCAL, "local", "startup")
+        env.sync_projected_path("/skills/brief/SKILL.md")
+        env.sync_skill_files()
+    assert synced == []
+
+    # The selection belongs to this run, even on a reused environment.
+    with bind_run(PrivateRun("b")):
+        env.sync_skill_files()
+    assert synced == [{"force": True, "raise_on_error": True}]
+    with bind_run(PrivateRun("c", owns_targeting=True)):
+        env.sync_skill_files()
+    assert len(synced) == 1

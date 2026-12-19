@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tools.private_run import bound_targeting
 from tools.environments.base import BaseEnvironment, _ThreadedProcessHandle
 from tools.environments.file_sync import (
     FileSyncManager, SPRITES_CACHE_FILE_MAX_BYTES, SPRITES_CACHE_ROOT, iter_sprites_cache_files,
@@ -287,7 +288,8 @@ class SpritesEnvironment(BaseEnvironment):
         self._cache_sync_lock = threading.Lock()
         self._run_cache_managers = WeakKeyDictionary()
         self._cache_sync_manager: FileSyncManager | None = None
-        self._sync_manager.sync(force=True)
+        if not bound_targeting():
+            self._sync_manager.sync(force=True)
         self.init_session()
 
     def _identity_headers(self) -> dict[str, str]:
@@ -748,6 +750,9 @@ class SpritesEnvironment(BaseEnvironment):
         other projection work and propagate failure rather than executing an
         old helper after an unsuccessful transfer.
         """
+        # A bound environment consumes the orchestrator-managed read-only mount.
+        if bound_targeting():
+            return
         with self._cache_sync_lock:
             self._sync_manager.sync(force=True, raise_on_error=True)
 
