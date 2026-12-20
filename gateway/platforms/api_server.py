@@ -1934,6 +1934,9 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception:
             return 0
 
+    def _quiescence_run_tasks(self):
+        return self._active_run_tasks.values()
+
     def quiescence_agent_work_count(self) -> int:
         """Return API work or raise if accounting state is unavailable.
 
@@ -1946,7 +1949,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return (
             int(getattr(self, "_pending_agent_requests", 0))
             + int(self._inflight_agent_runs)
-            + sum(not task.done() for task in self._active_run_tasks.values())
+            + sum(not task.done() for task in self._quiescence_run_tasks())
             + sum(not task.done() for task in self._background_agent_tasks)
             + detached
         )

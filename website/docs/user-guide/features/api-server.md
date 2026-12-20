@@ -546,7 +546,7 @@ still sync normally. Leave the switch unset for a single-member profile.
 #### Run binding
 
 A trusted orchestrator that prepares each run itself can check
-`features.run_binding.apiVersion` in `GET /v1/capabilities`. Version 1 adds
+`features.run_binding.apiVersion` in `GET /v1/capabilities`. Version 2 accepts
 the JSON field `run_binding` to an API-key authenticated `POST /v1/runs` that
 also carries `X-Hermes-Run-Reference`:
 
@@ -558,8 +558,12 @@ also carries `X-Hermes-Run-Reference`:
 }
 ```
 
-`context` is optional and limited to `contextMaxChars` (32,768). Other keys
-are refused, and `run_binding` cannot be combined with `run_prompt`. Hermes
+`context` is optional and limited to `contextMaxChars` (32,768).
+`disabled_toolsets` can name up to 32 toolsets to exclude for this execution.
+Supply it explicitly for unattended runs. `mcp_progress` maps up to 16 tool
+names to the argument field whose incremental content the client displays.
+Unknown keys are refused, and `run_binding` cannot be combined with
+`run_prompt`. Hermes
 appends the context to the run's ephemeral system prompt and keeps it out of
 the stored transcript. The run reads no profile memory, memory provider or
 working-directory context files, and cannot write profile memory.
@@ -573,6 +577,21 @@ follows worker threads and delegated children, including background
 children that outlive the response. It is held in memory, so a Hermes restart
 ends it. Hermes keys terminal environments by session, so never reuse a
 session ID across Brands or members.
+
+#### Supervised workers
+
+Set `HERMES_RUN_WORKER=1` to run the authenticated run protocol on loopback.
+The process accepts only bound runs and their supporting controls. Its caller
+owns scheduling, prompt preparation and restart. It cannot replace another
+running process with `--replace`.
+
+With multiplexing enabled, request `GET /p/<name>/v1/capabilities` with the
+worker key. Verify `features.run_profile.name`, `storeReady` and `scopedIdle`
+before using a named profile. An unavailable or mismatched session store
+returns 503. Check the same profile when probing for idle work. A profile
+probe counts its own unfinished runs and background deliveries. Work without
+a known owner can block every profile. The unprefixed probe includes the
+entire worker and undelivered results in other profiles.
 
 ### GET /v1/runs/\{run_id\}
 
