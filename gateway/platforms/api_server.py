@@ -1352,11 +1352,17 @@ def _redact_api_error_text(value: Any, *, limit: int | None = None) -> str:
 
 
 _RUN_BINDING_CONTEXT_MAX_CHARS = 32768
+_RUN_TOOLSET_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def _run_binding_context(binding: Any) -> Optional[str]:
-    """The prepared context of a ``run_binding`` v1 object, or None if invalid."""
-    if not isinstance(binding, dict) or set(binding) - {"context", "mcp_progress"}:
+    """The prepared context of a ``run_binding`` v2 object, or None if invalid."""
+    if not isinstance(binding, dict) or set(binding) - {"context", "mcp_progress", "disabled_toolsets"}:
+        return None
+    disabled = binding.get("disabled_toolsets", [])
+    if not isinstance(disabled, list) or len(disabled) > 32:
+        return None
+    if not all(isinstance(name, str) and _RUN_TOOLSET_NAME.fullmatch(name) for name in disabled):
         return None
     progress = binding.get("mcp_progress", {})
     if not isinstance(progress, dict) or len(progress) > 16:
@@ -3877,11 +3883,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 "private_run_context": {"apiVersion": 1},
                 # A trusted orchestrator owns per-run context and targeting.
                 "run_binding": {
-                    "apiVersion": 1,
+                    "apiVersion": 2,
                     "contextMaxChars": _RUN_BINDING_CONTEXT_MAX_CHARS,
                     "referenceHeader": "X-Hermes-Run-Reference",
-                    "mcpProgressVersion": 1,
-                    "promptIsolationVersion": 1,
                 },
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers
@@ -8703,11 +8707,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
         interaction_forbidden = interaction_policy == INTERACTION_POLICY_FORBID
-        unattended_disabled_toolsets = (
-            [*UNATTENDED_DISABLED_TOOLSETS, "omnio-interaction"]
-            if interaction_forbidden
-            else None
-        )
+        # A caller owning its instructions also owns plugin tool selection.
+        # Native wait surfaces stay unavailable regardless of that selection.
+        if binding:
+            if interaction_forbidden and "disabled_toolsets" not in body["run_binding"]:
+                return web.json_response(
+                    _openai_error("A noninteractive binding requires explicit tool exclusions"),
+                    status=400,
+                )
+            exclusions = body["run_binding"].get("disabled_toolsets", [])
+        else:
+            exclusions = ["omnio-interaction"] if interaction_forbidden else []
+        native = UNATTENDED_DISABLED_TOOLSETS if interaction_forbidden else ()
+        disabled_toolsets = list(dict.fromkeys((*native, *exclusions))) or None
         previous_response_id = body.get("previous_response_id")
         explicit_session_id = body.get("session_id")
         conversation_id = body.get("conversation_id")
@@ -8905,7 +8917,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             {"role": msg["role"], "content": str(content)}
                         )
 
-        if interaction_forbidden:
+        if interaction_forbidden and not binding:
             instructions = with_unattended_guidance(instructions)
 
         session_id = explicit_session_id or stored_session_id
@@ -9599,7 +9611,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             model_options=agent_overrides.get("model_options"),
                             route=route,
                             response_format=response_format,
-                            disabled_toolsets=unattended_disabled_toolsets,
+                            disabled_toolsets=disabled_toolsets,
                         )
 
                 agent = await self._run_in_executor_tracked(_build_agent)

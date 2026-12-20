@@ -2586,9 +2586,7 @@ async def test_capabilities_advertise_run_binding(auth_adapter):
         response = await cli.get("/v1/capabilities", headers={"Authorization": "Bearer sk-secret"})
         features = (await response.json())["features"]
     assert features["run_binding"] == {
-        "apiVersion": 1, "contextMaxChars": 32768, "referenceHeader": "X-Hermes-Run-Reference",
-        "mcpProgressVersion": 1,
-        "promptIsolationVersion": 1,
+        "apiVersion": 2, "contextMaxChars": 32768, "referenceHeader": "X-Hermes-Run-Reference",
     }
     assert features["private_run_context"] == {"apiVersion": 1}
 
@@ -2697,6 +2695,14 @@ async def test_unbound_runs_still_follow_the_startup_brand(auth_adapter, monkeyp
         ]
     ],
     ("sk", "ref", {"run_binding": {"context": "x" * 32769}}, 400),
+    ("sk", "ref", {"run_binding": {}, "interaction_policy": "forbid"}, 400),
+    *[
+        ("sk", "ref", {"run_binding": {"disabled_toolsets": names}}, 400)
+        for names in (
+            None, False, "ui", [{"name": "a"}], [None], [""], ["a b"], ["a/other"],
+            ["*"], ["tool\n"], ["A" * 65], ["a"] * 33,
+        )
+    ],
     ("sk", "ref", {"run_binding": {"context": "x", "brand_id": "b"}}, 400),
     ("sk", "ref", {"run_binding": {"context": "x"}, "run_prompt": "y"}, 400),
 ])
@@ -2757,3 +2763,36 @@ async def test_run_worker_never_discovers_a_process_catalog_on_agent_creation(
         assert response.status == 202
         assert await _wait_for_thread_event(done, timeout=10)
     assert discover.call_count == (0 if required else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("policy", "requested", "expected"), [
+    ("allow", ["pause-ui"], ["pause-ui"]),
+    ("forbid", ["pause-ui", "project_questions", "pause-ui"], ["clarify", "pause-ui", "project_questions"]),
+    ("forbid", ["clarify"], ["clarify"]),
+    ("forbid", [], ["clarify"]),
+    ("allow", [], None),
+])
+async def test_bound_policy_uses_caller_instructions_and_tool_exclusions(
+    auth_adapter, monkeypatch, policy, requested, expected,
+):
+    observed = {}
+    done = threading.Event()
+
+    def on_run(agent_kwargs, run_kwargs):
+        observed.update(agent_kwargs)
+        done.set()
+        return {"final_response": "done"}
+
+    _real_agent_builder(monkeypatch, auth_adapter, on_run)
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        response = await cli.post("/v1/runs", headers={
+            "Authorization": "Bearer sk-secret", "X-Hermes-Run-Reference": "ref",
+        }, json={
+            "input": "hello", "instructions": "Host guidance", "interaction_policy": policy,
+            "run_binding": {"context": "Local info", "disabled_toolsets": requested},
+        })
+        assert response.status == 202
+        assert await _wait_for_thread_event(done, timeout=10)
+    assert observed["ephemeral_system_prompt"] == "Host guidance\n\nLocal info"
+    assert observed["disabled_toolsets"] == expected
