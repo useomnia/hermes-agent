@@ -24,7 +24,7 @@ class _FakeOpenAI:
         pass
 
 
-def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True):
+def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True, skip_context_files=True):
     monkeypatch.setattr("run_agent.get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr("run_agent.check_toolset_requirements", lambda: {})
     monkeypatch.setattr("run_agent.OpenAI", _FakeOpenAI)
@@ -35,10 +35,30 @@ def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True):
         api_mode="chat_completions",
         max_iterations=1,
         quiet_mode=True,
-        skip_context_files=True,
+        skip_context_files=skip_context_files,
         skip_memory=skip_memory,
         enabled_toolsets=enabled_toolsets,
     )
+
+
+@pytest.mark.parametrize("skip_memory", [True, False])
+def test_external_context_cannot_open_an_explicit_profile_store(monkeypatch, tmp_path, skip_memory):
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    with bind_run(PrivateRun("local", owns_targeting=True)):
+        agent = _make_agent(monkeypatch, ["memory"], skip_memory, skip_context_files=False)
+    assert agent._memory_store is None
+    assert agent._memory_manager is None
+    assert not agent._memory_enabled
+    assert not agent._user_profile_enabled
+    assert agent.skip_context_files is True
+    assert agent._run_bound is True
+
+    with bind_run(PrivateRun("legacy")):
+        unbound = _make_agent(monkeypatch, ["memory"], skip_memory, skip_context_files=False)
+    assert unbound._memory_store is not None
+    assert not unbound.skip_context_files
 
 
 def test_skip_memory_with_memory_toolset_creates_store(monkeypatch, tmp_path):

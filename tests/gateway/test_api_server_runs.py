@@ -2588,6 +2588,7 @@ async def test_capabilities_advertise_run_binding(auth_adapter):
     assert features["run_binding"] == {
         "apiVersion": 1, "contextMaxChars": 32768, "referenceHeader": "X-Hermes-Run-Reference",
         "mcpProgressVersion": 1,
+        "promptIsolationVersion": 1,
     }
     assert features["private_run_context"] == {"apiVersion": 1}
 

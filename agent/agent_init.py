@@ -631,6 +631,15 @@ def init_agent(
     agent._print_fn = None
     agent.background_review_callback = None  # Optional sync callback for gateway delivery
     agent.memory_notifications = "on"  # Memory update notifications: "off", "on", "verbose"
+    from tools.private_run import bound_targeting
+
+    # A binding owns context for the entire agent lifetime, including children
+    # built with explicit toolsets and later used on a different worker thread.
+    agent._run_bound = bound_targeting()
+    if agent._run_bound:
+        skip_memory = True
+        skip_context_files = True
+        load_soul_identity = False
     agent.skip_context_files = skip_context_files
     agent.load_soul_identity = load_soul_identity
     agent.pass_session_id = pass_session_id
@@ -1655,7 +1664,7 @@ def init_agent(
     # So the built-in store is created unless memory is globally disabled, while
     # the external-provider block below stays gated on skip_memory.
     _memory_toolset_requested = "memory" in (agent.enabled_toolsets or [])
-    if not skip_memory or _memory_toolset_requested:
+    if not skip_memory or (_memory_toolset_requested and not agent._run_bound):
         try:
             mem_config = _agent_cfg.get("memory", {})
             agent._memory_enabled = mem_config.get("memory_enabled", False)

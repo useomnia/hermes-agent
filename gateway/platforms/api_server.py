@@ -3879,6 +3879,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "contextMaxChars": _RUN_BINDING_CONTEXT_MAX_CHARS,
                     "referenceHeader": "X-Hermes-Run-Reference",
                     "mcpProgressVersion": 1,
+                    "promptIsolationVersion": 1,
                 },
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers

@@ -46,6 +46,35 @@ def _make_agent(session_db=None, prebuilt_prompt: str = "BUILT_PROMPT"):
 
 
 class TestStoredPromptReuse:
+    @pytest.mark.parametrize("existing", [None, "profile-owned prefix"])
+    def test_external_context_cannot_reuse_or_publish_a_profile_prefix(self, existing):
+        db = MagicMock()
+        db.get_session.return_value = {"system_prompt": existing}
+        agent = _make_agent(db, "current template")
+        agent._run_bound = True
+
+        _restore_or_build_system_prompt(agent, None, [{"role": "user", "content": "hi"}])
+
+        assert agent._cached_system_prompt == "current template"
+        agent._build_system_prompt.assert_called_once_with(None)
+        db.update_system_prompt.assert_called_once_with(agent.session_id, None)
+
+    @pytest.mark.parametrize("bound", [True, False])
+    def test_new_session_prompt_respects_context_owner(self, bound):
+        from run_agent import AIAgent
+
+        db = MagicMock()
+        agent = _make_agent(db)
+        agent._persist_disabled = False
+        agent._session_db_created = False
+        agent._run_bound = bound
+        agent._cached_system_prompt = "current template"
+        AIAgent._ensure_db_session(agent)
+        assert agent._session_db_created is True
+        assert db.create_session.call_args.kwargs["system_prompt"] == (
+            None if bound else "current template"
+        )
+
     def test_present_row_is_reused_verbatim(self, caplog):
         """Continuing session with a stored prompt → reuse byte-for-byte."""
         stored = "Stored prompt from turn 1 — byte-identical reuse"

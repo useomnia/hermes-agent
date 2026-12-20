@@ -487,7 +487,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     """
     stored_prompt = None
     stored_state = "missing"
-    if conversation_history and agent._session_db:
+    if conversation_history and agent._session_db and getattr(agent, "_run_bound", False) is not True:
         try:
             session_row = agent._session_db.get_session(agent.session_id)
             if session_row is not None:
@@ -603,7 +603,11 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     # subsequent turn).
     if agent._session_db:
         try:
-            agent._session_db.update_system_prompt(agent.session_id, agent._cached_system_prompt)
+            from agent.system_prompt import session_prompt_snapshot
+
+            agent._session_db.update_system_prompt(
+                agent.session_id, session_prompt_snapshot(agent, agent._cached_system_prompt)
+            )
         except Exception as exc:
             logger.warning(
                 "Session DB update_system_prompt failed for session %s: "

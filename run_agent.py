@@ -625,6 +625,8 @@ class AIAgent:
             return
         if self._session_db_created or not self._session_db:
             return
+        from agent.system_prompt import session_prompt_snapshot
+
         source = _session_source_for_agent(self.platform)
         try:
             try:
@@ -639,7 +641,7 @@ class AIAgent:
                 source=source,
                 model=self.model,
                 model_config=self._session_init_model_config,
-                system_prompt=self._cached_system_prompt,
+                system_prompt=session_prompt_snapshot(self, self._cached_system_prompt),
                 user_id=None,
                 parent_session_id=self._parent_session_id,
                 cwd=_launch_cwd_for_session(source),
