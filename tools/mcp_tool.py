@@ -7328,6 +7328,8 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
     """
     if not tool_name.startswith(MCP_TOOL_NAME_PREFIX):
         return False
+    if tool := private_tool(tool_name):
+        return _parse_boolish(tool.server._config.get("supports_parallel_tool_calls"), default=False)
     with _lock:
         server_name = _mcp_tool_server_names.get(tool_name)
         return bool(server_name and server_name in _parallel_safe_servers)

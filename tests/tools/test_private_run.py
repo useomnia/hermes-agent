@@ -2,6 +2,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -98,6 +99,38 @@ def test_parallel_catalog_search_and_call_never_register_global_entries(relay):
     for identity in ("alpha", "bravo"):
         assert [method for name, method in relay if name == identity] == ["tools/list", "tools/call"]
         assert registry.get_entry(f"mcp__local__find_{identity}") is None
+
+
+@pytest.mark.parametrize(
+    ("setting", "global_opt_in", "parallel"),
+    [
+        (True, False, True), ("true", False, True), (False, True, False),
+        (None, True, False), ("unknown", True, False),
+    ],
+)
+def test_private_batch_planner_uses_the_run_server_setting(relay, monkeypatch, setting, global_opt_in, parallel):
+    from agent.tool_dispatch_helpers import _plan_tool_batch_segments
+    from tools import mcp_tool
+
+    name = "mcp__local__find_bravo"
+    monkeypatch.setattr(mcp_tool, "_mcp_tool_server_names", {name: "local"})
+    monkeypatch.setattr(mcp_tool, "_parallel_safe_servers", {"local"} if global_opt_in else set())
+    server = mcp_tool._load_mcp_config()["local"]
+    if setting is not None:
+        server["supports_parallel_tool_calls"] = setting
+    with bind_run(PrivateRun("secret-bravo", owns_targeting=True)):
+        assert not mcp_tool.mcp_tool_is_read_only(name)
+        assert mcp_tool.is_mcp_tool_parallel_safe(name) is parallel
+        calls = [
+            SimpleNamespace(id=str(i), function=SimpleNamespace(
+                name="tool_call", arguments=json.dumps({"name": name, "arguments": {}}),
+            ))
+            for i in range(2)
+        ]
+        segments = _plan_tool_batch_segments(calls)
+        assert segments == [("parallel" if parallel else "sequential", calls)]
+    assert mcp_tool.is_mcp_tool_parallel_safe(name) is global_opt_in
+    assert relay == [("bravo", "tools/list")]
 
 
 def test_private_search_refreshes_catalog_after_connection_change(relay):
