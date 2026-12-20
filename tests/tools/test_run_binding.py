@@ -227,3 +227,115 @@ def test_bound_environment_leaves_the_skill_mount_to_the_gateway(paired_env, mon
     with bind_run(PrivateRun("c", owns_targeting=True)):
         env.sync_skill_files()
     assert len(synced) == 1
+
+
+@pytest.mark.parametrize("kind", ["bound", "paired", "unbound"])
+def test_background_command_keeps_its_own_run_and_session_after_dispatch(
+    paired_env, monkeypatch, tmp_path, kind,
+):
+    import time
+    from types import SimpleNamespace
+    from gateway.session_context import bound_session_id
+    from tools import process_registry as processes
+
+    gate = threading.Event()
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr(processes, "CHECKPOINT_PATH", checkpoint)
+    # Let the parent submit both commands before either poller reads its first byte.
+    monkeypatch.setattr(
+        processes, "time",
+        SimpleNamespace(time=time.time, sleep=lambda _: gate.wait(5)),
+    )
+    registry = processes.ProcessRegistry()
+    sessions = []
+    calls = {}
+    for actor in ("a", "b"):
+        headers = []
+        calls[actor] = headers
+        env = _sprites()
+        replies = iter(["771", "", "2 0\nok", "0", "0", "2 2\n"])
+
+        def execute(command, *, instance=env, seen=headers, answers=replies, **kwargs):
+            seen.append((command, instance._identity_headers()))
+            return {"output": next(answers), "returncode": 0}
+
+        monkeypatch.setattr(env, "execute", execute)
+        run = None if kind == "unbound" else PrivateRun(
+            "command-private-" + actor, owns_targeting=kind == "bound",
+        )
+        with bind_run(run), bound_session_id("session-" + actor):
+            session = registry.spawn_via_env(env, "echo ok", task_id=actor)
+            sessions.append(session)
+
+    try:
+        log = checkpoint.read_text()
+        assert {entry["session_id"] for entry in json.loads(log)} == {s.id for s in sessions}
+        assert "command-private-" not in log
+    finally:
+        with bind_run(PrivateRun("unrelated", owns_targeting=True)), bound_session_id("other"):
+            gate.set()
+            for session in sessions:
+                session._reader_thread.join(timeout=5)
+                assert not session._reader_thread.is_alive()
+
+    for actor, session in zip(("a", "b"), sessions):
+        assert session.exit_code == 0
+        assert session.output_buffer == "ok"
+        requests = calls[actor]
+        assert len(requests) == 6
+        expected = {"Authorization": "Bearer pair-secret", "X-Hermes-Session-Id": "session-" + actor}
+        if kind != "unbound":
+            expected[REFERENCE_HEADER] = "command-private-" + actor
+        if kind != "bound":
+            expected["X-Omnio-Brand"] = "startup-brand"
+        for command, actual in requests:
+            assert "command-private-" not in command
+            assert actual == expected
+
+
+def test_private_command_read_refusal_never_retargets_or_persists_a_run(
+    paired_env, monkeypatch, tmp_path,
+):
+    import time
+    from types import SimpleNamespace
+    from gateway.session_context import bound_session_id
+    from tools import process_registry as processes
+    from tools.private_run import current_run
+
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr(processes, "CHECKPOINT_PATH", checkpoint)
+    resume = threading.Event()
+    monkeypatch.setattr(
+        processes, "time",
+        SimpleNamespace(time=time.time, sleep=lambda _: resume.wait(5)),
+    )
+    registry = processes.ProcessRegistry()
+    env = _sprites()
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(env._identity_headers())
+        if len(calls) == 1:
+            return {"output": "119", "returncode": 0}
+        raise PermissionError("execution unavailable")
+
+    monkeypatch.setattr(env, "execute", execute)
+    with bind_run(PrivateRun("original-run", owns_targeting=True)), bound_session_id("original"):
+        session = registry.spawn_via_env(env, "echo ok")
+    with bind_run(PrivateRun("later-run", owns_targeting=True)), bound_session_id("later"):
+        resume.set()
+        session._reader_thread.join(timeout=5)
+        assert current_run().headers(LOCAL)[REFERENCE_HEADER] == "later-run"
+    assert not session._reader_thread.is_alive()
+    assert session.termination_source == "backend_lost"
+    assert session.completion_reason == "lost"
+    assert session.output_buffer == ""
+    assert len(calls) == 4
+    for headers in calls:
+        assert headers == {
+            REFERENCE_HEADER: "original-run",
+            "X-Hermes-Session-Id": "original",
+            "Authorization": "Bearer pair-secret",
+        }
+    assert "original-run" not in checkpoint.read_text()
+    assert "later-run" not in checkpoint.read_text()

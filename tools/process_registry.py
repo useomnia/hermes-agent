@@ -42,6 +42,7 @@ import uuid
 
 _IS_WINDOWS = platform.system() == "Windows"
 from tools.process_registry_env_log import log_delta_command
+from tools.thread_context import propagate_transport_to_thread
 
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -1037,7 +1038,7 @@ class ProcessRegistry:
         if not session.exited:
             # Start a poller thread that periodically reads the log file
             reader = threading.Thread(
-                target=self._env_poller_loop,
+                target=propagate_transport_to_thread(self._env_poller_loop),
                 args=(session, env, log_path, pid_path, exit_path),
                 daemon=True,
                 name=f"proc-poller-{session.id}",
