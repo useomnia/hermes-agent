@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, get_hermes_home_override
 from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.thread_context import propagate_context_to_thread
 
@@ -751,6 +751,7 @@ def dispatch_async_delegation(
         "session_key": session_key,
         "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id,
+        "_origin_home": str(get_hermes_home()),
         "origin_turn_id": origin_turn_id,
         "parent_session_id": parent_session_id,
         "status": "running",
@@ -913,8 +914,11 @@ def request_subagent_cancel(
     ``delegate_tool._register_subagent`` observes the latch after publishing
     the live child into its registry.
     """
+    home = get_hermes_home_override()
     with _records_lock:
         for record in _records.values():
+            if home and record.get("_origin_home") != home:
+                continue
             if record.get("origin_session_id") != origin_session_id:
                 continue
             child_ids = set(record.get("subagent_ids") or [])
@@ -1091,6 +1095,7 @@ def dispatch_async_delegation_batch(
         "session_key": session_key,
         "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id,
+        "_origin_home": str(get_hermes_home()),
         "origin_turn_id": origin_turn_id,
         "parent_session_id": parent_session_id,
         "status": "running",
@@ -1775,9 +1780,12 @@ def list_async_delegations() -> List[Dict[str, Any]]:
     """
     now = time.time()
     samplers: Dict[str, Callable] = {}
+    home = get_hermes_home_override()
     with _records_lock:
         items = []
         for r in _records.values():
+            if home and r.get("_origin_home") != home:
+                continue
             item = {
                 k: v
                 for k, v in r.items()

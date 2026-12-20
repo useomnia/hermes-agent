@@ -2464,6 +2464,17 @@ class APIServerAdapter(BasePlatformAdapter):
             f"{session_id}"
         )
 
+    def _foreign_run(self, run_id: str) -> bool:
+        """Block a live lookup across profiles. Cold reads use the scoped store."""
+        profile = self._effective_request_profile()
+        if profile is None:
+            return False
+        status = self._run_statuses.get(run_id)
+        if status is not None:
+            return status.get("owner_profile") != profile
+        log = self._turn_event_logs.get_log(run_id)
+        return log is not None and log.owner_profile != profile
+
     def _make_profile_prefix_middleware(self):
         """Reject unknown /p/<profile>/ prefixes and scope the request home."""
 
@@ -2477,7 +2488,16 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
             token = _api_request_profile.set(profile)
             try:
-                with self._profile_scope(profile):
+                run_id = request.match_info.get("run_id")
+                if run_id and self._foreign_run(run_id):
+                    auth_err = self._check_auth(request)
+                    if auth_err is not None:
+                        return auth_err
+                    return web.json_response(
+                        _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                        status=404,
+                    )
+                with self._profile_scope(self._effective_request_profile()):
                     return await handler(request)
             finally:
                 _api_request_profile.reset(token)
@@ -3791,6 +3811,10 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
+        profile = self._effective_request_profile()
+        scoped_features = (
+            {"run_profile": {"apiVersion": 1, "name": profile}} if profile else {}
+        )
         return web.json_response({
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
@@ -3813,6 +3837,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 ),
             },
             "features": {
+                **scoped_features,
                 "chat_completions": True,
                 "chat_completions_streaming": True,
                 "responses_api": True,
@@ -10756,7 +10781,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 # both are known.
                 for run_id in list(self._active_run_agents):
                     run_session = self._run_statuses.get(run_id, {}).get("session_id")
-                    if run_session != session_key:
+                    if run_session != session_key or self._foreign_run(run_id):
                         continue
                     if resolve_user_input(run_id, response, tool_call_id):
                         resolved = True

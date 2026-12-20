@@ -35,6 +35,7 @@ import os
 from collections.abc import Callable
 from typing import Optional
 
+from hermes_constants import get_hermes_home_override
 from tools.blocking_wait import BlockingWaitRegistry
 from utils import env_var_enabled
 
@@ -62,13 +63,19 @@ _DEFAULT_TIMEOUT_S = 300
 _wait_registry: BlockingWaitRegistry[str, Callable[[], None], str] = BlockingWaitRegistry()
 
 
+def _wait_key(session_key: str) -> str:
+    """A session or run id identifies a waiter only within its served home."""
+    home = get_hermes_home_override()
+    return f"profile:{len(home)}:{home}:{session_key}" if home and session_key else session_key
+
+
 def register_user_input_session(
     session_key: str, on_waiting: Callable[[], None] | None = None,
 ) -> object | None:
     """Mark an interactive chat surface and return its ownership token."""
     if not session_key:
         return None
-    return _wait_registry.register_surface(session_key, on_waiting)
+    return _wait_registry.register_surface(_wait_key(session_key), on_waiting)
 
 
 def unregister_user_input_session(session_key: str, token: object) -> None:
@@ -76,7 +83,7 @@ def unregister_user_input_session(session_key: str, token: object) -> None:
     this session when *token* still owns its registration."""
     if not session_key:
         return
-    _wait_registry.unregister_surface(session_key, token)
+    _wait_registry.unregister_surface(_wait_key(session_key), token)
 
 
 def _input_timeout() -> int:
@@ -94,7 +101,7 @@ def consume_user_input_completion_reason(session_key: str) -> Optional[str]:
     """
     if not session_key:
         return None
-    return _wait_registry.consume_session_completion_reason(session_key)
+    return _wait_registry.consume_session_completion_reason(_wait_key(session_key))
 
 
 def await_user_input(session_key: str, tool_call_id: str = "") -> Optional[str]:
@@ -117,6 +124,7 @@ def await_user_input(session_key: str, tool_call_id: str = "") -> Optional[str]:
         tool_call_id = get_current_tool_call_id()
     # The public completion contract is one slot per session. Clear a prior
     # sequential call's unconsumed reason before parking the next request.
+    session_key = _wait_key(session_key)
     _wait_registry.consume_session_completion_reason(session_key)
     answer, _reason = _wait_registry.wait(
         session_key,
@@ -137,6 +145,7 @@ def supersede_user_input(
     Recording runs under the resolution lock before release. An answer that
     already won, or a failed recorder, leaves no second resolution behind.
     """
+    session_key = _wait_key(session_key)
     call_id = _wait_registry.waiter_payload(session_key)
     if call_id is None:
         return False
@@ -167,6 +176,7 @@ def resolve_user_input(
         return False
     if strict and not tool_call_id:
         return False
+    session_key = _wait_key(session_key)
     return _wait_registry.resolve(
         session_key,
         tool_call_id,
@@ -180,4 +190,4 @@ def clear_session(session_key: str) -> None:
     """Release blocked input waiters during an explicit conversation reset."""
     if not session_key:
         return
-    _wait_registry.clear(session_key)
+    _wait_registry.clear(_wait_key(session_key))
