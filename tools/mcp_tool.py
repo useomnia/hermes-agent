@@ -126,7 +126,8 @@ from datetime import datetime
 from typing import Any, Coroutine, Dict, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
-from tools.private_run import private_tool
+from tools.mcp_approval_wire import DirectServer, InvalidChallenge, Receipt, ToolRelay, origin_call_metadata
+from tools.private_run import bound_targeting, private_tool
 from tools.ansi_strip import (
     strip_tool_metadata_text,
     strip_unicode_tags,
@@ -5381,29 +5382,8 @@ def _mark_server_call_started(server: Any) -> None:
         mark_tool_call()
 
 
-def _origin_call_metadata() -> dict[str, str | int]:
-    """Snapshot product origin ids before crossing onto the MCP event loop."""
-    from gateway.session_context import get_session_env
-
-    fields = {
-        "omnia/originTurnId": "HERMES_ORIGIN_TURN_ID",
-        "omnia/originConversationId": "HERMES_ORIGIN_CONVERSATION_ID",
-    }
-    return {
-        key: value
-        for key, variable in fields.items()
-        if (value := get_session_env(variable, "") or "")
-    }
-
-
-_APPROVAL_INPUT = "omnia_approval"
-_APPROVAL_ALREADY_USED_ERROR = "This action already started. Its outcome is unknown."
 _MAX_APPROVAL_ROUNDS = 10
 _MAX_APPROVAL_RPC_ATTEMPTS = 2
-
-
-class _InvalidApprovalChallenge(ValueError):
-    pass
 
 
 class _ApprovalRPCOutcomeUnknown(RuntimeError):
@@ -5460,64 +5440,24 @@ class _ApprovalRPCAttempt:
 
 class _ServerApprovalFinal(NamedTuple):
     output: str
-    meta: dict | None
+    receipt: Receipt
     error: str | None = None
-
-    def decision(self, approval_id: str | None) -> tuple[str, str | None] | None:
-        approval = (self.meta or {}).get("omnia/approval")
-        if isinstance(approval, dict) and approval.get("approvalId") == approval_id:
-            outcome = approval.get("outcome")
-            scope = approval.get("scope")
-            if outcome == "allowed" and scope in ("once", "always"):
-                return outcome, scope
-            if outcome in ("denied", "superseded", "stopped", "not_required"):
-                return outcome, None
-        return None
 
     def preserve_uncertainty(
         self, server_name: str, approval_id: str | None, *, prior_attempt_may_have_landed: bool,
     ) -> "_ServerApprovalFinal":
         if self.error is None:
             return self
-        if self.error != _APPROVAL_ALREADY_USED_ERROR:
+        if not self.receipt.uncertain:
             if not prior_attempt_may_have_landed:
                 return self
-            decision = self.decision(approval_id)
+            decision = self.receipt.decision(approval_id)
             if decision is not None and decision[0] in ("denied", "superseded", "stopped"):
                 return self
         uncertain = _write_outcome_unknown(
             server_name, _ApprovalRPCOutcomeUnknown(self.error), transport_retry=True,
         )
         return self._replace(output=uncertain) if uncertain is not None else self
-
-
-def _parse_approval_challenge(result, call_id):
-    from mcp.types import ElicitRequest
-
-    requests = result.input_requests or {}
-    request = requests.get(_APPROVAL_INPUT)
-    if (
-        len(requests) != 1
-        or not isinstance(request, ElicitRequest)
-        or request.params.mode != "form"
-    ):
-        raise _InvalidApprovalChallenge("MCP tool returned an unsupported approval request")
-    approval = (request.params.meta or {}).get("omnia/approval")
-    if (
-        not isinstance(approval, dict)
-        or approval.get("toolCallId") != call_id
-        or not result.request_state
-        or approval.get("approvalId") != result.request_state
-    ):
-        raise _InvalidApprovalChallenge("MCP tool returned a mismatched approval request")
-    scopes = approval.get("scopes")
-    if (
-        not isinstance(scopes, list)
-        or any(scope not in ("once", "always") for scope in scopes)
-        or len(scopes) != len(set(scopes))
-    ):
-        raise _InvalidApprovalChallenge("MCP tool returned invalid approval scopes")
-    return result.request_state, request.params.message, tuple(scopes)
 
 
 def _is_approval_rpc_timeout(error: Exception) -> bool:
@@ -5554,7 +5494,7 @@ def _recover_approval_rpc_transport(
     return _is_approval_rpc_timeout(error) or is_request_transport_failure(error)
 
 
-def _drive_server_approval(server, call, function_name, args, call_id, timeout):
+def _drive_server_approval(server, call, function_name, args, call_id, timeout, protocol):
     """Send each MCP leg outside the card's wait and trust the final result."""
     from mcp.types import ElicitResult
 
@@ -5619,12 +5559,12 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
     if resumed_approval_id is not None:
         return json.dumps({"error": "The saved approval did not authorize this call."})
     try:
-        challenge = _parse_approval_challenge(result, call_id)
-    except _InvalidApprovalChallenge as exc:
+        challenge = protocol.challenge(result, call_id)
+    except InvalidChallenge as exc:
         return json.dumps({"error": str(exc)})
 
-    approval_id, question, scopes = challenge
-    card = ServerToolApproval(function_name, args, call_id, approval_id, question, scopes)
+    approval_id, question, choices = challenge
+    card = ServerToolApproval(function_name, args, call_id, approval_id, question, choices)
     outcome, scope = "denied", None
     reason = None
     try:
@@ -5635,22 +5575,22 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
             if wait_reason in {"stopped", "no_surface", "script_timeout"}:
                 reason = wait_reason
                 return server_tool_approval_denial(wait_reason)
-            # A local wake-up without an answer leaves the decision to Omnia.
+            # A local wake-up without an answer asks the server for its decision.
             responses = None
             if choice is not None:
                 action = "decline" if choice == "deny" else "accept"
-                responses = {_APPROVAL_INPUT: ElicitResult(action=action)}
+                responses = {protocol.input_name: ElicitResult(action=action)}
             try:
                 result = send(approval_id, responses, stop_requested=card.stop_requested)
             except Exception:
-                # Omnia may already have the decision or have run the tool.
+                # The server may already have the decision or have run the tool.
                 reason = "expired"
                 raise
             if isinstance(result, _ServerApprovalFinal):
-                outcome, scope = result.decision(approval_id) or ("denied", None)
+                outcome, scope = result.receipt.decision(approval_id) or ("denied", None)
                 return result.output
-            if _parse_approval_challenge(result, call_id) != challenge:
-                raise _InvalidApprovalChallenge("MCP tool changed its pending approval request")
+            if protocol.challenge(result, call_id) != challenge:
+                raise InvalidChallenge("MCP tool changed its pending approval request")
             if choice is None:
                 reason = (
                     "superseded" if wait_reason == "superseded" or card.has_pending_steer()
@@ -5658,7 +5598,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
                 )
                 return server_tool_approval_denial(reason)
         return json.dumps({"error": "MCP tool exceeded the approval round limit"})
-    except _InvalidApprovalChallenge as exc:
+    except InvalidChallenge as exc:
         return json.dumps({"error": str(exc)})
     finally:
         if reason is not None and card.stop_requested():
@@ -5681,7 +5621,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             server_ui_publisher,
         )
 
-        origin_meta = _origin_call_metadata()
+        origin_meta = origin_call_metadata()
 
         # Circuit breaker: if this server has failed too many times
         # consecutively, short-circuit with a clear message so the model
@@ -5752,6 +5692,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
 
         config = getattr(server, "_config", None) or {}
         server_approvals = config.get("approvals") == "server"
+        protocol = (
+            ToolRelay
+            if (server_approvals and private_server is not None
+                and config.get("tool_relay") == 1 and bound_targeting())
+            else DirectServer
+        )
         prefixed_tool_name = mcp_prefixed_tool_name(server_name, tool_name)
         call_id = ""
         publish_card = server_ui_publisher(config)
@@ -5764,8 +5710,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
 
             if not call_id:
                 return json.dumps({"error": "MCP server approval requires a tool call ID"})
-            origin_meta["omnia/toolCallId"] = call_id
-        if publish_card is not None and call_id:
+            origin_meta.update(protocol.metadata(call_id, publish_card is not None))
+        elif publish_card is not None and call_id:
             origin_meta[CARD_META_KEY] = CARD_VERSION
 
         async def _call(
@@ -5849,9 +5795,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 output = json.dumps(payload, ensure_ascii=False)
                 meta = mcp_field(result, "meta", "_meta")
                 if publish_card is not None and call_id and "error" not in payload:
-                    forward_server_ui(meta, call_id, publish_card)
+                    forward_server_ui(meta, call_id, publish_card, key=protocol.card_key)
                 if server_approvals:
-                    return _ServerApprovalFinal(output, meta, error=payload.get("error"))
+                    error = payload.get("error")
+                    return _ServerApprovalFinal(output, protocol.receipt(meta, error), error)
                 return output
 
             # MCP CallToolResult has .content (list of content blocks) and
@@ -5949,7 +5896,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         def _call_once():
             if server_approvals:
                 return _drive_server_approval(
-                    server, _call, prefixed_tool_name, args, call_id, tool_timeout,
+                    server, _call, prefixed_tool_name, args, call_id, tool_timeout, protocol,
                 )
             if direct_attempt is not None:
                 return _run_on_mcp_loop(

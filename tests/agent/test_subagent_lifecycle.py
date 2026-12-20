@@ -31,7 +31,7 @@ class FakeChild:
 
 def test_plugin_lifecycle_should_retain_origin_in_child_execution(monkeypatch):
     import gateway.session_context as context
-    from tools.mcp_tool import _origin_call_metadata
+    from tools.mcp_approval_wire import origin_call_metadata
 
     parent = SimpleNamespace(session_id="plugin-parent", enabled_toolsets=["file"])
     child = FakeChild("sa-origin-plugin")
@@ -39,7 +39,7 @@ def test_plugin_lifecycle_should_retain_origin_in_child_execution(monkeypatch):
     observed = []
 
     def run(**_kwargs):
-        observed.append((_origin_call_metadata(), context.current_session_id()))
+        observed.append((origin_call_metadata(), context.current_session_id()))
         return {"final_response": "done", "completed": True, "api_calls": 1, "messages": []}
 
     child.run_conversation = run

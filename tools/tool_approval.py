@@ -978,20 +978,19 @@ def _credit_cost_sentence(descriptor: dict, cost: dict) -> str:
 
 
 class ServerToolApproval:
-    """One card that stays open until Omnia settles the call."""
+    """One card that stays open until the approving server settles the call."""
 
     def __init__(
         self, function_name: str, function_args: dict, tool_call_id: str,
-        approval_id: str, question: str, scopes: tuple[str, ...],
+        approval_id: str, question: str, choices: tuple[tuple[str, str], ...],
     ):
         self.tool = function_name
         self.call_id = tool_call_id
         self.surface = get_current_tool_approval_surface_key()
-        self.scopes = (*scopes, "deny")
-        options = {"once": "Allow once", "always": "Always allow", "deny": "Deny"}
+        self.scopes = tuple(scope for scope, _ in choices)
         self.event = _tool_approval_event(
             function_name, function_args, tool_call_id, self.surface, question,
-            [options[scope] for scope in self.scopes], self.scopes,
+            [label for _, label in choices], self.scopes,
         )
         self.event["interaction"]["approval"]["approval_id"] = approval_id
         self._notify: Callable[[dict], None] | None = None
