@@ -75,7 +75,7 @@ async def test_profile_verification_opens_just_its_own_usage_ledger(server, tmp_
         doc = await client.get("/p/red/v1/capabilities", headers=AUTH)
         assert doc.status == 200
         assert (await doc.json())["features"]["run_profile"] == {
-            "apiVersion": 1,
+            "apiVersion": 2,
             "name": "red",
             "storeReady": True,
             "scopedIdle": True,
@@ -246,3 +246,215 @@ async def test_real_background_delivery_keeps_its_profile_busy_until_acknowledge
             assert jobs.complete_completion_delivery("job_a", "receiver")
         assert (await status(client, ""))["total"] == 0
         assert (await status(client, "/p/red"))["total"] == 0
+
+
+@pytest.fixture
+def serving(server):
+    import threading
+    from collections import OrderedDict
+
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = server.gateway_runner.config
+    runner._completion_delivery_lock = threading.Lock()
+    runner._completion_deliveries_inflight = set()
+    runner._completion_deliveries_delivered = OrderedDict()
+    runner._completion_delivery_retention = 10
+    runner._session_db = AsyncMock()
+    runner._session_db.get_session.side_effect = AssertionError("Wrong ledger")
+    runner._inject_watch_notification = AsyncMock(return_value=True)
+    server.gateway_runner = runner
+    return server
+
+
+def save_result(server, name, job="same_id", *, parent=True):
+    import time
+    from tools import async_delegation as jobs
+
+    with server._profile_scope(name):
+        store = server._ensure_session_db()
+        if parent:
+            store.create_session("parent", "api_server")
+        event = {
+            "type": "async_delegation",
+            "delegation_id": job,
+            "parent_session_id": "parent",
+            "origin_turn_id": name + "_turn",
+            "status": "completed",
+            "summary": name + "_result",
+            "owner_home": "spoofed",
+        }
+        jobs._persist_dispatch({"delegation_id": job, "dispatched_at": time.time()})
+        jobs._persist_completion(event, {"result": name})
+        return event
+
+
+def load_results(server):
+    import queue
+
+    queue_ = queue.Queue()
+    server.restore_profile_completions(queue_)
+    return [queue_.get_nowait() for _ in range(queue_.qsize())]
+
+
+async def test_two_recovered_results_with_the_same_id_use_their_own_ledgers(serving, tmp_path):
+    import json
+
+    from tools import async_delegation as jobs
+
+    for name in ("red", "blue"):
+        save_result(serving, name)
+    events = load_results(serving)
+    assert len(events) == 2
+    assert not (tmp_path / "default" / "state.db").exists()
+    seen = []
+
+    async def accept(text, evt):
+        await asyncio.sleep(0)
+        seen.append((get_hermes_home().name, text))
+        assert str(tmp_path) not in json.dumps(evt)
+        return True
+
+    runner = serving.gateway_runner
+    runner._inject_watch_notification.side_effect = accept
+
+    async def deliver(evt):
+        return await serving.deliver_profile_completion(evt["summary"], evt)
+
+    assert await asyncio.gather(*(deliver(e) for e in events)) == [True, True]
+    assert set(seen) == {("red", "red_result"), ("blue", "blue_result")}
+    assert await asyncio.gather(*(deliver(e) for e in events)) == [None, None]
+    assert runner._inject_watch_notification.await_count == 2
+    runner._session_db.get_session.assert_not_called()
+    assert load_results(serving) == []
+    for name in ("red", "blue"):
+        with serving._profile_scope(name):
+            assert jobs.quiescence_work_count() == 0
+
+
+async def test_unscoped_or_unserved_event_cannot_select_a_parent(serving, monkeypatch):
+    event = save_result(serving, "red")
+    [restored] = load_results(serving)
+    assert await serving.deliver_profile_completion("wrong", event) is None
+    monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve", lambda multiplex: [])
+    assert await serving.deliver_profile_completion("wrong", restored) is None
+    serving.gateway_runner._inject_watch_notification.assert_not_awaited()
+
+
+async def test_owned_completion_refuses_a_mismatched_store_or_no_store(serving, monkeypatch):
+    save_result(serving, "red")
+    [event] = load_results(serving)
+    with serving._profile_scope("blue"):
+        wrong = serving._ensure_session_db()
+    monkeypatch.setattr(serving, "_ensure_session_db_async", AsyncMock(side_effect=[wrong, None]))
+    for _ in range(2):
+        assert await serving.deliver_profile_completion("reply", event) is False
+    serving.gateway_runner._inject_watch_notification.assert_not_awaited()
+    assert len(load_results(serving)) == 1
+
+
+async def test_failed_or_claimed_delivery_stays_retryable_in_the_origin_store(serving):
+    from tools import async_delegation as jobs
+
+    save_result(serving, "red")
+    [event] = load_results(serving)
+    with serving._profile_scope("red"):
+        assert jobs.claim_completion_delivery("same_id", "occupied")
+    assert await serving.deliver_profile_completion("reply", event) is False
+    runner = serving.gateway_runner
+    runner._inject_watch_notification.assert_not_awaited()
+    with serving._profile_scope("red"):
+        assert jobs.release_completion_delivery("same_id", "occupied")
+    runner._inject_watch_notification.side_effect = [False, True]
+    assert await serving.deliver_profile_completion("reply", event) is False
+    assert len(load_results(serving)) == 1
+    assert await serving.deliver_profile_completion("reply", event) is True
+    assert load_results(serving) == []
+
+
+async def test_missing_ledger_entry_never_gets_the_legacy_implicit_claim(serving):
+    save_result(serving, "red")
+    [event] = load_results(serving)
+    for job in ("", "not-persisted"):
+        event["delegation_id"] = job
+        assert await serving.deliver_profile_completion("reply", event) is None
+    serving.gateway_runner._inject_watch_notification.assert_not_awaited()
+
+
+async def test_missing_parent_drops_only_the_result_on_its_own_profile(serving):
+    save_result(serving, "red", parent=False)
+    save_result(serving, "blue")
+    events = load_results(serving)
+    red = next(e for e in events if e["origin_turn_id"] == "red_turn")
+    assert await serving.deliver_profile_completion("red", red) is None
+    assert [e["origin_turn_id"] for e in load_results(serving)] == ["blue_turn"]
+    serving.gateway_runner._inject_watch_notification.assert_not_awaited()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_completion_from_a_supervisor_thread_keeps_dispatch_scope(serving, batch, monkeypatch):
+    import queue
+    import time
+
+    from tools import async_delegation as jobs
+    from tools.process_registry import process_registry
+
+    monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
+    with serving._profile_scope("red"):
+        saved = {
+            "delegation_id": "forgotten",
+            "_origin_home": str(get_hermes_home()),
+            "origin_turn_id": "owner",
+            "dispatched_at": time.time(),
+            "goals": ["draft"],
+        }
+        jobs._persist_dispatch(saved)
+    with serving._profile_scope("blue"):
+        other = get_hermes_home()
+        if batch:
+            jobs._push_batch_completion_event(saved, {"results": []}, "stalled")
+        else:
+            jobs._push_completion_event(saved, {"status": "stalled"}, "stalled")
+        assert get_hermes_home() == other
+        assert not (other / "state.db").exists()
+    event = process_registry.completion_queue.get_nowait()
+    [restored] = load_results(serving)
+    assert event.home == restored.home
+    assert event["origin_turn_id"] == "owner"
+    assert await serving.deliver_profile_completion("partial result", restored) is True
+    assert load_results(serving) == []
+
+
+async def test_an_expired_claim_can_finish_after_the_worker_restarts(serving, monkeypatch):
+    from tools import async_delegation as jobs
+
+    save_result(serving, "red")
+    with serving._profile_scope("red"):
+        assert jobs.claim_completion_delivery("same_id", "old-worker")
+    [event] = load_results(serving)
+    assert await serving.deliver_profile_completion("answer", event) is False
+    current = jobs.time.time()
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: current + 301))
+    assert await serving.deliver_profile_completion("answer", event) is True
+    assert load_results(serving) == []
+
+
+async def test_a_failed_receipt_write_can_finish_without_injecting_twice(serving, monkeypatch):
+    from tools import async_delegation as jobs
+
+    save_result(serving, "red")
+    [event] = load_results(serving)
+    finish = jobs.complete_completion_delivery
+
+    def fail(*args):
+        raise OSError("no receipt")
+
+    monkeypatch.setattr(jobs, "complete_completion_delivery", fail)
+    assert await serving.deliver_profile_completion("answer", event) is False
+    monkeypatch.setattr(jobs, "complete_completion_delivery", finish)
+    current = jobs.time.time()
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: current + 301))
+    assert await serving.deliver_profile_completion("answer", event) is True
+    serving.gateway_runner._inject_watch_notification.assert_awaited_once()
+    assert load_results(serving) == []

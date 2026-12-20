@@ -45,7 +45,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional
 
 from hermes_constants import get_hermes_home, get_hermes_home_override
 from tools.daemon_pool import DaemonThreadPoolExecutor
@@ -206,7 +206,10 @@ def _persist_dispatch(record: Dict[str, Any]) -> None:
         owner_started_at = None
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch")
+        for key in (
+            "goal", "goals", "context", "toolsets", "role", "model",
+            "is_batch", "origin_turn_id",
+        )
         if key in record
     }
     with _DB_LOCK, _transaction() as conn:
@@ -322,6 +325,7 @@ def recover_abandoned_delegations() -> int:
                 # Restore the durable wake target so completions recovered
                 # after a restart remain routable to api_server sessions.
                 "origin_session_id": origin_session_id or "",
+                "origin_turn_id": task.get("origin_turn_id") or "",
                 "parent_session_id": parent_id, "goal": task.get("goal", ""),
                 "goals": task.get("goals"), "context": task.get("context"),
                 "toolsets": task.get("toolsets"), "role": task.get("role"),
@@ -339,6 +343,36 @@ def recover_abandoned_delegations() -> int:
             )
             recovered += 1
     return recovered
+
+
+class CompletionEvent(dict):
+    """Keep the ledger of origin off the wire and out of the saved result."""
+
+    def __init__(self, event: dict):
+        super().__init__(event)
+        self.home = get_hermes_home()
+
+
+def _publish_completion(record: dict, event: dict, result: dict) -> None:
+    """The monitor thread can finish work that another profile dispatched."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = record.get("_origin_home") or get_hermes_home()
+    token = set_hermes_home_override(home)
+    try:
+        _persist_completion(event, result)
+        queued = CompletionEvent(event)
+    finally:
+        reset_hermes_home_override(token)
+
+    try:
+        from tools.process_registry import process_registry
+
+        process_registry.completion_queue.put(queued)
+    except Exception as exc:
+        logger.error(
+            "Could not enqueue saved completion %s: %s", event["delegation_id"], exc,
+        )
 
 
 def restore_undelivered_completions(target_queue) -> int:
@@ -366,7 +400,7 @@ def restore_undelivered_completions(target_queue) -> int:
             evt = json.loads(payload)
             if isinstance(evt, dict):
                 evt["restored"] = True
-            target_queue.put(evt)
+                target_queue.put(CompletionEvent(evt))
     return len(rows)
 
 
@@ -383,7 +417,14 @@ def mark_completion_delivered(delegation_id: str) -> bool:
 
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
-    """Claim one pending completion across competing consumers/processes."""
+    """Claim a pending or legacy completion across competing consumers."""
+    return try_claim_completion(delegation_id, claim_id) in {"claimed", "legacy"}
+
+
+def try_claim_completion(
+    delegation_id: str, claim_id: str,
+) -> Literal["legacy", "claimed", "busy", "closed"]:
+    """A competing lease may expire. A terminal receipt is permanent."""
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
@@ -391,7 +432,7 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
             (delegation_id,),
         ).fetchone()
         if row is None:
-            return True  # legacy event created before durable dispatch
+            return "legacy"
         cur = conn.execute(
             """UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
                       delivery_attempts=delivery_attempts+1, updated_at=?
@@ -399,7 +440,9 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
             (claim_id, now, now, delegation_id, now - 300),
         )
-        return cur.rowcount == 1
+        if cur.rowcount == 1:
+            return "claimed"
+        return "busy" if row[0] == "pending" else "closed"
 
 
 def claim_event_delivery(evt: Dict[str, Any], consumer: str) -> Optional[str]:
@@ -970,16 +1013,6 @@ def _push_completion_event(
     Best-effort: a failure here must not crash the worker, but it WOULD mean a
     silently-lost result, so we log loudly.
     """
-    try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation %s finished but process_registry import failed; "
-            "result lost: %s",
-            record.get("delegation_id"), exc,
-        )
-        return
-
     summary = result.get("summary")
     error = result.get("error")
     dispatched_at = record.get("dispatched_at") or time.time()
@@ -1027,15 +1060,7 @@ def _push_completion_event(
     ):
         if _k in result:
             evt[_k] = result[_k]
-    _persist_completion(evt, result)
-    try:
-        process_registry.completion_queue.put(evt)
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation %s: failed to enqueue completion event; "
-            "result lost: %s",
-            record.get("delegation_id"), exc,
-        )
+    _publish_completion(record, evt, result)
 
 
 def dispatch_async_delegation_batch(
@@ -1224,16 +1249,6 @@ def _push_batch_completion_event(
     event_record: Dict[str, Any], combined: Dict[str, Any], status: str
 ) -> None:
     """Push a combined async-delegation batch completion event."""
-    try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation batch %s finished but process_registry import "
-            "failed; result lost: %s",
-            event_record.get("delegation_id"), exc,
-        )
-        return
-
     dispatched_at = event_record.get("dispatched_at") or time.time()
     completed_at = event_record.get("completed_at") or time.time()
     _results = combined.get("results") or []
@@ -1295,15 +1310,7 @@ def _push_batch_completion_event(
     ):
         if _k in combined:
             evt[_k] = combined[_k]
-    _persist_completion(evt, combined)
-    try:
-        process_registry.completion_queue.put(evt)
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation batch %s: failed to enqueue completion event; "
-            "result lost: %s",
-            event_record.get("delegation_id"), exc,
-        )
+    _publish_completion(event_record, evt, combined)
 
 
 def _ensure_stale_monitor() -> None:

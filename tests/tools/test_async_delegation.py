@@ -802,6 +802,7 @@ def test_recover_marks_abandoned_running_record_unknown(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     record = {
         "delegation_id": "deleg_abandoned",
+        "origin_turn_id": "owner-turn",
         "session_key": "owner",
         "origin_ui_session_id": "",
         "parent_session_id": None,
@@ -820,7 +821,9 @@ def test_recover_marks_abandoned_running_record_unknown(tmp_path, monkeypatch):
     assert durable["delivery_state"] == "pending"
     restored = queue.Queue()
     assert ad.restore_undelivered_completions(restored) == 1
-    assert restored.get_nowait()["status"] == "unknown"
+    event = restored.get_nowait()
+    assert event["status"] == "unknown"
+    assert event["origin_turn_id"] == "owner-turn"
 
 
 def test_origin_session_id_survives_persistence_round_trip(tmp_path, monkeypatch):

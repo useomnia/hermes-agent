@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from gateway.config import Platform, PlatformConfig
@@ -71,8 +72,39 @@ class RunWorkerAdapter(APIServerAdapter):
         if getattr(store, "db_path", None) != get_profile_dir(profile) / "state.db":
             return web.json_response({"error": "session_store_unavailable"}, status=503)
         doc = self._capabilities()
-        doc["features"]["run_profile"].update(storeReady=True, scopedIdle=True)
+        doc["features"]["run_profile"].update(
+            apiVersion=2, storeReady=True, scopedIdle=True,
+        )
         return web.json_response(doc)
+
+    def restore_profile_completions(self, queue) -> None:
+        """Restore only existing ledgers, tagging each result at its source."""
+        from hermes_cli.profiles import profiles_to_serve
+        from tools.async_delegation import restore_undelivered_completions
+
+        for name, home in profiles_to_serve(multiplex=True):
+            if (home / "state.db").is_file():
+                with self._profile_scope(name):
+                    restore_undelivered_completions(queue)
+
+    async def deliver_profile_completion(self, text: str, event: dict):
+        """Claim, inspect the parent and save the receipt in the same profile."""
+        from hermes_cli.profiles import profiles_to_serve
+        from tools.async_delegation import CompletionEvent
+
+        if not isinstance(event, CompletionEvent) or not event.get("delegation_id"):
+            return None
+        for name, home in profiles_to_serve(multiplex=True):
+            if event.home != home:
+                continue
+            with self._profile_scope(name):
+                store = await self._ensure_session_db_async()
+                if getattr(store, "db_path", None) != home / "state.db":
+                    return False
+                return await self.gateway_runner._deliver_completion_notification(
+                    text, event, profile_store=store,
+                )
+        return None
 
     def _quiescence_run_tasks(self):
         """Only published runs with a known different owner may be excluded."""
@@ -197,9 +229,10 @@ async def _serve_listener(
     runner._spawn_supervised(
         runner._process_watcher_dispatcher, "process_watcher_dispatcher"
     )
-    runner._spawn_supervised(
-        runner._async_delegation_watcher, "async_delegation_watcher"
-    )
+    watcher = runner._async_delegation_watcher
+    if runner.config.multiplex_profiles:
+        watcher = partial(watcher, profiles=adapter)
+    runner._spawn_supervised(watcher, "async_delegation_watcher")
     runner._update_runtime_status("running")
 
     await runner.wait_for_shutdown()

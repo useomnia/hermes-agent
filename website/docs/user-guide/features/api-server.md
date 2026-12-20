@@ -586,12 +586,21 @@ owns scheduling, prompt preparation and restart. It cannot replace another
 running process with `--replace`.
 
 With multiplexing enabled, request `GET /p/<name>/v1/capabilities` with the
-worker key. Verify `features.run_profile.name`, `storeReady` and `scopedIdle`
+worker key. Require `features.run_profile.apiVersion` 2 and verify the
+profile’s `name`, `storeReady` and `scopedIdle`
 before using a named profile. An unavailable or mismatched session store
 returns 503. Check the same profile when probing for idle work. A profile
 probe counts its own unfinished runs and background deliveries. Work without
 a known owner can block every profile. The unprefixed probe includes the
 entire worker and undelivered results in other profiles.
+
+Version 2 resolves background results in the profile that dispatched them.
+The process keeps the ledger location private and restores it from the
+source database on startup. A result stays pending until the receiver
+accepts it and the worker records a receipt. A crash between those steps
+can repeat a request after its five-minute delivery claim expires. The
+receiver must deduplicate by the original Turn and delegation ID. A child
+that loses its process before saving a result reports an unknown outcome.
 
 ### GET /v1/runs/\{run_id\}
 
