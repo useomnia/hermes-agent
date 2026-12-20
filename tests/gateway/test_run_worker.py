@@ -72,6 +72,7 @@ async def test_worker_advertises_exactly_the_available_controls(worker):
             assert (entry["method"], entry["path"].split("?")[0]) in routes
         for route in (
             ("GET", "/health/detailed"),
+            ("GET", "/v1/models"),
             ("GET", "/v1/skills"),
             ("POST", "/v1/skills/reload"),
             ("POST", "/v1/runs"),
@@ -311,3 +312,14 @@ async def test_failed_plugin_discovery_releases_watcher(monkeypatch):
     runner._start_loop_liveness_guards.assert_called_once()
     runner._stop_loop_liveness_guards.assert_called_once_with()
     runner._connect_initial_adapter_with_timeout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_can_inspect_models_only_with_authority(worker):
+    async with serve(worker) as client:
+        assert (await client.get("/v1/models")).status == 401
+        result = await client.get("/v1/models", headers=AUTH)
+        assert result.status == 200
+        models = (await result.json())["data"]
+        assert models and all(m["object"] == "model" and m["id"] for m in models)
+        assert (await client.post("/v1/models", headers=AUTH)).status == 405

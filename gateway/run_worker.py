@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _CONTROLS = frozenset({
     ("GET", "/health/detailed"),
     ("GET", "/v1/capabilities"),
+    ("GET", "/v1/models"),
     ("GET", "/v1/skills"),
     ("POST", "/v1/skills/reload"),
     ("GET", "/api/sessions/{session_id}/messages"),
