@@ -146,39 +146,28 @@ _OMNIO_MEMORY_UPDATED_TIMEOUT_SECONDS = 5.0
 # budget covers uploads, not just the path scan.
 _OMNIO_TURN_FINALIZE_TIMEOUT_DEFAULT_SECONDS = 30.0
 _OMNIO_QUIESCENCE_OBJECT = "hermes.gateway.quiescence"
-_OMNIO_COMPLETE_BRAND_SETUP_TOOL = "mcp__omnia__complete_brand_setup"
+# Unbound callers have no way to supply their result contract.
+_UNBOUND_MCP_PROGRESS = {"mcp__omnia__complete_brand_setup": "data"}
+_MCP_PROGRESS_NAME = re.compile(r"mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_-]{1,128}")
+_MCP_PROGRESS_FIELD = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 _MANAGED_EXECUTION_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def _complete_brand_setup_succeeded(function_result: Any) -> bool:
-    """Project only the exact Omnia MCP success envelope; unknown is failure.
-
-    Hermes' MCP bridge wraps Omnia's single text block as ``{"result": text}``,
-    and ``complete_brand_setup`` returns that text as ``{"data": ...}``. MCP
-    errors use the separate ``{"error": ...}`` envelope. No result or error
-    content is copied into the client-visible progress event.
-    """
+def _mcp_object_receipt(function_result: Any, field: str) -> bool:
+    """Check a single MCP text result without projecting any of its content."""
     if not isinstance(function_result, str):
         return False
-    source = function_result.lstrip()
     try:
-        envelope, end = json.JSONDecoder().raw_decode(source)
-    except (TypeError, ValueError):
-        return False
-    if source[end:].strip() or not isinstance(envelope, dict):
-        return False
-    if set(envelope) != {"result"} or not isinstance(envelope["result"], str):
-        return False
-    try:
+        envelope = json.loads(function_result)
+        if not isinstance(envelope, dict) or set(envelope) != {"result"}:
+            return False
+        if not isinstance(envelope["result"], str):
+            return False
         result = json.loads(envelope["result"])
-    except (TypeError, ValueError):
+    except (ValueError, RecursionError):
         return False
-    return (
-        isinstance(result, dict)
-        and set(result) == {"data"}
-        and isinstance(result["data"], dict)
-    )
+    return isinstance(result, dict) and set(result) == {field} and isinstance(result[field], dict)
 
 
 # 3: continuations carry durable application notes after their closing results.
@@ -1367,8 +1356,16 @@ _RUN_BINDING_CONTEXT_MAX_CHARS = 32768
 
 def _run_binding_context(binding: Any) -> Optional[str]:
     """The prepared context of a ``run_binding`` v1 object, or None if invalid."""
-    if not isinstance(binding, dict) or set(binding) - {"context"}:
+    if not isinstance(binding, dict) or set(binding) - {"context", "mcp_progress"}:
         return None
+    progress = binding.get("mcp_progress", {})
+    if not isinstance(progress, dict) or len(progress) > 16:
+        return None
+    for name, field in progress.items():
+        if not isinstance(name, str) or not _MCP_PROGRESS_NAME.fullmatch(name):
+            return None
+        if not isinstance(field, str) or not _MCP_PROGRESS_FIELD.fullmatch(field):
+            return None
     context = binding.get("context", "")
     if not isinstance(context, str) or len(context) > _RUN_BINDING_CONTEXT_MAX_CHARS:
         return None
@@ -3856,6 +3853,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "apiVersion": 1,
                     "contextMaxChars": _RUN_BINDING_CONTEXT_MAX_CHARS,
                     "referenceHeader": "X-Hermes-Run-Reference",
+                    "mcpProgressVersion": 1,
                 },
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers
@@ -9070,6 +9068,7 @@ class APIServerAdapter(BasePlatformAdapter):
         annotation_tasks: List["asyncio.Task[None]"] = []
         strip_tool_separator_on_next_message = False
         started_tool_calls: Dict[str, tuple[str, Dict[str, Any]]] = {}
+        mcp_progress = body["run_binding"].get("mcp_progress", {}) if binding else _UNBOUND_MCP_PROGRESS
         semantic_tool_calls: Dict[str, str] = {}
         ended_tool_calls: set[str] = set()
         early_generating_tool_call_ids: set[str] = set()
@@ -9233,13 +9232,8 @@ class APIServerAdapter(BasePlatformAdapter):
             except RuntimeError:
                 pass
 
-        def _start_complete_brand_setup_progress(
-            tool_call_id: str, tool_name: str
-        ) -> None:
-            if (
-                tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL
-                and tool_call_id not in semantic_tool_calls
-            ):
+        def _start_mcp_progress(tool_call_id: str, tool_name: str) -> None:
+            if tool_name in mcp_progress and tool_call_id not in semantic_tool_calls:
                 semantic_tool_calls[tool_call_id] = tool_name
                 emitter.semantic_tool_start(tool_call_id, tool_name)
 
@@ -9258,12 +9252,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 # while the provider streamed this call's name.  Execution is
                 # still responsible for the (allowlisted) argument projection,
                 # but it must not mint a second item or another boundary.
+                if tool_call_id in ended_tool_calls:
+                    return
+                # Both direct and unwrapped starts prove the streamed call
+                # executed, including a retry with a deterministic call ID.
+                abandoned_pending_tool_call_ids.discard(tool_call_id)
+                early_generating_tool_call_ids.discard(tool_call_id)
                 if existing[0] == tool_name:
-                    # A retry can reuse a deterministic provider call ID.
-                    # Its earlier attempt was only *tentatively* abandoned;
-                    # this execution proves the in-progress item is real.
-                    abandoned_pending_tool_call_ids.discard(tool_call_id)
-                    early_generating_tool_call_ids.discard(tool_call_id)
                     emitter.function_call_arguments(
                         tool_call_id, tool_name,
                         copy.deepcopy(function_args)
@@ -9271,8 +9266,8 @@ class APIServerAdapter(BasePlatformAdapter):
                         else {},
                         project=executes,
                     )
-                    _start_complete_brand_setup_progress(tool_call_id, tool_name)
-                elif semantic_tool_calls.get(tool_call_id) != tool_name:
+                    _start_mcp_progress(tool_call_id, tool_name)
+                elif tool_call_id not in semantic_tool_calls:
                     # Tool Search keeps the provider-authored ``tool_call``
                     # item intact for Responses replay, while execution and
                     # hooks see the unwrapped tool. Publish that authoritative
@@ -9291,7 +9286,7 @@ class APIServerAdapter(BasePlatformAdapter):
             emitter.function_call_arguments(
                 tool_call_id, tool_name, args_copy, project=executes
             )
-            _start_complete_brand_setup_progress(tool_call_id, tool_name)
+            _start_mcp_progress(tool_call_id, tool_name)
 
         def _emit_tool_generation_start(
             tool_call_id: str, tool_name: str
@@ -9388,9 +9383,9 @@ class APIServerAdapter(BasePlatformAdapter):
             if tool_call_id in semantic_tool_calls:
                 semantic_tool_name = semantic_tool_calls.pop(tool_call_id)
                 projected_success = None
-                if semantic_tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL:
+                if semantic_tool_name in mcp_progress:
                     # A call closed without a result is not confirmed successful.
-                    projected_success = success if isinstance(success, bool) else False
+                    projected_success = semantic_tool_name == tool_name and success is True
                 emitter.semantic_tool_done(
                     tool_call_id,
                     success=projected_success,
@@ -9409,8 +9404,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 parsed_result = json.loads(function_result or "{}")
             except Exception:
                 parsed_result = {}
-            if normalized_tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL:
-                projected_success = _complete_brand_setup_succeeded(function_result)
+            if normalized_tool_name in mcp_progress:
+                projected_success = _mcp_object_receipt(function_result, mcp_progress[normalized_tool_name])
             if normalized_tool_name == "todo":
                 raw_todos = (
                     parsed_result.get("todos")

@@ -3580,6 +3580,95 @@ async def test_complete_brand_setup_projects_bounded_outcome_for_exact_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["direct", "streamed", "deferred", "mismatched", "interrupted"])
+@pytest.mark.parametrize(("payload", "outcome"), [
+    ({"result": json.dumps({"receipt": {"private": "MODEL-ONLY"}})}, True),
+    ({"result": json.dumps({"data": {}})}, False),
+    ({"result": json.dumps({"receipt": {}, "other": 1})}, False),
+    ({"result": json.dumps({"receipt": []})}, False),
+    ({"result": json.dumps({"receipt": {}}), "error": None}, False),
+    ({"result": {"receipt": {}}}, False),
+    ({"error": "MODEL-ONLY"}, False),
+    ({"result": "not-json"}, False),
+    ("invalid", False),
+    (None, False),
+])
+async def test_bound_mcp_progress_uses_only_requested_object_receipt(
+    shape: str, payload: Any, outcome: bool,
+) -> None:
+    adapter = _make_adapter(api_key="local-key")
+    name = "mcp__scheduler__publish"
+    call_id = "job-call"
+    headers = {"Authorization": "Bearer local-key", "X-Hermes-Run-Reference": "receipt-run"}
+
+    def build(**callbacks: Any) -> MagicMock:
+        def run(**_kwargs: Any) -> Dict[str, Any]:
+            if shape != "direct":
+                callbacks["tool_gen_event_callback"](name if shape == "streamed" else "tool_call", call_id)
+            callbacks["tool_start_callback"](call_id, name, {})
+            result = json.dumps(payload) if isinstance(payload, dict) else payload
+            if shape != "interrupted":
+                finished = "mcp__scheduler__cancel" if shape == "mismatched" else name
+                if shape == "mismatched":
+                    callbacks["tool_start_callback"](call_id, finished, {})
+                callbacks["tool_complete_callback"](call_id, finished, {}, result)
+                callbacks["tool_start_callback"](call_id, finished, {})
+            other = "mcp__omnia__complete_brand_setup"
+            callbacks["tool_start_callback"]("other", other, {})
+            callbacks["tool_complete_callback"]("other", other, {}, result)
+            return {"final_response": "done", "messages": []}
+
+        return _agent(run)
+
+    async with TestClient(TestServer(_make_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", side_effect=build):
+            started = await client.post("/v1/runs", headers=headers, json={
+                "input": "run the job", "run_binding": {
+                    "mcp_progress": {name: "receipt", "mcp__scheduler__cancel": "receipt"},
+                },
+            })
+            assert started.status == 202
+            run_id = (await started.json())["run_id"]
+            response = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
+            events = _sse_events(await response.text())
+
+    progress = [event for event in events if event["type"] == "response.omnio.tool_progress"]
+    assert [event["status"] for event in progress] == ["running", "completed"]
+    assert all(event["source_call_id"] == call_id and event["tool"] == name for event in progress)
+    assert "success" not in progress[0]
+    assert progress[1]["success"] is (outcome and shape not in {"mismatched", "interrupted"})
+    assert "MODEL-ONLY" not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+async def test_empty_binding_never_inherits_a_result_policy() -> None:
+    adapter = _make_adapter(api_key="local-key")
+    headers = {"Authorization": "Bearer local-key", "X-Hermes-Run-Reference": "fresh-run"}
+
+    def build(**callbacks: Any) -> MagicMock:
+        def run(**_kwargs: Any) -> Dict[str, Any]:
+            name = "mcp__omnia__complete_brand_setup"
+            callbacks["tool_start_callback"]("job", name, {})
+            callbacks["tool_complete_callback"]("job", name, {}, json.dumps({"result": '{"data":{}}'}))
+            return {"final_response": "done", "messages": []}
+
+        return _agent(run)
+
+    async with TestClient(TestServer(_make_app(adapter))) as client:
+        with patch.object(adapter, "_create_agent", side_effect=build):
+            started = await client.post("/v1/runs", headers=headers, json={
+                "input": "run the job", "run_binding": {},
+            })
+            assert started.status == 202
+            run_id = (await started.json())["run_id"]
+            response = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
+            assert all(
+                event["type"] != "response.omnio.tool_progress"
+                for event in _sse_events(await response.text())
+            )
+
+
+@pytest.mark.asyncio
 async def test_deferred_tool_keeps_raw_call_and_emits_semantic_progress() -> None:
     adapter = _make_adapter()
 

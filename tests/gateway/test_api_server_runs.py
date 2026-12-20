@@ -2587,6 +2587,7 @@ async def test_capabilities_advertise_run_binding(auth_adapter):
         features = (await response.json())["features"]
     assert features["run_binding"] == {
         "apiVersion": 1, "contextMaxChars": 32768, "referenceHeader": "X-Hermes-Run-Reference",
+        "mcpProgressVersion": 1,
     }
     assert features["private_run_context"] == {"apiVersion": 1}
 
@@ -2684,6 +2685,16 @@ async def test_unbound_runs_still_follow_the_startup_brand(auth_adapter, monkeyp
     ("sk", "bad ref", {"run_binding": {}}, 400),
     ("sk", "ref", {"run_binding": "context"}, 400),
     ("sk", "ref", {"run_binding": {"context": 3}}, 400),
+    *[
+        ("sk", "ref", {"run_binding": {"mcp_progress": spec}}, 400)
+        for spec in [
+            None, ["foo"], {"terminal": "receipt"},
+            {"mcp__tools__read": 1}, {"mcp__tools__read": ""},
+            {"mcp__tools__read": "data.*"}, {"mcp__tools__read": "x" * 65},
+            {"mcp__tools__" + "t" * 129: "data"},
+            {"mcp__tools__t" + str(i): "data" for i in range(17)},
+        ]
+    ],
     ("sk", "ref", {"run_binding": {"context": "x" * 32769}}, 400),
     ("sk", "ref", {"run_binding": {"context": "x", "brand_id": "b"}}, 400),
     ("sk", "ref", {"run_binding": {"context": "x"}, "run_prompt": "y"}, 400),
