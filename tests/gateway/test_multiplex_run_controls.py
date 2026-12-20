@@ -53,6 +53,7 @@ async def client(server):
             "/v1/runs",
             "/v1/omnio/user-input",
             "/v1/capabilities",
+            "/v1/skills",
             "/api/sessions/",
         )):
             for prefix in ("", "/p/{profile}"):
@@ -250,3 +251,28 @@ async def test_same_id_question_answers_and_supersession_are_independent(adapter
             with adapter._profile_scope(profile):
                 user_input.unregister_user_input_session(SESSION, token)
         await asyncio.wait_for(asyncio.gather(*pending.values()), 2)
+
+
+async def test_skill_reload_scans_the_request_home_in_its_worker_thread(
+    adapter, tmp_path
+):
+    for name in ("red", "blue", "default"):
+        folder = tmp_path / name / "skills" / f"guide-{name}"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: guide-{name}\ndescription: private-{name}\n---\nInstructions.\n",
+            encoding="utf-8",
+        )
+    async with client(adapter) as cli:
+        replies = await asyncio.gather(
+            *(
+                cli.post(f"/p/{name}/v1/skills/reload", headers=AUTH)
+                for name in ("red", "blue")
+            )
+        )
+        for name, response in zip(("red", "blue"), replies):
+            assert response.status == 200
+            diff = await response.json()
+            assert [
+                item for item in diff["added"] if item["name"].startswith("guide-")
+            ] == [{"name": f"guide-{name}", "description": f"private-{name}"}]

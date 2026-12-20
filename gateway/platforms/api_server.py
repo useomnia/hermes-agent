@@ -10912,14 +10912,13 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
-        loop = asyncio.get_running_loop()
         if self._skills_reload_lock is None:
             self._skills_reload_lock = asyncio.Lock()
         try:
             from agent.skill_commands import reload_skills
 
             async with self._skills_reload_lock:
-                diff = await loop.run_in_executor(None, reload_skills)
+                diff = await asyncio.to_thread(reload_skills)
         except Exception as exc:
             logger.exception("[api_server] skills reload failed")
             return web.json_response(_openai_error(str(exc)), status=500)
