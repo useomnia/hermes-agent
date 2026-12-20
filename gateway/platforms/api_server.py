@@ -1758,6 +1758,8 @@ class APIServerAdapter(BasePlatformAdapter):
     # should complete the interrupted work rather than acknowledge (#57056).
     interactive_resume: bool = False
 
+    requires_run_binding = False
+
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
@@ -3433,15 +3435,12 @@ class APIServerAdapter(BasePlatformAdapter):
             else GatewayRunner._load_fallback_model()
         )
 
-        # ``start_gateway`` no longer waits for MCP discovery before serving, and
-        # the agent below snapshots the tool registry once, for its whole life.
-        # This is where that snapshot happens for every OpenAI-compatible request
-        # — the busiest agent-build path in the gateway — so the wait belongs
-        # here. Safe to block: ``_run_agent`` dispatches its ``_run`` closure
-        # through ``run_in_executor``, so this is a worker thread, not the loop.
-        from hermes_cli.mcp_startup import ensure_mcp_discovery_complete
+        # A run worker resolves tools from its private catalog. A general
+        # listener needs process-wide discovery to finish before snapshotting.
+        if not self.requires_run_binding:
+            from hermes_cli.mcp_startup import ensure_mcp_discovery_complete
 
-        ensure_mcp_discovery_complete()
+            ensure_mcp_discovery_complete()
 
         agent_kwargs = {
             "model": model,
@@ -3811,11 +3810,14 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
+        return web.json_response(self._capabilities())
+
+    def _capabilities(self) -> dict:
         profile = self._effective_request_profile()
         scoped_features = (
             {"run_profile": {"apiVersion": 1, "name": profile}} if profile else {}
         )
-        return web.json_response({
+        return {
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
             "model": self._model_name,
@@ -3972,7 +3974,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "path": "/v1/skills/reload",
                 },
             },
-        })
+        }
 
     async def _handle_skills(self, request: "web.Request") -> "web.Response":
         """GET /v1/skills — list installed skills visible to the API-server agent.
@@ -8572,6 +8574,16 @@ class APIServerAdapter(BasePlatformAdapter):
         private_run = None
         run_prompt = body.get("run_prompt")
         binding = "run_binding" in body
+        if self.requires_run_binding and (
+            not binding
+            or body.get("turn_id") is None
+            or body.get("session_id") is None
+            or "previous_response_id" in body
+        ):
+            return web.json_response(
+                _openai_error("A worker requires a bound run with its own turn and session"),
+                status=400,
+            )
         if reference is not None or run_prompt is not None or binding:
             if not self._api_key or self._check_auth(request) is not None:
                 return web.json_response(_openai_error("Run context requires authentication"), status=401)

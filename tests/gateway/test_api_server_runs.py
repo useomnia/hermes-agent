@@ -2730,3 +2730,30 @@ async def test_run_binding_without_context_starts_and_still_drops_profile_memory
         assert await _wait_for_thread_event(done, timeout=10)
     assert observed["ephemeral_system_prompt"] == "Be brief"
     assert observed["skip_memory"] is True and observed["skip_context_files"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+async def test_run_worker_never_discovers_a_process_catalog_on_agent_creation(
+    auth_adapter, monkeypatch, required,
+):
+    done = threading.Event()
+
+    def on_run(agent_kwargs, run_kwargs):
+        done.set()
+        return {"final_response": "done"}
+
+    _real_agent_builder(monkeypatch, auth_adapter, on_run)
+    discover = MagicMock()
+    monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_complete", discover)
+    monkeypatch.setattr(auth_adapter, "requires_run_binding", required)
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        response = await cli.post("/v1/runs", headers={
+            "Authorization": "Bearer sk-secret", "X-Hermes-Run-Reference": "ref",
+        }, json={
+            "input": "hello", "run_binding": {}, "turn_id": "test-bound-job",
+            "session_id": "a-separate-session",
+        })
+        assert response.status == 202
+        assert await _wait_for_thread_event(done, timeout=10)
+    assert discover.call_count == (0 if required else 1)

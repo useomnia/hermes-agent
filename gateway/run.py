@@ -24307,6 +24307,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         remove_pid_file,
         terminate_pid,
     )
+    run_worker = os.environ.get("HERMES_RUN_WORKER") == "1"
+    if run_worker and replace:
+        logger.error("A supervised worker cannot take over an existing process")
+        return False
+
     existing_pid = get_running_pid()
     if existing_pid is not None and existing_pid != os.getpid():
         if replace:
@@ -24709,6 +24714,18 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
     _boot_mark("pid_lock")
+
+    if run_worker:
+        from gateway.run_worker import serve_run_worker
+
+        try:
+            return await serve_run_worker(runner)
+        finally:
+            _planned_stop_watcher_stop.set()
+            _planned_stop_watcher_thread.join(timeout=2)
+            from tools.mcp_tool import shutdown_mcp_servers
+
+            shutdown_mcp_servers()
 
     try:
         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
