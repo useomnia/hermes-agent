@@ -161,8 +161,14 @@ class TestRunawayStreamWatch:
     def test_waits_until_runaway_scale(self, repeat):
         watch = RunawayStreamWatch()
         assert not watch.feed("")
-        assert not watch.feed((repeat * STOP_PATH_MIN_CHARS)[:STOP_PATH_MIN_CHARS - 1])
-        assert watch.feed(repeat)
+        text = (repeat * STOP_PATH_MIN_CHARS)[:STOP_PATH_MIN_CHARS]
+        assert not watch.feed(text[:-1])
+        assert watch.feed(text[-1:])
+
+    def test_keeps_a_response_that_has_resumed_progress(self):
+        watch = RunawayStreamWatch()
+        assert not watch.feed("echo " * 3000)
+        assert not watch.feed(json.dumps(list(range(400))))
 
     def test_distinct_rows_then_late_loop(self):
         watch = RunawayStreamWatch()
@@ -176,3 +182,26 @@ class TestRunawayStreamWatch:
         prefix = json.dumps({"items": list(range(1600))})
         assert not watch.feed(prefix)
         assert any(watch.feed(" " * 1024) for _ in range(25))
+
+    def test_multiline_prefix_cannot_delay_a_whitespace_loop(self):
+        watch = RunawayStreamWatch()
+        assert not watch.feed("one\ntwo\nthree\nfour\nfive\nsix")
+        for _ in range(STOP_PATH_MIN_CHARS - 1):
+            assert not watch.feed(" ")
+        assert watch.feed("\n")
+
+    def test_whitespace_run_resets_on_content_within_a_delta(self):
+        watch = RunawayStreamWatch()
+        assert not watch.feed(" \t" * 4000)
+        assert not watch.feed("ok" + "\n " * 4000)
+        assert watch.feed(" \t" * 4000)
+
+    @pytest.mark.parametrize("data", [
+        [{"id": i, "name": f"item {i}", "tags": ["a", "b"], "active": True} for i in range(1500)],
+        [0] * 193 + list(range(4000)),
+    ], ids=["distinct-objects", "short-identical-prefix"])
+    def test_keeps_structured_json(self, data):
+        watch = RunawayStreamWatch()
+        text = json.dumps(data, indent=2 if isinstance(data[0], dict) else None)
+        for i in range(0, len(text), 100):
+            assert not watch.feed(text[i:i + 100])

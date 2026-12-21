@@ -1,4 +1,4 @@
-"""Cheap content-sanity checks for completed model output.
+"""Content checks for streamed and completed model output.
 
 A model in a degenerate repetition loop can spend its ENTIRE output budget echoing one fragment;
 the ``finish_reason=length`` continuation would then stitch it into the final response with a
@@ -91,7 +91,7 @@ def _window_count_dominated(text: str, n: int) -> bool:
     return False
 
 
-def _periodic_run_dominated(text: str, n: int) -> bool:
+def _periodic_run_dominated(text: str, n: int, *, live: bool = False) -> bool:
     """Detect a dominant exact periodic run from evenly spaced anchors.
 
     Matching a 60-character anchor at a later position supplies a candidate
@@ -128,7 +128,9 @@ def _periodic_run_dominated(text: str, n: int) -> bool:
                 continue
             left, right = _expand_run(text, n, start, period, window)
             if right - left >= _MIN_REPEAT_COUNT * period and right - left >= n * _DOMINANCE_RATIO:
-                return True
+                # A live cut needs a loop that is still running. Whitespace has its own counter.
+                if not live or (right == n and not text[start:match].isspace()):
+                    return True
             rejected.append((left, right, period))
     return False
 
@@ -181,7 +183,7 @@ def is_line_cycle(text: str) -> bool:
 
 
 class RunawayStreamWatch:
-    """The stop-path criterion applied WHILE one channel (visible text or reasoning) streams.
+    """Detect sustained whitespace and exact repetition in one streaming channel.
 
     A stream that keeps producing never reaches a completion check, and endpoints without an
     output cap (#127234) keep a looping model going for as long as the turn lives. The first
@@ -193,10 +195,11 @@ class RunawayStreamWatch:
     so the watch never holds more than two tail windows plus the latest delta.
     """
 
-    __slots__ = ("_chars", "_next_check", "_parts")
+    __slots__ = ("_chars", "_next_check", "_parts", "_blank")
 
     def __init__(self) -> None:
         self._parts: list[str] = []
+        self._blank = 0
         self._chars = 0
         self._next_check = STOP_PATH_MIN_CHARS
 
@@ -204,6 +207,11 @@ class RunawayStreamWatch:
         """Add one delta; True once the channel has become a runaway loop."""
         if not text:
             return False
+        # A multiline prefix must not hide a blank loop until the next tail scan.
+        stripped = text.rstrip()
+        self._blank = len(text) - len(stripped) if stripped else self._blank + len(text)
+        if self._blank >= STOP_PATH_MIN_CHARS:
+            return True
         self._parts.append(text)
         self._chars += len(text)
         if self._chars < self._next_check:
@@ -211,4 +219,6 @@ class RunawayStreamWatch:
         self._next_check = self._chars + min(self._chars, _STREAM_TAIL_CHARS)
         tail = "".join(self._parts)[-_STREAM_TAIL_CHARS:]
         self._parts = [tail]
-        return is_runaway_repetition(tail)
+        # Counting overlapping windows can make a short repeated prefix or common
+        # JSON fields look dominant. Require a contiguous run through the latest delta.
+        return _periodic_run_dominated(tail, len(tail), live=True)
