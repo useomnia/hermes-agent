@@ -11,6 +11,8 @@ import json
 from agent.repetition_guard import (
     LINE_CYCLE_MIN_LINES,
     MIN_FRAGMENT_LENGTH,
+    RunawayStreamWatch,
+    STOP_PATH_MIN_CHARS,
     is_line_cycle,
     is_repetition_dominated,
 )
@@ -152,3 +154,25 @@ class TestLineCycle:
     @pytest.mark.parametrize("value", [None, 42, b"**End.**\n" * 500])
     def test_should_ignore_non_string_input(self, value):
         assert is_line_cycle(value) is False
+
+
+class TestRunawayStreamWatch:
+    @pytest.mark.parametrize("repeat", [" ", "\n", "again and again\n", _INCIDENT_ECHO])
+    def test_waits_until_runaway_scale(self, repeat):
+        watch = RunawayStreamWatch()
+        assert not watch.feed("")
+        assert not watch.feed((repeat * STOP_PATH_MIN_CHARS)[:STOP_PATH_MIN_CHARS - 1])
+        assert watch.feed(repeat)
+
+    def test_distinct_rows_then_late_loop(self):
+        watch = RunawayStreamWatch()
+        for i in range(12000):
+            assert not watch.feed(f"| {'shared column ' * 6} | distinct row {i} |\n")
+        # A long healthy prefix must not delay detection by another prefix length.
+        assert any(watch.feed("stuck\n" * 1000) for _ in range(22))
+
+    def test_detects_whitespace_after_structured_output(self):
+        watch = RunawayStreamWatch()
+        prefix = json.dumps({"items": list(range(1600))})
+        assert not watch.feed(prefix)
+        assert any(watch.feed(" " * 1024) for _ in range(25))
