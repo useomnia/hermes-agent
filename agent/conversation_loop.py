@@ -2514,6 +2514,21 @@ def run_conversation(
                     resp_model = getattr(response, 'model', 'N/A') if response else 'N/A'
                     logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
                 
+                # Retrying the empty partial or requesting a continuation feeds the loop again.
+                if getattr(response, "_runaway_repetition", False) is True:
+                    agent._turn_received_provider_response = True
+                    agent._cleanup_task_resources(effective_task_id)
+                    agent._persist_session(messages, conversation_history)
+                    error = "The model got stuck in a repetition loop. The response was stopped."
+                    return {
+                        "final_response": error,
+                        "messages": messages,
+                        "api_calls": api_call_count,
+                        "completed": False,
+                        "partial": True,
+                        "error": error,
+                    }
+
                 # Validate response shape before proceeding
                 response_invalid = False
                 error_details = []
