@@ -981,7 +981,7 @@ class ServerToolApproval:
     """One card that stays open until the approving server settles the call."""
 
     def __init__(
-        self, function_name: str, function_args: dict, tool_call_id: str,
+        self, function_name: str, function_args: dict | None, tool_call_id: str,
         approval_id: str, question: str, choices: tuple[tuple[str, str], ...],
     ):
         self.tool = function_name
@@ -1068,7 +1068,7 @@ def _tool_approval_event(
     function_name: str, function_args: Optional[dict], tool_call_id: str,
     surface_key: str, question: str, options: list[str], option_scopes: list[str] | tuple[str, ...],
 ) -> dict:
-    return {
+    event = {
         "tool": function_name,
         "toolCallId": tool_call_id,
         "status": "running",
@@ -1084,11 +1084,10 @@ def _tool_approval_event(
                 "skip_scope": True,
             },
         },
-        "pending_call": {
-            "tool": function_name,
-            "arguments": dict(function_args) if isinstance(function_args, dict) else {},
-        },
     }
+    if function_args is not None:
+        event["pending_call"] = {"tool": function_name, "arguments": dict(function_args)}
+    return event
 
 
 def maybe_require_tool_approval(
@@ -1141,7 +1140,7 @@ def maybe_require_tool_approval(
         )
 
     interaction_event = _tool_approval_event(
-        function_name, function_args, tool_call_id, surface_key,
+        function_name, function_args if isinstance(function_args, dict) else {}, tool_call_id, surface_key,
         question, options, option_scopes,
     )
     if credits_descriptor is not None:

@@ -5564,7 +5564,10 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout, 
         return json.dumps({"error": str(exc)})
 
     approval_id, question, choices = challenge
-    card = ServerToolApproval(function_name, args, call_id, approval_id, question, choices)
+    # A relay challenge already has a recovery record. Only a direct server
+    # needs a copy of the arguments attached to the waiting event.
+    pending = None if protocol is ToolRelay else args
+    card = ServerToolApproval(function_name, pending, call_id, approval_id, question, choices)
     outcome, scope = "denied", None
     reason = None
     try:

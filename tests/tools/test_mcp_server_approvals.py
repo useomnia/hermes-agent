@@ -296,7 +296,8 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
     start()
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
-        approval = events.get(timeout=3)["interaction"]["approval"]
+        event = events.get(timeout=3)
+        approval = event["interaction"]["approval"]
         assert approval == {
             "tool": WRITE_TOOL,
             "tool_call_id": "write-call",
@@ -311,6 +312,7 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
         assert _record_and_reply(state, scope)
         assert call.result(timeout=3) == expected
 
+    assert event["pending_call"] == {"tool": WRITE_TOOL, "arguments": ARGS}
     (first_path, first), (retry_path, retry) = state.calls
     assert first_path == retry_path == V2_PATH
     assert first["arguments"] == retry["arguments"] == ARGS
@@ -1493,7 +1495,8 @@ def test_bound_relay_renders_supplied_labels_and_finishes_from_saved_choice(conn
     run = PrivateRun("private-ref", owns_targeting=True)
     with bind_run(run), ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(propagate_origin_context_to_thread(_invoke))
-        item = events.get(timeout=3)["interaction"]
+        event = events.get(timeout=3)
+        item = event["interaction"]
         assert item["approval"]["approval_id"] == APPROVAL_ID
         assert item["approval"]["option_scopes"] == ["once", "deny"]
         assert item["options"] == ["Just this action", "Do not send"]
@@ -1510,8 +1513,10 @@ def test_bound_relay_renders_supplied_labels_and_finishes_from_saved_choice(conn
         expected = {"result": "ran"} if allowed else {"error": "declined"}
         assert call.result(timeout=3) == expected
         assert events.get(timeout=1)["interaction"]["answered"] == saved
+    assert "pending_call" not in event
     assert len(state.calls) == 2
     for _, params in state.calls:
+        assert params["arguments"] == ARGS
         assert params["_meta"]["tool/interaction"] == {"version": 1, "callId": "write-call"}
         assert not any(key.startswith("omnia/") for key in params["_meta"])
     assert state.calls[1][1]["requestState"] == APPROVAL_ID
