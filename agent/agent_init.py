@@ -2599,8 +2599,10 @@ def init_agent(
         except Exception as _ce_err:
             _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
 
-    agent._subdirectory_hints = SubdirectoryHintTracker(
-        working_dir=os.getenv("TERMINAL_CWD") or None,
+    # A bound run's workspace is on the tool target. Local paths belong to the worker.
+    agent._subdirectory_hints = (
+        None if agent._run_bound
+        else SubdirectoryHintTracker(working_dir=os.getenv("TERMINAL_CWD") or None)
     )
     agent._user_turn_count = 0
     # Copilot x-initiator flag: first API call of a user turn sends "user" (#3040).

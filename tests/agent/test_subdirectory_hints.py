@@ -39,6 +39,32 @@ def project(tmp_path):
     return tmp_path
 
 
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("multimodal", [True, False])
+def test_hint_delivery_to_text_and_images(project, bound, multimodal):
+    from agent.tool_executor import _with_subdirectory_hints
+
+    tracker = None if bound else SubdirectoryHintTracker(str(project))
+    image = {"type": "image_url", "image_url": {"url": "fixture"}}
+    payload = {
+        "_multimodal": True,
+        "text_summary": "Result",
+        "content": [{"type": "text", "text": "Result"}, image],
+    } if multimodal else "Result"
+    args = {"path": "backend/src/main.py"}
+    result = _with_subdirectory_hints(tracker, "read_file", args, payload)
+    if multimodal:
+        assert result["content"][1] == image
+        assert result["content"][0]["text"] == result["text_summary"]
+        result = result["text_summary"]
+    if bound:
+        assert result == "Result"
+    else:
+        assert result.startswith("Result")
+        assert "Backend-specific instructions" in result
+    assert _with_subdirectory_hints(tracker, "read_file", args, "Again") == "Again"
+
+
 class TestSubdirectoryHintTracker:
     """Unit tests for SubdirectoryHintTracker."""
 

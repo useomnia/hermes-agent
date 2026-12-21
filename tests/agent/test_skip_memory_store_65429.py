@@ -61,6 +61,40 @@ def test_external_context_cannot_open_an_explicit_profile_store(monkeypatch, tmp
     assert not unbound.skip_context_files
 
 
+@pytest.mark.parametrize("bound", [True, False])
+def test_workspace_hints_follow_the_agent_even_after_its_binding_exits(monkeypatch, tmp_path, bound):
+    from tools.delegate_tool import _resolve_workspace_hint
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    project = tmp_path / "work"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    (nested / "AGENTS.md").write_text("Local workspace instructions")
+    monkeypatch.setenv("TERMINAL_CWD", str(project))
+    with bind_run(PrivateRun("work", owns_targeting=bound)):
+        agent = _make_agent(monkeypatch, skip_context_files=False)
+    assert _resolve_workspace_hint(agent) == (None if bound else str(project))
+    tracker = agent._subdirectory_hints
+    hints = tracker and tracker.check_tool_call("read_file", {"path": "nested/document.txt"})
+    if bound:
+        assert hints is None
+    else:
+        assert "Local workspace instructions" in hints
+
+
+def test_a_bound_agent_does_not_inspect_the_local_working_directory(monkeypatch, tmp_path):
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    visited = []
+    monkeypatch.setattr("agent.agent_init.SubdirectoryHintTracker", lambda **kw: visited.append(kw))
+    with bind_run(PrivateRun("work", owns_targeting=True)):
+        _make_agent(monkeypatch)
+    assert not visited
+
+
 def test_skip_memory_with_memory_toolset_creates_store(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
     agent = _make_agent(monkeypatch, enabled_toolsets=["memory"], skip_memory=True)

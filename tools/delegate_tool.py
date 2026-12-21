@@ -917,6 +917,8 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     teaching subagents a fake container path while still helping them avoid
     guessing `/workspace/...` for local repo tasks.
     """
+    if getattr(parent_agent, "_run_bound", False) is True:
+        return None
     candidates = [
         os.getenv("TERMINAL_CWD"),
         getattr(
