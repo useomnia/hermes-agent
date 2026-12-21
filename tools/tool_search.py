@@ -94,6 +94,9 @@ class ToolSearchConfig:
     # Absolute cap on the embedded listing, regardless of context size.
     # Effective budget = min(listing_max_tokens, threshold_pct% of context).
     listing_max_tokens: int = 20000
+    # Extra names from the profile's enabled plugin tools. This affects
+    # presentation only. Toolset and session filtering happen first.
+    always_load: frozenset[str] = frozenset()
 
     @classmethod
     def from_raw(cls, raw: Any) -> "ToolSearchConfig":
@@ -143,8 +146,15 @@ class ToolSearchConfig:
             listing = "auto"
         listing_max_tokens = max(200, min(60000, _safe_int(raw.get("listing_max_tokens"), 20000)))
 
+        names = raw.get("always_load")
+        always_load = frozenset(
+            name.strip() for name in (names if isinstance(names, list) else ())
+            if isinstance(name, str) and name.strip()
+        )
+
         return cls(
             enabled=enabled,
+            always_load=always_load,
             threshold_pct=threshold_pct,
             search_default_limit=search_default_limit,
             max_search_limit=max_search_limit,
@@ -185,34 +195,6 @@ def load_config() -> ToolSearchConfig:
 # Tool classification
 # ---------------------------------------------------------------------------
 
-# Omnio's own plugin tools. These are the product's surface, not third-party
-# capability: the agent's operating docs and skills reference them BY NAME, so
-# a deferred one reads to the model as "not available" and it silently
-# substitutes a weaker built-in (observed live: web_read deferred, web_extract
-# used instead; with the conversation tools deferred, the model searched the
-# filesystem for another conversation's files before finding them). The catalog
-# is a handful of tools, so deferral saves little while costing a search,
-# describe and blind tool_call round-trip on every first use.
-#
-# Kept as a separate constant rather than appended to _HERMES_CORE_TOOLS
-# because that list is also the ``tools:`` payload for the hermes-cli,
-# hermes-cron and hermes-telegram toolsets — adding Omnio names there would
-# make those toolsets advertise tools that don't exist outside our sprites.
-# Leaving the upstream literal untouched also keeps upstream syncs conflict-free.
-_OMNIO_ALWAYS_LOAD_TOOLS = frozenset({
-    "web_read",
-    "web_map",
-    "request_user_input",
-    "render_component",
-    "store-credential",
-    "emit_client_event",
-    "search_conversations",
-    "read_conversation",
-    "list_conversation_files",
-    "import_conversation_files",
-})
-
-
 def _core_tool_names() -> frozenset[str]:
     """Return the set of tool names that must NEVER be deferred.
 
@@ -221,18 +203,19 @@ def _core_tool_names() -> frozenset[str]:
     """
     try:
         from toolsets import _HERMES_CORE_TOOLS
-        return frozenset(_HERMES_CORE_TOOLS) | _OMNIO_ALWAYS_LOAD_TOOLS
+        return frozenset(_HERMES_CORE_TOOLS)
     except Exception:
-        return _OMNIO_ALWAYS_LOAD_TOOLS
+        return frozenset()
 
 
-def is_deferrable_tool_name(name: str) -> bool:
+def is_deferrable_tool_name(
+    name: str, *, config: Optional[ToolSearchConfig] = None,
+) -> bool:
     """Return True if a tool with this name is *eligible* for deferral.
 
-    A tool is deferrable iff it is registered with an MCP toolset prefix
-    OR it is not in ``_HERMES_CORE_TOOLS``. Core tools are never deferred
-    even when their toolset is technically plugin-provided (this protects
-    against accidental shadowing).
+    Core tools stay visible even when a plugin provides them. A profile
+    can keep additional local plugin tools visible. MCP tools stay
+    discoverable through the bridge regardless of profile preferences.
     """
     if name in BRIDGE_TOOL_NAMES:
         return False
@@ -246,19 +229,22 @@ def is_deferrable_tool_name(name: str) -> bool:
             return False
         if entry.toolset.startswith("mcp-"):
             return True
-        # Non-MCP, non-core → plugin tool, eligible.
-        return True
     except Exception:
         return False
+    return name not in (config or load_config()).always_load
 
 
-def classify_tools(tool_defs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def classify_tools(
+    tool_defs: List[Dict[str, Any]], *, config: Optional[ToolSearchConfig] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Split a tool-defs list into (visible, deferrable).
 
     ``visible`` retains every tool that must stay in the model-facing array:
     every core tool, plus any tool we can't classify. ``deferrable`` is the
     candidate set for catalog entry.
     """
+    if config is None:
+        config = load_config()
     visible: List[Dict[str, Any]] = []
     deferrable: List[Dict[str, Any]] = []
     for td in tool_defs:
@@ -268,7 +254,7 @@ def classify_tools(tool_defs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]
             # Should never happen — bridge tools are added after classification —
             # but be defensive.
             continue
-        if is_deferrable_tool_name(name):
+        if is_deferrable_tool_name(name, config=config):
             deferrable.append(td)
         else:
             visible.append(td)
@@ -820,7 +806,7 @@ def assemble_tool_defs(
     incoming = [td for td in tool_defs
                 if (td.get("function") or {}).get("name") not in BRIDGE_TOOL_NAMES]
 
-    visible, deferrable = classify_tools(incoming)
+    visible, deferrable = classify_tools(incoming, config=config)
     if not deferrable:
         return AssemblyResult(tool_defs=incoming, activated=False)
 
@@ -904,7 +890,7 @@ def dispatch_tool_search(args: Dict[str, Any],
     else:
         limit = max(1, min(config.max_search_limit, _safe_int(raw_limit, config.search_default_limit)))
 
-    _, deferrable = classify_tools(current_tool_defs)
+    _, deferrable = classify_tools(current_tool_defs, config=config)
     catalog = build_catalog(deferrable)
     hits = search_catalog(catalog, query, limit=limit)
     return json.dumps({
@@ -921,14 +907,15 @@ def dispatch_tool_describe(args: Dict[str, Any],
     name = str(args.get("name") or "").strip()
     if not name:
         return json.dumps({"error": "name is required"}, ensure_ascii=False)
-    if not is_deferrable_tool_name(name):
+    config = load_config()
+    if not is_deferrable_tool_name(name, config=config):
         return json.dumps({
             "error": (
                 f"'{name}' is not a deferrable tool. If you see it in the tools list "
                 "already, call it directly; otherwise check the spelling against tool_search."
             ),
         }, ensure_ascii=False)
-    _, deferrable = classify_tools(current_tool_defs)
+    _, deferrable = classify_tools(current_tool_defs, config=config)
     for td in deferrable:
         fn = td.get("function") or {}
         if fn.get("name") == name:
@@ -954,12 +941,8 @@ def scoped_deferrable_names(tool_defs: List[Dict[str, Any]]) -> frozenset[str]:
     ``tool_executor`` unwrap so a restricted-toolset session can never invoke
     an out-of-scope tool via the bridge.
     """
-    names: set[str] = set()
-    for td in tool_defs:
-        name = (td.get("function") or {}).get("name", "")
-        if name and is_deferrable_tool_name(name):
-            names.add(name)
-    return frozenset(names)
+    _, deferrable = classify_tools(tool_defs)
+    return frozenset(td["function"]["name"] for td in deferrable)
 
 
 def validate_deferred_call_args(name: str, args: Dict[str, Any]) -> Optional[str]:
