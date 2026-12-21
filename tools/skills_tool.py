@@ -814,9 +814,13 @@ def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _mcp_skills_module():
-    """The MCP skills module, once an MCP server has connected; None before that."""
+    """Private mounts connect on demand, so the module may not be loaded yet."""
     import sys
+    from tools.private_run import private_skill_servers
 
+    if private_skill_servers():
+        from tools import mcp_tool_skill_loading
+        return mcp_tool_skill_loading
     return sys.modules.get("tools.mcp_tool_skill_loading")
 
 
@@ -1725,6 +1729,9 @@ def _skill_view_with_bump(args, **kw):
             # Use the resolved skill name from the payload when present —
             # qualified forms ("plugin:skill") return with the canonical name.
             resolved = parsed.get("name") or name
+            from tools.private_run import private_skill_servers
+            if parsed.get("source") == "mcp" and str(resolved).partition(":")[0] in private_skill_servers():
+                return result
             if resolved:
                 from tools.skill_usage import bump_use, bump_view
                 bump_view(str(resolved))

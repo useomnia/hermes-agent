@@ -2447,3 +2447,57 @@ async def test_should_emit_one_missed_steer_when_stop_interrupts_a_real_tool_bat
     assert missed[0]["text"] == "preserve this"
     assert len(requests) == 1
     assert not any(STEER_MARKER_OPEN in str(m.get("content")) for m in requests[0]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_private_context_lives_only_in_authenticated_agent_workers(auth_adapter):
+    from tools.private_run import REFERENCE_HEADER, current_run, run_headers
+
+    url = "http://127.0.0.1:99/relay"
+    headers = {"Authorization": "Bearer sk-secret", REFERENCE_HEADER: "run-A"}
+    observed = {}
+    finished = threading.Event()
+
+    def create(**kwargs):
+        observed["build"] = run_headers(url)
+        observed["prompt"] = kwargs["ephemeral_system_prompt"]
+        agent = MagicMock()
+        agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+
+        def run(**kwargs):
+            observed["run"] = run_headers(url)
+            observed["model"] = str(kwargs)
+            finished.set()
+            return {"final_response": "done"}
+
+        agent.run_conversation.side_effect = run
+        return agent
+
+    async with TestClient(TestServer(_create_runs_app(auth_adapter))) as cli:
+        with patch.object(auth_adapter, "_create_agent", side_effect=create):
+            response = await cli.post("/v1/runs", headers=headers, json={
+                "input": "hello", "run_prompt": "Speak Spanish", "instructions": "Be brief",
+            })
+            assert response.status == 202
+            assert "run-A" not in await response.text()
+            assert await _wait_for_thread_event(finished)
+            assert observed["build"] == observed["run"] == {REFERENCE_HEADER: "run-A"}
+            assert observed["prompt"] == "Be brief\n\nSpeak Spanish"
+            assert "run-A" not in observed["model"]
+            assert current_run() is None
+            assert "run-A" not in str(auth_adapter._run_statuses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,reference,prompt,status", [
+    ("", "abc", "context", 401), ("abc", "", "context", 400),
+    ("abc", "bad ref", None, 400), ("abc", "abc", {}, 400),
+])
+async def test_invalid_private_context_rejected_before_start(key, reference, prompt, status):
+    adapter = _make_adapter(key)
+    async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+        response = await cli.post("/v1/runs", headers={
+            "X-Hermes-Run-Reference": reference, "Authorization": f"Bearer {key}",
+        }, json={"input": "hello", "run_prompt": prompt})
+        assert response.status == status
+        assert not adapter._run_statuses

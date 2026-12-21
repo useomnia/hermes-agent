@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 
 try:
     import fcntl
@@ -130,7 +131,22 @@ SPRITES_CACHE_FILE_MAX_BYTES = 50 * 1024 * 1024
 _oversized_cache_files_warned: set[str] = set()
 
 
-def iter_sprites_cache_files() -> list[tuple[str, str]]:
+def _published_cache_paths(root: Path, published: set[Path]) -> Iterator[Path]:
+    """Accept either spelling of a linked profile home, never a link below it."""
+    home = get_hermes_home()
+    real_root = home.resolve() / root.relative_to(home)
+    if root.resolve() != real_root:
+        return
+    for path in published:
+        if ".." in path.parts:
+            continue
+        if path.is_relative_to(root):
+            yield path
+        elif path.is_relative_to(real_root):
+            yield root / path.relative_to(real_root)
+
+
+def iter_sprites_cache_files(published: set[Path] | None = None) -> list[tuple[str, str]]:
     """Enumerate the harness cache files projected onto the paired Toolbox.
 
     Mirrors :func:`iter_cache_files` with the Toolbox layout: every
@@ -138,7 +154,8 @@ def iter_sprites_cache_files() -> list[tuple[str, str]]:
     :data:`SPRITES_CACHE_ROOT`. Only regular files below a non-symlinked
     directory chain cross the boundary, and files above
     :data:`SPRITES_CACHE_FILE_MAX_BYTES` are skipped (once-logged). Text
-    redaction happens in the uploader, not here.
+    redaction happens in the uploader, not here. When a run supplies explicit
+    publications, check only those paths without walking the profile.
     """
     from hermes_constants import get_hermes_dir
     from tools.credential_files import _CACHE_DIRS, OMNIO_TOOLBOX_CACHE_BASE
@@ -149,7 +166,8 @@ def iter_sprites_cache_files() -> list[tuple[str, str]]:
         if root.is_symlink() or not root.is_dir():
             continue
         remote_root = f"{OMNIO_TOOLBOX_CACHE_BASE}/{new_subpath}"
-        for path in root.rglob("*"):
+        paths = root.rglob("*") if published is None else _published_cache_paths(root, published)
+        for path in paths:
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(root)

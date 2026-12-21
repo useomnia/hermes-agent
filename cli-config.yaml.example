@@ -1071,6 +1071,9 @@ platform_toolsets:
 #   headers: HTTP headers (e.g., for authentication)
 #
 # Optional per-server settings:
+#   private_run_context: true defers discovery to an authenticated API run.
+#     Requires a stateless HTTP relay on 127.0.0.1 or [::1]. The relay handles
+#     upstream credentials. See Private run context in the API server guide.
 #   timeout: tool call timeout in seconds (default: 120)
 #   connect_timeout: initial connection timeout (default: 60)
 #   keepalive_interval: liveness ping cadence in seconds (default: 180).

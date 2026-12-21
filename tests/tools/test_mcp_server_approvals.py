@@ -73,13 +73,13 @@ def connectors(monkeypatch):
         pytest.skip("server-enforced approval requires the pinned MCP 2.x SDK")
     monkeypatch.setattr(tool_approval, "_approval_timeout", lambda: 10)
     server_state = SimpleNamespace(
-        calls=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
+        calls=[], run_headers=[], decisions={}, scopes=("once", "always"), read_arrived=threading.Event(),
         response=None, reply_gate=None, legacy=False, rolled_back=False,
-        approval_ids={}, drop_replies={}, pending_reply_gate=None,
+        approval_ids={}, drop_replies={}, call_status=None, pending_reply_gate=None,
         awaiting_pending_reply=threading.Event(), omit_outcome=False,
         executions=[], awaiting_admitted_reply=threading.Event(), hold_reconcile=False,
         reconcile_failures=0, answer_failures=0, hold_initial=False,
-        already_started_error=ALREADY_STARTED,
+        already_started_error=ALREADY_STARTED, answer_payload=None,
     )
     admission_lock = threading.Lock()
 
@@ -87,6 +87,7 @@ def connectors(monkeypatch):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = request["method"]
+            server_state.run_headers.append((method, self.headers.get("X-Hermes-Run-Reference")))
             params = request.get("params", {})
             if method == "server/discover":
                 result = {
@@ -121,6 +122,9 @@ def connectors(monkeypatch):
                 }
             elif method == "tools/call":
                 server_state.calls.append((self.path, params))
+                if server_state.call_status is not None:
+                    self.send_error(server_state.call_status)
+                    return
                 if (
                     server_state.reconcile_failures
                     and "requestState" in params
@@ -189,8 +193,11 @@ def connectors(monkeypatch):
             else:
                 raise AssertionError(f"Unexpected MCP method {method}")
             body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+            content_type = "application/json"
+            if server_state.answer_payload and "inputResponses" in params:
+                content_type, body = server_state.answer_payload
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
@@ -212,7 +219,7 @@ def connectors(monkeypatch):
         thread = threading.Thread(target=lambda: http_server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
 
-        def start(*, timeout=2, legacy=False):
+        def start(*, timeout=2, legacy=False, private=False):
             server_state.legacy = legacy
             path = "/api/agents/omnio/connectors-mcp/brand" if legacy else V2_PATH
             config = {
@@ -227,6 +234,10 @@ def connectors(monkeypatch):
             }
             if not legacy:
                 config.update(approvals="server", protocol="stateless")
+            if private:
+                config["private_run_context"] = True
+                monkeypatch.setattr(mcp_tool, "_load_mcp_config", lambda: {"connectors": config})
+                return
             assert set(mcp_tool.register_mcp_servers({"connectors": config})) == {WRITE_TOOL, READ_TOOL}
 
         try:
@@ -1333,3 +1344,123 @@ def test_resend_timeout_preserves_uncertainty_after_connect_error(
         assert state.executions == ["write-call"]
         assert result.get("outcome_uncertain") is True
     assert events.get(timeout=1)["interaction"] == {"timed_out": True}
+
+
+def test_private_run_keeps_the_same_reference_across_the_approval_round(connectors):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        assert call.result(timeout=3) == {"result": "ran"}
+    assert state.run_headers == [
+        ("tools/list", "private-ref"), ("tools/call", "private-ref"), ("tools/call", "private-ref"),
+    ]
+    assert state.executions == ["write-call"]
+    assert "private-ref" not in repr(state.calls)
+    _, params = state.calls[-1]
+    assert params["_meta"][MCP_META + "clientCapabilities"]["elicitation"] == {"form": {}}
+    assert params["requestState"] == APPROVAL_ID
+
+
+def test_private_generated_code_uses_bound_rpc_without_receiving_secret(connectors, monkeypatch):
+    from model_tools import _uncollapse_bridge_tool_names
+    from tools import code_execution_tool
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _ = connectors
+    start(private=True)
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setattr(code_execution_tool, "_load_config", lambda: {"timeout": 5, "mode": "strict"})
+    monkeypatch.setattr("tools.approval.check_execute_code_guard", lambda *_a, **_kw: {"approved": True})
+    with bind_run(PrivateRun("secret-script-ref")), _approval_context():
+        tools = _uncollapse_bridge_tool_names(["tool_call"], ["connectors"], [])
+        assert READ_TOOL in tools
+        result = json.loads(code_execution_tool.execute_code(
+            f"from hermes_tools import {READ_TOOL}\nprint({READ_TOOL}())",
+            "test-task", tools,
+        ))
+    assert "ran" in result["output"], result
+    assert "secret-script-ref" not in repr((state.calls, result))
+    assert state.run_headers == [("tools/list", "secret-script-ref"), ("tools/call", "secret-script-ref")]
+
+
+@pytest.mark.parametrize("status", [502, 504, 403, None])
+def test_private_write_reports_uncertainty_without_replaying(connectors, status):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True, legacy=True)
+    state.call_status = status
+    if status is None:
+        state.drop_replies["initial"] = 1
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert "approval_id" not in events.get(timeout=3)["interaction"]["approval"]
+        assert _reply("once")
+        result = call.result(timeout=3)
+    assert len(state.calls) == 1
+    assert "private-ref" not in repr(result)
+    if status is not None:
+        assert f"HTTP {status}" in result["error"]
+    if status == 403:
+        assert "outcome_uncertain" not in result
+    else:
+        assert result["outcome_uncertain"] is True
+        assert "before re-invoking it" in result["error"]
+
+
+@pytest.mark.parametrize("reply", [
+    ("text/event-stream", b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"error":{"message":"Missing code"}}'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":{"content":"Malformed"}}'),
+    ("application/json", b'{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required"}}'),
+])
+def test_private_approved_write_with_incomplete_final_reply_is_uncertain(connectors, reply):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    state.answer_payload = reply
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        result = call.result(timeout=3)
+    assert state.executions == ["write-call"]
+    assert len(state.calls) == 2
+    assert result["outcome_uncertain"] is True
+    assert "private-ref" not in repr(result)
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_private_approved_write_recovers_with_the_same_call_id(connectors, dropped):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True)
+    if dropped:
+        state.drop_replies["retry"] = 1
+    else:
+        state.answer_failures = 1
+    with bind_run(PrivateRun("private-ref")), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        assert _record_and_reply(state, "once")
+        result = call.result(timeout=3)
+    assert len(state.calls) == 3
+    assert state.calls[1] == state.calls[2]
+    assert all(header == "private-ref" for _, header in state.run_headers)
+    assert state.executions == ["write-call"]
+    if dropped:
+        assert result["outcome_uncertain"] is True
+    else:
+        assert result == {"result": "ran"}
