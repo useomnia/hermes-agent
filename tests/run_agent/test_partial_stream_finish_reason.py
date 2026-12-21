@@ -784,3 +784,72 @@ def test_streamed_malformed_arguments_get_fresh_bounded_retries(
             assert "output length limit" not in result["error"]
             assert "finish_reason='tool_calls'" in result["error"]
         execute.assert_not_called()
+
+
+@pytest.mark.parametrize("channel", ["content", "reasoning_content", "reasoning"])
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_runaway_stream_ends_turn_without_continuation_or_execution(loop_agent, channel, with_tool):
+    """The provider is still emitting chunks. Stop before EOF, including mid tool call."""
+    loop_agent.stream_delta_callback = lambda text: None
+    loop_agent.tool_gen_event_callback = lambda *args: None
+    loop_agent.valid_tool_names = {"terminal"}
+    consumed = []
+
+    def chunks():
+        if with_tool:
+            yield _make_stream_chunk(tool_calls=[
+                _make_tool_call_delta(tc_id="call_1", name="terminal", arguments='{"command":"ok"}')
+            ])
+        for i in range(100):
+            consumed.append(i)
+            chunk = _make_stream_chunk()
+            setattr(chunk.choices[0].delta, channel, " " * 1024)
+            yield chunk
+        yield _make_stream_chunk(content="Too late", finish_reason="stop")
+
+    stream = MagicMock(spec=["__iter__", "close"])
+    stream.__iter__.return_value = chunks()
+    client = MagicMock()
+    client.chat.completions.create.side_effect = [
+        stream, iter([_make_stream_chunk(content="Unexpected retry", finish_reason="stop")])
+    ]
+    with (
+        patch.object(loop_agent, "_create_request_openai_client", return_value=client),
+        patch.object(loop_agent, "_close_request_openai_client"),
+        patch.object(loop_agent, "_persist_session"),
+        patch.object(loop_agent, "_save_trajectory"),
+        patch.object(loop_agent, "_cleanup_task_resources"),
+        patch.object(loop_agent, "_fire_tool_gen_event_aborted") as abandoned,
+        patch("run_agent.handle_function_call") as execute,
+    ):
+        result = loop_agent.run_conversation("Check the output")
+
+    assert len(consumed) == 16
+    stream.close.assert_called_once()
+    client.chat.completions.create.assert_called_once()
+    execute.assert_not_called()
+    if with_tool:
+        abandoned.assert_called_once_with("call_1")
+    assert result["completed"] is False
+    assert "repetition" in result["error"]
+    assert all(" " * 1024 not in str(message) for message in result["messages"])
+
+
+def test_stream_keeps_independent_short_repeats_in_reasoning_and_content(loop_agent):
+    chunks = []
+    for _ in range(10):
+        chunk = _make_stream_chunk(content="word " * 200)
+        chunk.choices[0].delta.reasoning_content = "idea " * 200
+        chunks.append(chunk)
+    chunks.append(_make_stream_chunk(finish_reason="stop"))
+    client = MagicMock()
+    client.chat.completions.create.return_value = iter(chunks)
+    with (
+        patch.object(loop_agent, "_create_request_openai_client", return_value=client),
+        patch.object(loop_agent, "_close_request_openai_client"),
+    ):
+        response = loop_agent._interruptible_streaming_api_call({})
+
+    assert response.choices[0].finish_reason == "stop"
+    assert response.choices[0].message.content == "word " * 2000
+    assert response.choices[0].message.reasoning_content == "idea " * 2000
