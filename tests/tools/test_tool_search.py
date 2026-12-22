@@ -129,65 +129,101 @@ class TestClassification:
 
 
 # ---------------------------------------------------------------------------
-# Omnio product tools — always loaded, never behind the bridge
+# Profile tool visibility
 # ---------------------------------------------------------------------------
 
 
-class TestOmnioAlwaysLoad:
-    """Omnio's own plugin tools are named in the agent's operating docs and
-    skills; a deferred one makes the model substitute a weaker built-in."""
-
-    OMNIO_TOOLS = [
-        "web_read", "web_map", "request_user_input",
-        "render_component", "store-credential", "emit_client_event",
-        "search_conversations", "read_conversation",
-        "list_conversation_files", "import_conversation_files",
-    ]
-
-    @staticmethod
-    def _register(name, toolset):
+class TestAlwaysLoad:
+    @pytest.fixture
+    def surface(self, monkeypatch):
         from tools.registry import registry
+        from tools import tool_search
 
-        def _handler(args, task_id=None, **kw):
-            return json.dumps({"ok": True, "tool": name})
-
-        registry.register(
-            name=name,
-            handler=_handler,
-            schema=_td(name, f"desc for {name}")["function"],
-            toolset=toolset,
-        )
-
-    def test_omnio_tools_never_defer(self):
-        from tools.tool_search import is_deferrable_tool_name
-        for name in self.OMNIO_TOOLS:
-            # Registered as ordinary plugin tools — without the always-load
-            # set they would classify as deferrable.
-            self._register(name, "omnio")
-            assert not is_deferrable_tool_name(name), (
-                f"Omnio product tool '{name}' must NEVER be deferrable"
+        # Use the normal registry while keeping unrelated tests isolated.
+        names = ["utility", "utility_quiet", "unlisted", "mcp_example_list"]
+        for name in names:
+            registry.register(
+                name=name,
+                handler=lambda args, **kw: "{}",
+                schema=_td(name)["function"],
+                toolset="mcp-example" if name.startswith("mcp_") else "local-plugin",
             )
+        config = tool_search.ToolSearchConfig.from_raw({
+            "enabled": "on",
+            "listing": "off",
+            "always_load": ["utility", "utility_quiet", "mcp_example_list", "not_installed"],
+        })
+        monkeypatch.setattr(tool_search, "load_config", lambda: config)
+        try:
+            yield [_td(name) for name in names]
+        finally:
+            for name in names:
+                registry.deregister(name)
 
-    def test_omnio_tools_stay_visible_in_classify(self):
-        from tools.tool_search import classify_tools
-        for name in self.OMNIO_TOOLS:
-            self._register(name, "omnio")
-        defs = [_td(n, f"desc for {n}") for n in self.OMNIO_TOOLS]
-        visible, deferrable = classify_tools(defs)
-        assert {(td["function"]["name"]) for td in visible} == set(self.OMNIO_TOOLS)
-        assert deferrable == []
+    @pytest.mark.parametrize("value", [None, True, 3, "utility", {"utility": True}, [None, 42, "  "]])
+    def test_invalid_lists_have_no_effect(self, value):
+        from tools.tool_search import ToolSearchConfig
 
-    def test_other_plugin_and_mcp_tools_still_defer(self):
-        """The always-load set is a named allowlist, not a blanket opt-out."""
-        from tools.tool_search import classify_tools, is_deferrable_tool_name
-        self._register("omnio_unlisted_helper", "omnio")
-        self._register("mcp_omnio_ctl_list", "mcp-omnio-ctl")
-        for name in ("omnio_unlisted_helper", "mcp_omnio_ctl_list"):
-            assert is_deferrable_tool_name(name)
-        defs = [_td("omnio_unlisted_helper"), _td("mcp_omnio_ctl_list")]
-        visible, deferrable = classify_tools(defs)
-        assert visible == []
-        assert len(deferrable) == 2
+        assert ToolSearchConfig.from_raw({"always_load": value}).always_load == frozenset()
+
+    def test_plain_names_are_normalized(self):
+        from tools.tool_search import ToolSearchConfig
+
+        raw = {"always_load": [" utility ", "utility", "other", {}, 5]}
+        assert ToolSearchConfig.from_raw(raw).always_load == {"utility", "other"}
+
+    def test_visible_names_never_add_a_tool_or_expand_a_session(self, surface):
+        from tools import tool_search as ts
+
+        for selected in (surface, surface[1:], surface[2:], []):
+            result = ts.assemble_tool_defs(selected)
+            visible = [td for td in result.tool_defs if td["function"]["name"] not in ts.BRIDGE_TOOL_NAMES]
+            assert visible == [td for td in selected if td in surface[:2]]
+        assert ts.scoped_deferrable_names(surface) == {"unlisted", "mcp_example_list"}
+        assert ts.scoped_deferrable_names(surface[:2]) == frozenset()
+
+    def test_explicit_config_wins_over_the_default_profile(self, surface):
+        from tools import tool_search as ts
+
+        config = ts.ToolSearchConfig.from_raw({"enabled": "on", "always_load": ["unlisted"]})
+        result = ts.assemble_tool_defs(surface, config=config)
+        assert [td for td in result.tool_defs if td["function"]["name"] not in ts.BRIDGE_TOOL_NAMES] == [surface[2]]
+        catalog = json.loads(ts.dispatch_tool_search({"query": "utility"}, current_tool_defs=surface, config=config))
+        assert catalog["total_available"] == 3
+        assert {hit["name"] for hit in catalog["matches"]} >= {"utility", "utility_quiet"}
+
+    def test_bridge_routes_agree_about_visibility(self, surface):
+        from tools import tool_search as ts
+
+        search = json.loads(ts.dispatch_tool_search({"query": "utility"}, current_tool_defs=surface))
+        assert search["total_available"] == 2
+        for td in surface:
+            name = td["function"]["name"]
+            described = json.loads(ts.dispatch_tool_describe({"name": name}, current_tool_defs=surface))
+            resolved, _, error = ts.resolve_underlying_call({"name": name})
+            if name in {"utility", "utility_quiet"}:
+                assert "error" in described and resolved is None and error
+                assert not ts.is_deferrable_tool_name(name)
+            else:
+                assert described["name"] == resolved == name
+                assert error is None and ts.is_deferrable_tool_name(name)
+
+    def test_default_profile_keeps_plugins_deferred(self, surface, monkeypatch):
+        from tools import tool_search as ts
+
+        monkeypatch.setattr(ts, "load_config", lambda: ts.ToolSearchConfig.from_raw(None))
+        assert ts.classify_tools(surface) == ([], surface)
+
+    def test_fetch_configuration_once_per_catalog(self, surface, monkeypatch):
+        from tools import tool_search as ts
+
+        calls = []
+        cfg = ts.load_config()
+        monkeypatch.setattr(ts, "load_config", lambda: calls.append(1) or cfg)
+        ts.classify_tools(surface)
+        ts.scoped_deferrable_names(surface)
+        ts.dispatch_tool_describe({"name": "unlisted"}, current_tool_defs=surface)
+        assert len(calls) == 3
 
 
 # ---------------------------------------------------------------------------

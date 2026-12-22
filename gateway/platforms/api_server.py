@@ -146,39 +146,28 @@ _OMNIO_MEMORY_UPDATED_TIMEOUT_SECONDS = 5.0
 # budget covers uploads, not just the path scan.
 _OMNIO_TURN_FINALIZE_TIMEOUT_DEFAULT_SECONDS = 30.0
 _OMNIO_QUIESCENCE_OBJECT = "hermes.gateway.quiescence"
-_OMNIO_COMPLETE_BRAND_SETUP_TOOL = "mcp__omnia__complete_brand_setup"
+# Unbound callers have no way to supply their result contract.
+_UNBOUND_MCP_PROGRESS = {"mcp__omnia__complete_brand_setup": "data"}
+_MCP_PROGRESS_NAME = re.compile(r"mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_-]{1,128}")
+_MCP_PROGRESS_FIELD = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 _MANAGED_EXECUTION_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def _complete_brand_setup_succeeded(function_result: Any) -> bool:
-    """Project only the exact Omnia MCP success envelope; unknown is failure.
-
-    Hermes' MCP bridge wraps Omnia's single text block as ``{"result": text}``,
-    and ``complete_brand_setup`` returns that text as ``{"data": ...}``. MCP
-    errors use the separate ``{"error": ...}`` envelope. No result or error
-    content is copied into the client-visible progress event.
-    """
+def _mcp_object_receipt(function_result: Any, field: str) -> bool:
+    """Check a single MCP text result without projecting any of its content."""
     if not isinstance(function_result, str):
         return False
-    source = function_result.lstrip()
     try:
-        envelope, end = json.JSONDecoder().raw_decode(source)
-    except (TypeError, ValueError):
-        return False
-    if source[end:].strip() or not isinstance(envelope, dict):
-        return False
-    if set(envelope) != {"result"} or not isinstance(envelope["result"], str):
-        return False
-    try:
+        envelope = json.loads(function_result)
+        if not isinstance(envelope, dict) or set(envelope) != {"result"}:
+            return False
+        if not isinstance(envelope["result"], str):
+            return False
         result = json.loads(envelope["result"])
-    except (TypeError, ValueError):
+    except (ValueError, RecursionError):
         return False
-    return (
-        isinstance(result, dict)
-        and set(result) == {"data"}
-        and isinstance(result["data"], dict)
-    )
+    return isinstance(result, dict) and set(result) == {field} and isinstance(result[field], dict)
 
 
 # 3: continuations carry durable application notes after their closing results.
@@ -1362,6 +1351,33 @@ def _redact_api_error_text(value: Any, *, limit: int | None = None) -> str:
     return redacted
 
 
+_RUN_BINDING_CONTEXT_MAX_CHARS = 32768
+_RUN_TOOLSET_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _run_binding_context(binding: Any) -> Optional[str]:
+    """The prepared context of a ``run_binding`` v2 object, or None if invalid."""
+    if not isinstance(binding, dict) or set(binding) - {"context", "mcp_progress", "disabled_toolsets"}:
+        return None
+    disabled = binding.get("disabled_toolsets", [])
+    if not isinstance(disabled, list) or len(disabled) > 32:
+        return None
+    if not all(isinstance(name, str) and _RUN_TOOLSET_NAME.fullmatch(name) for name in disabled):
+        return None
+    progress = binding.get("mcp_progress", {})
+    if not isinstance(progress, dict) or len(progress) > 16:
+        return None
+    for name, field in progress.items():
+        if not isinstance(name, str) or not _MCP_PROGRESS_NAME.fullmatch(name):
+            return None
+        if not isinstance(field, str) or not _MCP_PROGRESS_FIELD.fullmatch(field):
+            return None
+    context = binding.get("context", "")
+    if not isinstance(context, str) or len(context) > _RUN_BINDING_CONTEXT_MAX_CHARS:
+        return None
+    return context
+
+
 def _openai_error(message: str, err_type: str = "invalid_request_error", param: str = None, code: str = None) -> Dict[str, Any]:
     """OpenAI-style error envelope."""
     return {
@@ -1748,6 +1764,8 @@ class APIServerAdapter(BasePlatformAdapter):
     # should complete the interrupted work rather than acknowledge (#57056).
     interactive_resume: bool = False
 
+    requires_run_binding = False
+
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
@@ -1916,6 +1934,9 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception:
             return 0
 
+    def _quiescence_run_tasks(self):
+        return self._active_run_tasks.values()
+
     def quiescence_agent_work_count(self) -> int:
         """Return API work or raise if accounting state is unavailable.
 
@@ -1928,7 +1949,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return (
             int(getattr(self, "_pending_agent_requests", 0))
             + int(self._inflight_agent_runs)
-            + sum(not task.done() for task in self._active_run_tasks.values())
+            + sum(not task.done() for task in self._quiescence_run_tasks())
             + sum(not task.done() for task in self._background_agent_tasks)
             + detached
         )
@@ -2454,6 +2475,17 @@ class APIServerAdapter(BasePlatformAdapter):
             f"{session_id}"
         )
 
+    def _foreign_run(self, run_id: str) -> bool:
+        """Block a live lookup across profiles. Cold reads use the scoped store."""
+        profile = self._effective_request_profile()
+        if profile is None:
+            return False
+        status = self._run_statuses.get(run_id)
+        if status is not None:
+            return status.get("owner_profile") != profile
+        log = self._turn_event_logs.get_log(run_id)
+        return log is not None and log.owner_profile != profile
+
     def _make_profile_prefix_middleware(self):
         """Reject unknown /p/<profile>/ prefixes and scope the request home."""
 
@@ -2467,7 +2499,16 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
             token = _api_request_profile.set(profile)
             try:
-                with self._profile_scope(profile):
+                run_id = request.match_info.get("run_id")
+                if run_id and self._foreign_run(run_id):
+                    auth_err = self._check_auth(request)
+                    if auth_err is not None:
+                        return auth_err
+                    return web.json_response(
+                        _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                        status=404,
+                    )
+                with self._profile_scope(self._effective_request_profile()):
                     return await handler(request)
             finally:
                 _api_request_profile.reset(token)
@@ -3403,15 +3444,12 @@ class APIServerAdapter(BasePlatformAdapter):
             else GatewayRunner._load_fallback_model()
         )
 
-        # ``start_gateway`` no longer waits for MCP discovery before serving, and
-        # the agent below snapshots the tool registry once, for its whole life.
-        # This is where that snapshot happens for every OpenAI-compatible request
-        # — the busiest agent-build path in the gateway — so the wait belongs
-        # here. Safe to block: ``_run_agent`` dispatches its ``_run`` closure
-        # through ``run_in_executor``, so this is a worker thread, not the loop.
-        from hermes_cli.mcp_startup import ensure_mcp_discovery_complete
+        # A run worker resolves tools from its private catalog. A general
+        # listener needs process-wide discovery to finish before snapshotting.
+        if not self.requires_run_binding:
+            from hermes_cli.mcp_startup import ensure_mcp_discovery_complete
 
-        ensure_mcp_discovery_complete()
+            ensure_mcp_discovery_complete()
 
         agent_kwargs = {
             "model": model,
@@ -3449,6 +3487,14 @@ class APIServerAdapter(BasePlatformAdapter):
             "gateway_session_key": gateway_session_key,
             "prefill_messages": prefill_messages,
         }
+
+        from tools.private_run import bound_targeting
+
+        if bound_targeting():
+            # The binding's context replaces the profile's memory, memory
+            # provider and working-directory context files.
+            agent_kwargs["skip_memory"] = True
+            agent_kwargs["skip_context_files"] = True
 
         agent = AIAgent(**agent_kwargs)
         agent._gateway_response_format = response_format
@@ -3773,7 +3819,14 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
-        return web.json_response({
+        return web.json_response(self._capabilities())
+
+    def _capabilities(self) -> dict:
+        profile = self._effective_request_profile()
+        scoped_features = (
+            {"run_profile": {"apiVersion": 1, "name": profile}} if profile else {}
+        )
+        return {
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
             "model": self._model_name,
@@ -3795,6 +3848,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 ),
             },
             "features": {
+                **scoped_features,
                 "chat_completions": True,
                 "chat_completions_streaming": True,
                 "responses_api": True,
@@ -3830,6 +3884,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 # Steers may carry app facts that wait for the next tool batch.
                 "run_steer_context_notes": {"apiVersion": 1},
                 "private_run_context": {"apiVersion": 1},
+                # A trusted orchestrator owns per-run context and targeting.
+                "run_binding": {
+                    "apiVersion": 2,
+                    "contextMaxChars": _RUN_BINDING_CONTEXT_MAX_CHARS,
+                    "referenceHeader": "X-Hermes-Run-Reference",
+                },
                 # Steers may carry a caller id: a repeated id is not delivered
                 # twice, and GET /v1/runs/{run_id}/steers/{steer_id} answers
                 # whether the run accepted it, across gateway restarts.
@@ -3921,7 +3981,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "path": "/v1/skills/reload",
                 },
             },
-        })
+        }
 
     async def _handle_skills(self, request: "web.Request") -> "web.Response":
         """GET /v1/skills — list installed skills visible to the API-server agent.
@@ -8520,13 +8580,32 @@ class APIServerAdapter(BasePlatformAdapter):
         reference = request.headers.get(REFERENCE_HEADER)
         private_run = None
         run_prompt = body.get("run_prompt")
-        if reference is not None or run_prompt is not None:
+        binding = "run_binding" in body
+        if self.requires_run_binding and (
+            not binding
+            or body.get("turn_id") is None
+            or body.get("session_id") is None
+            or "previous_response_id" in body
+        ):
+            return web.json_response(
+                _openai_error("A worker requires a bound run with its own turn and session"),
+                status=400,
+            )
+        if reference is not None or run_prompt is not None or binding:
             if not self._api_key or self._check_auth(request) is not None:
                 return web.json_response(_openai_error("Run context requires authentication"), status=401)
-            if run_prompt is not None and (not isinstance(run_prompt, str) or len(run_prompt) > 4096):
+            if binding:
+                if run_prompt is not None:
+                    return web.json_response(
+                        _openai_error("run_prompt cannot be combined with run_binding"), status=400,
+                    )
+                run_prompt = _run_binding_context(body["run_binding"])
+                if run_prompt is None:
+                    return web.json_response(_openai_error("Invalid run binding"), status=400)
+            elif run_prompt is not None and (not isinstance(run_prompt, str) or len(run_prompt) > 4096):
                 return web.json_response(_openai_error("Invalid run prompt"), status=400)
             try:
-                private_run = PrivateRun(reference or "")
+                private_run = PrivateRun(reference or "", owns_targeting=binding)
             except ValueError:
                 return web.json_response(_openai_error("Invalid run reference"), status=400)
 
@@ -8631,11 +8710,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
         interaction_forbidden = interaction_policy == INTERACTION_POLICY_FORBID
-        unattended_disabled_toolsets = (
-            [*UNATTENDED_DISABLED_TOOLSETS, "omnio-interaction"]
-            if interaction_forbidden
-            else None
-        )
+        # A caller owning its instructions also owns plugin tool selection.
+        # Native wait surfaces stay unavailable regardless of that selection.
+        if binding:
+            if interaction_forbidden and "disabled_toolsets" not in body["run_binding"]:
+                return web.json_response(
+                    _openai_error("A noninteractive binding requires explicit tool exclusions"),
+                    status=400,
+                )
+            exclusions = body["run_binding"].get("disabled_toolsets", [])
+        else:
+            exclusions = ["omnio-interaction"] if interaction_forbidden else []
+        native = UNATTENDED_DISABLED_TOOLSETS if interaction_forbidden else ()
+        disabled_toolsets = list(dict.fromkeys((*native, *exclusions))) or None
         previous_response_id = body.get("previous_response_id")
         explicit_session_id = body.get("session_id")
         conversation_id = body.get("conversation_id")
@@ -8833,7 +8920,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             {"role": msg["role"], "content": str(content)}
                         )
 
-        if interaction_forbidden:
+        if interaction_forbidden and not binding:
             instructions = with_unattended_guidance(instructions)
 
         session_id = explicit_session_id or stored_session_id
@@ -9034,6 +9121,7 @@ class APIServerAdapter(BasePlatformAdapter):
         annotation_tasks: List["asyncio.Task[None]"] = []
         strip_tool_separator_on_next_message = False
         started_tool_calls: Dict[str, tuple[str, Dict[str, Any]]] = {}
+        mcp_progress = body["run_binding"].get("mcp_progress", {}) if binding else _UNBOUND_MCP_PROGRESS
         semantic_tool_calls: Dict[str, str] = {}
         ended_tool_calls: set[str] = set()
         early_generating_tool_call_ids: set[str] = set()
@@ -9197,13 +9285,8 @@ class APIServerAdapter(BasePlatformAdapter):
             except RuntimeError:
                 pass
 
-        def _start_complete_brand_setup_progress(
-            tool_call_id: str, tool_name: str
-        ) -> None:
-            if (
-                tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL
-                and tool_call_id not in semantic_tool_calls
-            ):
+        def _start_mcp_progress(tool_call_id: str, tool_name: str) -> None:
+            if tool_name in mcp_progress and tool_call_id not in semantic_tool_calls:
                 semantic_tool_calls[tool_call_id] = tool_name
                 emitter.semantic_tool_start(tool_call_id, tool_name)
 
@@ -9222,12 +9305,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 # while the provider streamed this call's name.  Execution is
                 # still responsible for the (allowlisted) argument projection,
                 # but it must not mint a second item or another boundary.
+                if tool_call_id in ended_tool_calls:
+                    return
+                # Both direct and unwrapped starts prove the streamed call
+                # executed, including a retry with a deterministic call ID.
+                abandoned_pending_tool_call_ids.discard(tool_call_id)
+                early_generating_tool_call_ids.discard(tool_call_id)
                 if existing[0] == tool_name:
-                    # A retry can reuse a deterministic provider call ID.
-                    # Its earlier attempt was only *tentatively* abandoned;
-                    # this execution proves the in-progress item is real.
-                    abandoned_pending_tool_call_ids.discard(tool_call_id)
-                    early_generating_tool_call_ids.discard(tool_call_id)
                     emitter.function_call_arguments(
                         tool_call_id, tool_name,
                         copy.deepcopy(function_args)
@@ -9235,8 +9319,8 @@ class APIServerAdapter(BasePlatformAdapter):
                         else {},
                         project=executes,
                     )
-                    _start_complete_brand_setup_progress(tool_call_id, tool_name)
-                elif semantic_tool_calls.get(tool_call_id) != tool_name:
+                    _start_mcp_progress(tool_call_id, tool_name)
+                elif tool_call_id not in semantic_tool_calls:
                     # Tool Search keeps the provider-authored ``tool_call``
                     # item intact for Responses replay, while execution and
                     # hooks see the unwrapped tool. Publish that authoritative
@@ -9255,7 +9339,7 @@ class APIServerAdapter(BasePlatformAdapter):
             emitter.function_call_arguments(
                 tool_call_id, tool_name, args_copy, project=executes
             )
-            _start_complete_brand_setup_progress(tool_call_id, tool_name)
+            _start_mcp_progress(tool_call_id, tool_name)
 
         def _emit_tool_generation_start(
             tool_call_id: str, tool_name: str
@@ -9352,9 +9436,9 @@ class APIServerAdapter(BasePlatformAdapter):
             if tool_call_id in semantic_tool_calls:
                 semantic_tool_name = semantic_tool_calls.pop(tool_call_id)
                 projected_success = None
-                if semantic_tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL:
+                if semantic_tool_name in mcp_progress:
                     # A call closed without a result is not confirmed successful.
-                    projected_success = success if isinstance(success, bool) else False
+                    projected_success = semantic_tool_name == tool_name and success is True
                 emitter.semantic_tool_done(
                     tool_call_id,
                     success=projected_success,
@@ -9373,8 +9457,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 parsed_result = json.loads(function_result or "{}")
             except Exception:
                 parsed_result = {}
-            if normalized_tool_name == _OMNIO_COMPLETE_BRAND_SETUP_TOOL:
-                projected_success = _complete_brand_setup_succeeded(function_result)
+            if normalized_tool_name in mcp_progress:
+                projected_success = _mcp_object_receipt(function_result, mcp_progress[normalized_tool_name])
             if normalized_tool_name == "todo":
                 raw_todos = (
                     parsed_result.get("todos")
@@ -9530,7 +9614,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             model_options=agent_overrides.get("model_options"),
                             route=route,
                             response_format=response_format,
-                            disabled_toolsets=unattended_disabled_toolsets,
+                            disabled_toolsets=disabled_toolsets,
                         )
 
                 agent = await self._run_in_executor_tracked(_build_agent)
@@ -10725,7 +10809,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 # both are known.
                 for run_id in list(self._active_run_agents):
                     run_session = self._run_statuses.get(run_id, {}).get("session_id")
-                    if run_session != session_key:
+                    if run_session != session_key or self._foreign_run(run_id):
                         continue
                     if resolve_user_input(run_id, response, tool_call_id):
                         resolved = True
@@ -10856,14 +10940,13 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
-        loop = asyncio.get_running_loop()
         if self._skills_reload_lock is None:
             self._skills_reload_lock = asyncio.Lock()
         try:
             from agent.skill_commands import reload_skills
 
             async with self._skills_reload_lock:
-                diff = await loop.run_in_executor(None, reload_skills)
+                diff = await asyncio.to_thread(reload_skills)
         except Exception as exc:
             logger.exception("[api_server] skills reload failed")
             return web.json_response(_openai_error(str(exc)), status=500)

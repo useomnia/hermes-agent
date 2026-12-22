@@ -55,6 +55,15 @@ from hermes_constants import get_hermes_home
 from utils import is_truthy_value
 
 
+def session_prompt_snapshot(agent: Any, prompt: Optional[str]) -> Optional[str]:
+    """Only session-owned prompts may cross a run boundary.
+
+    A bound execution builds from its own inputs. Writing NULL also invalidates
+    any earlier profile snapshot so the next unbound call refreshes it.
+    """
+    return None if getattr(agent, "_run_bound", False) is True else prompt
+
+
 def _ra():
     """Lazy reference to the ``run_agent`` module.
 

@@ -219,7 +219,7 @@ def connectors(monkeypatch):
         thread = threading.Thread(target=lambda: http_server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
 
-        def start(*, timeout=2, legacy=False, private=False):
+        def start(*, timeout=2, legacy=False, private=False, relay=False):
             server_state.legacy = legacy
             path = "/api/agents/omnio/connectors-mcp/brand" if legacy else V2_PATH
             config = {
@@ -234,6 +234,8 @@ def connectors(monkeypatch):
             }
             if not legacy:
                 config.update(approvals="server", protocol="stateless")
+            if relay:
+                config.update(tool_relay=1, server_ui=True)
             if private:
                 config["private_run_context"] = True
                 monkeypatch.setattr(mcp_tool, "_load_mcp_config", lambda: {"connectors": config})
@@ -294,7 +296,8 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
     start()
     with ThreadPoolExecutor(max_workers=1) as workers:
         call = workers.submit(_invoke)
-        approval = events.get(timeout=3)["interaction"]["approval"]
+        event = events.get(timeout=3)
+        approval = event["interaction"]["approval"]
         assert approval == {
             "tool": WRITE_TOOL,
             "tool_call_id": "write-call",
@@ -309,6 +312,7 @@ def test_approval_round_retries_the_same_call(connectors, scope, action, expecte
         assert _record_and_reply(state, scope)
         assert call.result(timeout=3) == expected
 
+    assert event["pending_call"] == {"tool": WRITE_TOOL, "arguments": ARGS}
     (first_path, first), (retry_path, retry) = state.calls
     assert first_path == retry_path == V2_PATH
     assert first["arguments"] == retry["arguments"] == ARGS
@@ -1464,3 +1468,168 @@ def test_private_approved_write_recovers_with_the_same_call_id(connectors, dropp
         assert result["outcome_uncertain"] is True
     else:
         assert result == {"result": "ran"}
+
+
+def _relay_prompt(call_id="write-call", choices=None):
+    form = _challenge(call_id)
+    request = form["inputRequests"].pop("omnia_approval")
+    request["params"]["_meta"] = {"tool/interaction": {
+        "callId": call_id,
+        "choices": choices if choices is not None else [
+            {"value": "once", "label": "Just this action"},
+            {"value": "deny", "label": "Do not send"},
+        ],
+    }}
+    form["inputRequests"]["decision"] = request
+    return form
+
+
+@pytest.mark.parametrize(("suggestion", "saved"), [("deny", "once"), ("once", "deny")])
+def test_bound_relay_renders_supplied_labels_and_finishes_from_saved_choice(connectors, suggestion, saved):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True, relay=True)
+    state.response = _relay_prompt()
+    run = PrivateRun("private-ref", owns_targeting=True)
+    with bind_run(run), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        event = events.get(timeout=3)
+        item = event["interaction"]
+        assert item["approval"]["approval_id"] == APPROVAL_ID
+        assert item["approval"]["option_scopes"] == ["once", "deny"]
+        assert item["options"] == ["Just this action", "Do not send"]
+        assert not _reply("always")
+        assert not _reply("session")
+        allowed = saved == "once"
+        state.response = _tool_result("ran" if allowed else "declined", error=not allowed)
+        state.response["_meta"] = {"tool/interaction": {
+            "state": APPROVAL_ID,
+            "outcome": "allowed" if allowed else "denied",
+            "scope": "once" if allowed else None,
+        }}
+        assert _reply(suggestion)
+        expected = {"result": "ran"} if allowed else {"error": "declined"}
+        assert call.result(timeout=3) == expected
+        assert events.get(timeout=1)["interaction"]["answered"] == saved
+    assert "pending_call" not in event
+    assert len(state.calls) == 2
+    for _, params in state.calls:
+        assert params["arguments"] == ARGS
+        assert params["_meta"]["tool/interaction"] == {"version": 1, "callId": "write-call"}
+        assert not any(key.startswith("omnia/") for key in params["_meta"])
+    assert state.calls[1][1]["requestState"] == APPROVAL_ID
+    assert state.calls[1][1]["inputResponses"] == {
+        "decision": {"action": "accept" if suggestion == "once" else "decline"},
+    }
+    assert {ref for _, ref in state.run_headers} == {"private-ref"}
+    assert "private-ref" not in repr(state.calls)
+
+
+@pytest.mark.parametrize("relay", [True, False])
+def test_bound_origin_only_comes_from_relay(connectors, relay):
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _events = connectors
+    start(private=True, relay=relay)
+    state.response = _tool_result("ran")
+    with bind_run(PrivateRun("private-ref", owns_targeting=True)):
+        assert _invoke() == {"result": "ran"}
+    meta = state.calls[0][1]["_meta"]
+    assert "omnia/originConversationId" not in meta and "omnia/originTurnId" not in meta
+    assert ("tool/interaction" in meta) == relay
+    assert ("omnia/toolCallId" in meta) != relay
+
+
+def test_relay_requires_a_bound_run(connectors):
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _events = connectors
+    start(private=True, relay=True)
+    state.response = _tool_result("ran")
+    with bind_run(PrivateRun("private-ref")):
+        assert _invoke() == {"result": "ran"}
+    meta = state.calls[0][1]["_meta"]
+    assert meta["omnia/originTurnId"] == "turn"
+    assert meta["omnia/originConversationId"] == SESSION
+    assert "tool/interaction" not in meta
+
+
+@pytest.mark.parametrize("choices", [
+    [], "once", [None], [{"label": "", "value": "deny"}],
+    [{"value": "once", "label": "Run"}],
+    [{"value": "deny", "label": "No"}] * 2,
+    [{"value": "session", "label": "All"}, {"value": "deny", "label": "Stop"}],
+])
+def test_bound_relay_rejects_malformed_choices(connectors, choices):
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, events = connectors
+    start(private=True, relay=True)
+    state.response = _relay_prompt(choices=choices)
+    with bind_run(PrivateRun("private-ref", owns_targeting=True)):
+        assert "error" in _invoke()
+    assert len(state.calls) == 1
+    assert events.empty()
+
+
+def test_bound_relay_preserves_uncertainty_without_an_english_error_match(connectors):
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _events = connectors
+    start(private=True, relay=True)
+    state.response = {**_tool_result("No se pudo confirmar", error=True),
+                      "_meta": {"tool/interaction": {"uncertain": True}}}
+    with bind_run(PrivateRun("private-ref", owns_targeting=True)):
+        assert _invoke()["outcome_uncertain"] is True
+    assert len(state.calls) == 1
+
+
+def test_bound_relay_only_forwards_negotiated_card(connectors):
+    from tools.mcp_server_ui import server_ui_scope
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, _events = connectors
+    start(private=True, relay=True)
+    card = {"version": 1, "kind": "merchant", "payload": {"name": "my shop"}}
+    state.response = {**_tool_result("ran"), "_meta": {
+        "tool/card": card, "omnia/card": {**card, "kind": "wrong"},
+    }}
+    publish = MagicMock()
+    with bind_run(PrivateRun("private-ref", owns_targeting=True)), server_ui_scope(publish):
+        assert _invoke() == {"result": "ran"}
+    publish.assert_called_once_with("write-call", card)
+    assert state.calls[0][1]["_meta"]["tool/interaction"]["cardVersion"] == 1
+
+
+@pytest.mark.parametrize("reply", [_relay_prompt("other-call"), _challenge("write-call")])
+def test_bound_relay_never_shows_an_unbound_or_foreign_challenge(connectors, reply):
+    from tools.private_run import PrivateRun, bind_run
+
+    state, start, events = connectors
+    start(private=True, relay=True)
+    state.response = reply
+    with bind_run(PrivateRun("private-ref", owns_targeting=True)):
+        assert "error" in _invoke()
+    assert len(state.calls) == 1
+    assert events.empty()
+
+
+def test_bound_relay_cannot_replace_the_pending_question_on_reconciliation(connectors):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    state, start, events = connectors
+    start(private=True, relay=True)
+    state.response = _relay_prompt()
+    run = PrivateRun("private-ref", owns_targeting=True)
+    with bind_run(run), ThreadPoolExecutor(max_workers=1) as workers:
+        call = workers.submit(propagate_origin_context_to_thread(_invoke))
+        assert events.get(timeout=3)["interaction"]["approval"]["approval_id"] == APPROVAL_ID
+        state.response = _relay_prompt(choices=[{"value": "deny", "label": "No"}])
+        assert _reply("once")
+        assert "changed its pending" in call.result(timeout=3)["error"]
+    assert len(state.calls) == 2
+    assert "approval" not in events.get(timeout=1)["interaction"]
+    assert events.empty()

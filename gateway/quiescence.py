@@ -164,7 +164,8 @@ def collect_writer_work_snapshot(
     try:
         from tools.async_delegation import quiescence_work_count
 
-        async_count = _nonnegative_count(quiescence_work_count())
+        counter = getattr(api_owner, "quiescence_delegation_count", None)
+        async_count = _nonnegative_count(counter() if callable(counter) else quiescence_work_count())
         counts["background_agent_tasks"] += async_count
         # Keep the more precise name available to callers without adding it to
         # total a second time. This makes mixed-version Omnia clients easier to

@@ -607,3 +607,50 @@ def test_browser_python_aliases_require_terminal(monkeypatch, terminal_enabled):
     )
     actual = {item["function"]["name"] for item in resolved}
     assert actual == (names if terminal_enabled else set())
+
+
+@pytest.mark.parametrize("terminal", ["disabled", "unavailable", "ready"])
+def test_managed_browser_tools_follow_effective_terminal_access(monkeypatch, terminal):
+    import model_tools
+    from tools import code_execution_tool
+    from tools.registry import ToolRegistry
+
+    tools = ToolRegistry()
+    names = {
+        "browser_snapshot": "browser",
+        "browser_exec": "browser-use",
+        "browser_exec_quiet": "browser-use",
+        "quiet_page_script": "browser-use",
+        "browser_exec_legacy": "browser",
+        "execute_code": "code_execution",
+    }
+    if terminal != "disabled":
+        names["terminal"] = "terminal"
+    for name, toolset in names.items():
+        tools.register(
+            name=name,
+            toolset=toolset,
+            schema={"name": name, "description": "", "parameters": {"type": "object"}},
+            handler=lambda *_: "",
+            check_fn=(lambda: False) if name == "terminal" and terminal == "unavailable" else None,
+        )
+    monkeypatch.setattr(model_tools, "registry", tools)
+    monkeypatch.setattr(model_tools, "validate_toolset", lambda name: True)
+    monkeypatch.setattr(model_tools, "resolve_toolset", lambda name: set(names))
+    monkeypatch.setattr(model_tools, "_last_resolved_tool_names", [])
+    nested = []
+
+    def sandbox_tools(available, *, fallback_to_core):
+        assert not fallback_to_core
+        nested.extend(available)
+        return []
+
+    monkeypatch.setattr(code_execution_tool, "_resolve_sandbox_tools", sandbox_tools)
+    definitions = model_tools._compute_tool_definitions(
+        enabled_toolsets=["browser"], quiet_mode=True, skip_tool_search_assembly=True,
+    )
+    visible = {item["function"]["name"] for item in definitions}
+    expected = set(names) if terminal == "ready" else {"browser_snapshot", "execute_code"}
+    assert visible == expected
+    assert set(nested) == expected
+    assert set(model_tools._last_resolved_tool_names) == expected

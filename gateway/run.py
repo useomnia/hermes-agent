@@ -18438,7 +18438,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return (evt_type, producer_id, started_at)
         return None
 
-    async def _classify_completion_target(self, parent_session_id: str) -> str:
+    async def _classify_completion_target(
+        self, parent_session_id: str, *, profile_store=None,
+    ) -> str:
         """Classify an async-completion delivery target before adapter acceptance.
 
         Returns one of:
@@ -18457,7 +18459,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
           continuation exists). The claim should be released so a later
           consumer can retry; the attempt cap bounds the churn.
         """
-        session_db = getattr(self, "_session_db", None)
+        if profile_store is not None:
+            from hermes_state import AsyncSessionDB
+
+            session_db = AsyncSessionDB(profile_store)
+        else:
+            session_db = getattr(self, "_session_db", None)
         if session_db is None:
             return "retry"
         try:
@@ -18492,7 +18499,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return "deliver"
 
     async def _deliver_completion_notification(
-        self, synth_text: str, evt: dict,
+        self, synth_text: str, evt: dict, *, profile_store=None,
     ) -> Optional[bool]:
         """Deliver once per live gateway, or return False for a retry.
 
@@ -18503,18 +18510,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         guarantee is claimed.
         """
         identity = self._completion_delivery_identity(evt)
+        if profile_store is not None and identity is not None:
+            identity = (identity[0], identity[1], profile_store.db_path)
         durable_claim_id = ""
         durable_delegation_id = ""
+        persisted = False
         if evt.get("type") == "async_delegation":
             durable_delegation_id = str(evt.get("delegation_id") or "")
             if durable_delegation_id:
                 try:
-                    from tools.async_delegation import claim_completion_delivery
+                    from tools.async_delegation import try_claim_completion
 
                     durable_claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
-                    if not claim_completion_delivery(
-                        durable_delegation_id, durable_claim_id,
-                    ):
+                    claim = try_claim_completion(durable_delegation_id, durable_claim_id)
+                    if claim == "busy":
+                        return False
+                    if claim == "closed":
+                        return None
+                    persisted = claim == "claimed"
+                    if not persisted and profile_store is not None:
                         return None
                 except Exception as exc:
                     logger.warning(
@@ -18530,7 +18544,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # would falsely acknowledge the durable row as delivered.
                 # Verify the target here, before acceptance, and give drops an
                 # honest durable disposition.
-                verdict = await self._classify_completion_target(parent_session_id)
+                verdict = await self._classify_completion_target(
+                    parent_session_id, profile_store=profile_store,
+                )
                 if verdict == "terminal":
                     logger.warning(
                         "Async delegation %s targets permanently-gone session %s; "
@@ -18565,21 +18581,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 exc_info=True,
                             )
                     return False
+        accepted = False
         if identity is not None:
             with self._completion_delivery_lock:
-                if (
-                    identity in self._completion_deliveries_inflight
-                    or identity in self._completion_deliveries_delivered
-                ):
+                if identity in self._completion_deliveries_inflight:
+                    return False if persisted else None
+                accepted = identity in self._completion_deliveries_delivered
+                if accepted and not persisted:
                     return None
-                self._completion_deliveries_inflight.add(identity)
+                if not accepted:
+                    self._completion_deliveries_inflight.add(identity)
 
-        accepted = False
         try:
-            injection_result = await self._inject_watch_notification(synth_text, evt)
-            if injection_result is not True:
-                return injection_result
-            accepted = True
+            if not accepted:
+                injection_result = await self._inject_watch_notification(synth_text, evt)
+                if injection_result is not True:
+                    return injection_result
+                accepted = True
 
             if identity is not None:
                 with self._completion_delivery_lock:
@@ -18598,14 +18616,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 try:
                     from tools.async_delegation import complete_completion_delivery
 
-                    complete_completion_delivery(
+                    written = complete_completion_delivery(
                         durable_delegation_id, durable_claim_id,
                     )
+                    return written or not persisted
                 except Exception as exc:
                     logger.warning(
                         "Could not acknowledge durable async completion %s: %s",
                         durable_delegation_id, exc,
                     )
+                    return not persisted
             return True
         finally:
             if identity is not None and not accepted:
@@ -18642,7 +18662,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if parsed.get("thread_id"):
             evt["thread_id"] = parsed["thread_id"]
 
-    async def _async_delegation_watcher(self, interval: float = 2.0) -> None:
+    async def _async_delegation_watcher(
+        self, interval: float = 2.0, *, profiles=None,
+    ) -> None:
         """Drain async-delegation completions and inject them as new turns.
 
         Background subagents (``delegate_task(background=true)``) run on the
@@ -18658,7 +18680,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """
         await asyncio.sleep(3)  # let platforms finish connecting
         from tools.process_registry import process_registry as _pr
-        _pr.restore_completions()
+        if profiles is None:
+            _pr.restore_completions()
+            deliver = self._deliver_completion_notification
+        else:
+            await asyncio.to_thread(profiles.restore_profile_completions, _pr.completion_queue)
+            deliver = profiles.deliver_profile_completion
         while self._running:
             try:
                 # Peek the queue for async-delegation events. We must NOT
@@ -18683,7 +18710,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if not synth_text:
                         continue
                     try:
-                        delivered = await self._deliver_completion_notification(synth_text, evt)
+                        delivered = await deliver(synth_text, evt)
                         if delivered is False:
                             _pr.completion_queue.put(evt)
                     except Exception as e:
@@ -24307,6 +24334,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         remove_pid_file,
         terminate_pid,
     )
+    run_worker = os.environ.get("HERMES_RUN_WORKER") == "1"
+    if run_worker and replace:
+        logger.error("A supervised worker cannot take over an existing process")
+        return False
+
     existing_pid = get_running_pid()
     if existing_pid is not None and existing_pid != os.getpid():
         if replace:
@@ -24709,6 +24741,18 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
     _boot_mark("pid_lock")
+
+    if run_worker:
+        from gateway.run_worker import serve_run_worker
+
+        try:
+            return await serve_run_worker(runner)
+        finally:
+            _planned_stop_watcher_stop.set()
+            _planned_stop_watcher_thread.join(timeout=2)
+            from tools.mcp_tool import shutdown_mcp_servers
+
+            shutdown_mcp_servers()
 
     try:
         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive

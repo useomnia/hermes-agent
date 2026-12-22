@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tools.private_run import bound_targeting
 from tools.environments.base import BaseEnvironment, _ThreadedProcessHandle
 from tools.environments.file_sync import (
     FileSyncManager, SPRITES_CACHE_FILE_MAX_BYTES, SPRITES_CACHE_ROOT, iter_sprites_cache_files,
@@ -280,39 +281,35 @@ class SpritesEnvironment(BaseEnvironment):
             delete_fn=self._sprites_delete,
             bulk_upload_fn=self._sprites_bulk_upload,
         )
-        from tools.credential_files import sprites_profile_cache_sync_disabled
-
         # A profile with multiple members cannot share either a file list or
         # the ledger of what reached one member's Toolbox. A delegated worker
         # retains its run, and its ledger disappears when that run is released.
+        # The mode is decided per call: a run binding is always private.
         self._cache_sync_lock = threading.Lock()
-        if sprites_profile_cache_sync_disabled():
-            self._run_cache_managers = WeakKeyDictionary()
-        else:
-            self._cache_sync_manager = FileSyncManager(
-                get_files_fn=iter_sprites_cache_files,
-                upload_fn=self._upload_cache_file,
-                delete_fn=self._delete_cache_files,
-            )
-        self._sync_manager.sync(force=True)
+        self._run_cache_managers = WeakKeyDictionary()
+        self._cache_sync_manager: FileSyncManager | None = None
+        if not bound_targeting():
+            self._sync_manager.sync(force=True)
         self.init_session()
 
     def _identity_headers(self) -> dict[str, str]:
-        """Pair credentials, the Brand, and the calling session when bound.
+        """Pair credentials, the caller's identity, and its session when bound.
 
-        The Omnio proxy maps the session to its conversation so the Toolbox
-        can select that conversation's home; without one it keeps the Brand's
-        shared home.
+        A run binding identifies the caller by its reference alone. Otherwise
+        the startup Brand is sent. The Omnio proxy maps the session to its
+        conversation so the Toolbox can select that conversation's home;
+        without one it keeps the Brand's shared home.
         """
-        headers = {
-            "Authorization": f"Bearer {self.bearer_token}",
-            "X-Omnio-Brand": self.brand,
-        }
         from gateway.session_context import current_session_id
 
         from tools.private_run import run_headers
+        from tools.toolbox_identity import toolbox_identity_headers
 
-        headers.update(run_headers(self.toolbox_url))
+        headers = {
+            "Authorization": f"Bearer {self.bearer_token}",
+            **toolbox_identity_headers(self.toolbox_url, brand=self.brand),
+            **run_headers(self.toolbox_url),
+        }
         session_id = current_session_id()
         if session_id is not None:
             headers["X-Hermes-Session-Id"] = session_id
@@ -693,6 +690,15 @@ class SpritesEnvironment(BaseEnvironment):
             if result.get("error"):
                 raise SpritesToolboxError("Artifact removal failed")
 
+    def _profile_cache_manager(self) -> FileSyncManager:
+        if self._cache_sync_manager is None:
+            self._cache_sync_manager = FileSyncManager(
+                get_files_fn=iter_sprites_cache_files,
+                upload_fn=self._upload_cache_file,
+                delete_fn=self._delete_cache_files,
+            )
+        return self._cache_sync_manager
+
     def _run_cache_manager(self, published_path: str | None) -> FileSyncManager | None:
         from tools.private_run import current_run
 
@@ -726,11 +732,13 @@ class SpritesEnvironment(BaseEnvironment):
         """
         if not hasattr(self, "_cache_sync_lock"):
             return
+        from tools.credential_files import sprites_profile_cache_sync_disabled
+
         with self._cache_sync_lock:
             manager = (
                 self._run_cache_manager(published_path)
-                if hasattr(self, "_run_cache_managers")
-                else self._cache_sync_manager
+                if sprites_profile_cache_sync_disabled()
+                else self._profile_cache_manager()
             )
             if manager is not None:
                 manager.sync(force=True, raise_on_error=raise_on_error)
@@ -742,6 +750,9 @@ class SpritesEnvironment(BaseEnvironment):
         other projection work and propagate failure rather than executing an
         old helper after an unsuccessful transfer.
         """
+        # A bound environment consumes the orchestrator-managed read-only mount.
+        if bound_targeting():
+            return
         with self._cache_sync_lock:
             self._sync_manager.sync(force=True, raise_on_error=True)
 

@@ -456,9 +456,12 @@ def _adopt_live_compression_child(
     except Exception:
         pass
 
+    from agent.system_prompt import session_prompt_snapshot
+
     agent._session_db_created = True
-    if child.get("system_prompt"):
-        agent._cached_system_prompt = child["system_prompt"]
+    persisted_prompt = session_prompt_snapshot(agent, child.get("system_prompt"))
+    if persisted_prompt:
+        agent._cached_system_prompt = persisted_prompt
     agent._last_flushed_db_idx = len(recovered)
     agent._flushed_db_message_session_id = child_session_id
     agent._flushed_db_message_ids = {
@@ -2033,6 +2036,8 @@ def compress_context(
         _ensure_compressed_has_user_turn(messages, compressed)
 
         cached_system_prompt = agent._cached_system_prompt
+        from agent.system_prompt import session_prompt_snapshot
+
         agent._invalidate_system_prompt()
 
         # Built-in memory is the only system-prompt input that a normal
@@ -2170,7 +2175,7 @@ def compress_context(
                         or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                         model=agent.model,
                         model_config=agent._session_init_model_config,
-                        system_prompt=new_system_prompt,
+                        system_prompt=session_prompt_snapshot(agent, new_system_prompt),
                         messages=compressed,
                         cwd=getattr(agent, "working_directory", None),
                         profile_name=_profile_for_child,
@@ -2213,7 +2218,7 @@ def compress_context(
                 # Rotation already published prompt + compacted handoff atomically.
                 if in_place:
                     agent._session_db.update_system_prompt(
-                        agent.session_id, new_system_prompt
+                        agent.session_id, session_prompt_snapshot(agent, new_system_prompt)
                     )
                     agent._last_flushed_db_idx = 0
                 else:

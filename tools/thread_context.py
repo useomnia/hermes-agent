@@ -120,6 +120,25 @@ def propagate_context_to_thread(target: Callable) -> Callable:
     return _runner
 
 
+def propagate_transport_to_thread(target: Callable) -> Callable:
+    """Bind the launching session and private transport on a command reader.
+
+    A poller can outlive the dispatching thread. Never give it that thread's
+    approval callbacks or serialize transport credentials with the command.
+    """
+    from gateway.session_context import bound_session_id, current_session_id
+    from tools.private_run import bind_run, current_run
+
+    run = current_run()
+    session_id = current_session_id()
+
+    def _runner(*args, **kwargs):
+        with bound_session_id(session_id), bind_run(run):
+            return target(*args, **kwargs)
+
+    return _runner
+
+
 def propagate_origin_context_to_thread(target: Callable) -> Callable:
     """Capture only product origin IDs for a worker with its own session policy."""
     from gateway.session_context import bound_origin_context, get_session_env

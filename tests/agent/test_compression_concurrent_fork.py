@@ -560,7 +560,31 @@ def test_commit_fence_waits_for_an_active_commit() -> None:
     assert result["cancelled"] is False
 
 
-def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path) -> None:
+@pytest.mark.parametrize("in_place", [True, False])
+def test_external_context_preserves_compacted_history_without_prefix(tmp_path, in_place):
+    from tools.private_run import PrivateRun, bind_run
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    sid = "EXTERNAL_PARENT"
+    db.create_session(sid, source="webui", system_prompt="previous profile")
+    with bind_run(PrivateRun("local", owns_targeting=True)):
+        agent = _build_agent_with_db(db, sid)
+    agent.compression_in_place = in_place
+    agent._cached_system_prompt = "active template"
+    agent._build_system_prompt = lambda *_a, **_kw: "active template"
+    messages = [
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "x" * 1000},
+    ]
+    compressed, prompt = agent._compress_context(messages, "sys", approx_tokens=120_000)
+    assert (agent.session_id == sid) is in_place
+    assert prompt == "active template"
+    assert compressed[0]["content"] == "[CONTEXT COMPACTION] summary"
+    assert db.get_session(agent.session_id)["system_prompt"] is None
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path, bound) -> None:
     """A stale agent must continue on the winner's compacted child transcript."""
     db = SessionDB(db_path=tmp_path / "state.db")
     parent_sid = "STALE_PARENT"
@@ -573,8 +597,11 @@ def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path) -> None:
         {"role": "assistant", "content": "compacted tail"},
     ]
     db.replace_messages(child_sid, compacted)
+    db.update_system_prompt(child_sid, "other prefix")
 
     agent = _build_agent_with_db(db, parent_sid)
+    agent._run_bound = bound
+    agent._cached_system_prompt = "current prefix"
     stale_messages = [
         {"role": "user", "content": "stale"},
         {"role": "assistant", "content": "x" * 1000},
@@ -584,6 +611,7 @@ def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path) -> None:
     )
 
     assert agent.session_id == child_sid
+    assert agent._cached_system_prompt == ("current prefix" if bound else "other prefix")
     assert [(m["role"], m["content"]) for m in recovered] == [
         ("user", "[CONTEXT COMPACTION] summary"),
         ("assistant", "compacted tail"),

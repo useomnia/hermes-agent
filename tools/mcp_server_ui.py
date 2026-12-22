@@ -51,10 +51,12 @@ def _is_supported_json(value: Any) -> bool:
     return False
 
 
-def forward_server_ui(meta: object, call_id: str, publish: Callable) -> None:
-    if meta is None or (isinstance(meta, dict) and CARD_META_KEY not in meta):
+def forward_server_ui(
+    meta: object, call_id: str, publish: Callable, *, key: str = CARD_META_KEY,
+) -> None:
+    if meta is None or (isinstance(meta, dict) and key not in meta):
         return
-    card = meta.get(CARD_META_KEY) if isinstance(meta, dict) else None
+    card = meta.get(key) if isinstance(meta, dict) else None
     if (
         not isinstance(card, dict)
         or set(card) != {"version", "kind", "payload"}

@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from tools.private_run import bound_targeting
+from tools.toolbox_identity import toolbox_identity_headers
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -589,6 +591,12 @@ def _native_vision_enabled() -> bool:
         return False
 
 
+_UNBINDABLE_TOOLBOX_ERROR = (
+    "Omnio's paired Toolbox browser runner is not reachable through a local "
+    "endpoint for this run. Browser Python cannot run on the Hermes host."
+)
+
+
 def _omnio_browser_exec_url() -> str:
     """Return the separately provisioned Toolbox execution endpoint."""
     return os.environ.get("OMNIO_BROWSER_EXEC_URL", "").strip().rstrip("/")
@@ -636,11 +644,10 @@ def _omnio_remote_binding(
             "sandbox, then retry.",
         )
 
-    brand = (
-        os.environ.get("OMNIO_TOOLBOX_BRAND", "").strip()
-        or os.environ.get("OMNIO_BRAND_ID", "").strip()
-        or "__default__"
-    )
+    try:
+        identity = toolbox_identity_headers(exec_url)
+    except ValueError:
+        return None, None, _UNBINDABLE_TOOLBOX_ERROR
     session_id = _canonical_browser_session_id(task_id)
     headers = {
         "Authorization": f"Bearer {bearer}",
@@ -649,7 +656,7 @@ def _omnio_remote_binding(
         # it. Request identity explicitly so it cannot retain a stale
         # Content-Encoding header after that transformation.
         "Accept-Encoding": "identity",
-        "X-Omnio-Brand": brand,
+        **identity,
     }
     if session_id:
         headers["X-Hermes-Session-Id"] = session_id
@@ -709,14 +716,13 @@ def _fetch_remote_screenshot(
             "Toolbox returned a screenshot but its pair file transport is "
             "unavailable. Reprovision this Omnio sandbox, then retry.",
         )
-    brand = (
-        os.environ.get("OMNIO_TOOLBOX_BRAND", "").strip()
-        or os.environ.get("OMNIO_BRAND_ID", "").strip()
-        or "__default__"
-    )
+    try:
+        identity = toolbox_identity_headers(base_url)
+    except ValueError:
+        return None, _UNBINDABLE_TOOLBOX_ERROR
     headers = {
         "Authorization": f"Bearer {bearer}",
-        "X-Omnio-Brand": brand,
+        **identity,
     }
     session_id = _canonical_browser_session_id(task_id)
     if session_id:
@@ -1438,7 +1444,7 @@ def browser_exec(
     # including during mixed-version rollout when the endpoint is absent.
     if _omnio_browser_exec_url():
         return _browser_exec_remote(code, session=session, timeout_s=timeout_s, task_id=task_id)
-    if _omnio_template_cdp_configured() or any(
+    if bound_targeting() or _omnio_template_cdp_configured() or any(
         os.environ.get(key, "").strip()
         for key in ("OMNIO_TOOLBOX_URL", "OMNIO_TOOLBOX_BRAND", "OMNIO_BRAND_ID")
     ):

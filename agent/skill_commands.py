@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional
 
@@ -20,6 +21,7 @@ from agent.skill_preprocessing import (
 
 logger = logging.getLogger(__name__)
 
+_skill_commands_lock = threading.Lock()
 _skill_commands: Dict[str, Dict[str, Any]] = {}
 _skill_commands_platform: Optional[str] = None
 _skill_commands_roots: tuple[str, ...] = ()
@@ -403,20 +405,29 @@ def _skill_commands_root_signature() -> tuple[str, ...]:
     return tuple(str(root) for root in [_skills_dir(), *get_external_skills_dirs()])
 
 
+def _cached_skill_commands() -> Dict[str, Dict[str, Any]]:
+    platform = _resolve_skill_commands_platform()
+    roots = _skill_commands_root_signature()
+    with _skill_commands_lock:
+        if _skill_commands_platform == platform and _skill_commands_roots == roots:
+            return _skill_commands
+    return {}
+
+
 def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
     """Offer slash commands for the exact identifiers in the native catalog."""
     global _skill_commands, _skill_commands_platform, _skill_commands_roots
-    _skill_commands_platform = _resolve_skill_commands_platform()
-    _skill_commands_roots = _skill_commands_root_signature()
-    _skill_commands = {}
+    platform = _resolve_skill_commands_platform()
+    roots = _skill_commands_root_signature()
+    commands: Dict[str, Dict[str, Any]] = {}
     try:
-        from tools.skills_tool import _skills_dir, _parse_frontmatter, skill_matches_platform, skill_matches_environment, _get_disabled_skill_names
-        from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+        from tools.skills_tool import _parse_frontmatter, skill_matches_platform, skill_matches_environment, _get_disabled_skill_names
+        from agent.skill_utils import iter_skill_index_files
         from agent.skill_catalog import resolve_skill_catalog
         from hermes_cli.commands import resolve_command
 
         disabled = _get_disabled_skill_names()
-        dirs_to_scan = [_skills_dir(), *get_external_skills_dirs()]
+        dirs_to_scan = [Path(root) for root in roots]
         entries = []
         for scan_dir in dirs_to_scan:
             for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
@@ -444,13 +455,21 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
                 logger.warning("Skill %r collides with core command /%s; use /skill %s.", name, cmd_name, name)
                 continue
             cmd_key = f"/{cmd_name}"
-            if cmd_key in _skill_commands:
+            if cmd_key in commands:
                 logger.warning("Skill %r maps to an already claimed slash command %s; use /skill %s.", name, cmd_key, name)
                 continue
-            _skill_commands[cmd_key] = {**entry, "description": entry["description"] or f"Invoke the {name} skill"}
+            commands[cmd_key] = {**entry, "description": entry["description"] or f"Invoke the {name} skill"}
     except Exception:
         logger.debug("Could not scan skill commands", exc_info=True)
-    return _skill_commands
+        commands = {}
+
+    # Each scan builds its own complete mapping. Publish mapping and scope
+    # together, keeping directory walks outside the lock.
+    with _skill_commands_lock:
+        _skill_commands_platform = platform
+        _skill_commands_roots = roots
+        _skill_commands = commands
+    return commands
 
 
 def get_skill_commands() -> Dict[str, Dict[str, Any]]:
@@ -460,13 +479,7 @@ def get_skill_commands() -> Dict[str, Dict[str, Any]]:
     cannot receive cached commands from a previous profile, and each platform
     retains its own ``skills.platform_disabled`` view (#14536).
     """
-    if (
-        not _skill_commands
-        or _skill_commands_platform != _resolve_skill_commands_platform()
-        or _skill_commands_roots != _skill_commands_root_signature()
-    ):
-        scan_skill_commands()
-    return _skill_commands
+    return _cached_skill_commands() or scan_skill_commands()
 
 
 def reload_skills() -> Dict[str, Any]:
@@ -508,13 +521,8 @@ def reload_skills() -> Dict[str, Any]:
             out[bare] = (info or {}).get("description") or ""
         return out
 
-    before = _snapshot(_skill_commands)
-
-    # Rescan the skills dir. ``scan_skill_commands`` resets
-    # ``_skill_commands = {}`` internally and repopulates it.
-    new_commands = scan_skill_commands()
-
-    after = _snapshot(new_commands)
+    before = _snapshot(_cached_skill_commands())
+    after = _snapshot(scan_skill_commands())
 
     added_names = sorted(set(after) - set(before))
     removed_names = sorted(set(before) - set(after))
@@ -530,7 +538,7 @@ def reload_skills() -> Dict[str, Any]:
         "removed": removed,
         "unchanged": unchanged,
         "total": len(after),
-        "commands": len(new_commands),
+        "commands": len(after),
     }
 
 

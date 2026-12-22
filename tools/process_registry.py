@@ -42,6 +42,7 @@ import uuid
 
 _IS_WINDOWS = platform.system() == "Windows"
 from tools.process_registry_env_log import log_delta_command
+from tools.thread_context import propagate_transport_to_thread
 
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -141,6 +142,25 @@ class ProcessSession:
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (when use_pty=True)
     origin_session_id: str = ""                 # Canonical API session that launched the process
     origin_turn_id: str = ""                    # Managed product turn that owns its completion
+    private_session_id: Optional[str] = None     # Process controls stay with the launching session
+
+
+def _private_session() -> Optional[str]:
+    """None is ordinary traffic. A private request with no session has no access."""
+    from tools.private_run import current_run
+
+    if current_run() is None:
+        return None
+    from gateway.session_context import current_session_id
+
+    return current_session_id() or ""
+
+
+def _launch_owner() -> Optional[str]:
+    owner = _private_session()
+    if owner == "":
+        raise ValueError("A private command needs a session")
+    return owner
 
 
 class ProcessRegistry:
@@ -818,6 +838,7 @@ class ProcessRegistry:
 
         session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}",
+            private_session_id=_launch_owner(),
             command=command,
             task_id=task_id,
             session_key=session_key,
@@ -962,6 +983,7 @@ class ProcessRegistry:
         """
         session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}",
+            private_session_id=_launch_owner(),
             command=command,
             task_id=task_id,
             session_key=session_key,
@@ -1037,7 +1059,7 @@ class ProcessRegistry:
         if not session.exited:
             # Start a poller thread that periodically reads the log file
             reader = threading.Thread(
-                target=self._env_poller_loop,
+                target=propagate_transport_to_thread(self._env_poller_loop),
                 args=(session, env, log_path, pid_path, exit_path),
                 daemon=True,
                 name=f"proc-poller-{session.id}",
@@ -1968,6 +1990,12 @@ class ProcessRegistry:
         except Exception:
             return 0
 
+    def owns_command(self, session_id: str) -> bool:
+        owner = _private_session()
+        with self._lock:
+            command = self._running.get(session_id) or self._finished.get(session_id)
+            return command is not None and owner != "" and command.private_session_id == owner
+
     def list_sessions(self, task_id: str = None, session_key: str = None) -> list:
         """List all running and recently-finished processes.
 
@@ -1979,12 +2007,17 @@ class ProcessRegistry:
         reset (#29177). Such cross-task entries are flagged with
         ``"session_scoped": true``.
         """
+        owner = _private_session()
+        if owner == "":
+            return []
         with self._lock:
-            all_sessions = list(self._running.values()) + list(self._finished.values())
+            all_sessions = [
+                s for pool in (self._running, self._finished)
+                for s in pool.values() if s.private_session_id == owner
+            ]
 
-        all_sessions = [self._refresh_detached_session(s) for s in all_sessions]
-
-        if task_id or session_key:
+        # Private sessions survive task and per-execution approval key changes.
+        if owner is None and (task_id or session_key):
             all_sessions = [
                 s for s in all_sessions
                 if (task_id and s.task_id == task_id)
@@ -1992,7 +2025,8 @@ class ProcessRegistry:
             ]
 
         result = []
-        for s in all_sessions:
+        for session in all_sessions:
+            s = self._refresh_detached_session(session)
             entry = {
                 "session_id": s.id,
                 "command": s.command[:200],
@@ -2166,6 +2200,7 @@ class ProcessRegistry:
                             "started_at": s.started_at,
                             "task_id": s.task_id,
                             "session_key": s.session_key,
+                            "private_session_id": s.private_session_id,
                             "origin_session_id": s.origin_session_id,
                             "origin_turn_id": s.origin_turn_id,
                             "watcher_platform": s.watcher_platform,
@@ -2240,6 +2275,7 @@ class ProcessRegistry:
                 command=entry.get("command", "unknown"),
                 task_id=entry.get("task_id", ""),
                 session_key=entry.get("session_key", ""),
+                private_session_id=entry.get("private_session_id"),
                 origin_session_id=entry.get("origin_session_id", ""),
                 origin_turn_id=entry.get("origin_turn_id", ""),
                 pid=pid,
@@ -2609,6 +2645,8 @@ def _handle_process(args, **kw):
     elif action in {"poll", "log", "wait", "kill", "write", "submit", "close"}:
         if not session_id:
             return tool_error(f"session_id is required for {action}")
+        if not process_registry.owns_command(session_id):
+            return json.dumps({"status": "not_found", "error": f"No process with ID {session_id}"})
         if action == "poll":
             return json.dumps(_redact_process_result(process_registry.poll(session_id)), ensure_ascii=False)
         elif action == "log":

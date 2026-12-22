@@ -500,6 +500,22 @@ def _compute_tool_definitions(
     # descriptions that don't actually exist, and hallucinates calls to them.
     available_tool_names = {t["function"]["name"] for t in filtered_tools}
 
+    # Managed browser scripts run Python. Enforce the session's terminal
+    # access before deriving any secondary tool list. Plugins can name their
+    # own commands in browser-use or expose browser_exec aliases elsewhere.
+    if "terminal" not in available_tool_names:
+        browser_scripts = set(registry.get_tool_names_for_toolset("browser-use"))
+        browser_scripts.update(
+            name for name in available_tool_names
+            if name == "browser_exec" or name.startswith("browser_exec_")
+        )
+        if browser_scripts & available_tool_names:
+            filtered_tools = [
+                tool for tool in filtered_tools
+                if tool["function"]["name"] not in browser_scripts
+            ]
+            available_tool_names.difference_update(browser_scripts)
+
     # Rebuild execute_code schema to only list sandbox tools that are actually
     # available.  Without this, the model sees "web_search is available in
     # execute_code" even when the API key isn't configured or the toolset is
@@ -573,19 +589,6 @@ def _compute_tool_definitions(
                         "function": {**td["function"], "description": desc},
                     }
                     break
-
-    # browser_exec runs model-authored Python in a managed subprocess.  A
-    # session whose selected toolsets omit the terminal surface must not
-    # regain host code execution through the browser toolset.  This is a
-    # session-level gate, not a check_fn: registry availability checks are
-    # process-wide and TTL-cached while one gateway serves many sessions.
-    browser_python_tools = {"browser_exec", "browser_exec_headless"}
-    if browser_python_tools & available_tool_names and "terminal" not in available_tool_names:
-        filtered_tools = [
-            td for td in filtered_tools
-            if td.get("function", {}).get("name") not in browser_python_tools
-        ]
-        available_tool_names.difference_update(browser_python_tools)
 
     if not quiet_mode:
         if filtered_tools:

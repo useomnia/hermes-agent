@@ -543,6 +543,65 @@ can update live files, and image reads use the caller's Toolbox. Calls without
 a run reference cannot publish files from the profile cache. Shared skills
 still sync normally. Leave the switch unset for a single-member profile.
 
+#### Run binding
+
+A trusted orchestrator that prepares each run itself can check
+`features.run_binding.apiVersion` in `GET /v1/capabilities`. Version 2 accepts
+the JSON field `run_binding` to an API-key authenticated `POST /v1/runs` that
+also carries `X-Hermes-Run-Reference`:
+
+```json
+{
+  "input": "Draft the weekly report",
+  "instructions": "Be concise.",
+  "run_binding": { "context": "Prepared guidance and memory for this run" }
+}
+```
+
+`context` is optional and limited to `contextMaxChars` (32,768).
+`disabled_toolsets` can name up to 32 toolsets to exclude for this execution.
+Supply it explicitly for unattended runs. `mcp_progress` maps up to 16 tool
+names to the argument field whose incremental content the client displays.
+Unknown keys are refused, and `run_binding` cannot be combined with
+`run_prompt`. Hermes
+appends the context to the run's ephemeral system prompt and keeps it out of
+the stored transcript. The run reads no profile memory, memory provider or
+working-directory context files, and cannot write profile memory.
+
+The reference becomes the run's only identity on outbound requests. Paired
+Toolbox, browser and durable-file requests carry `X-Hermes-Run-Reference`
+instead of a Brand from the process environment. Their endpoints must be
+HTTP loopback; otherwise the tool fails. The run's Sprites artifacts stay
+private as if `SPRITES_DISABLE_PROFILE_CACHE_SYNC=1` were set. The binding
+follows worker threads and delegated children, including background
+children that outlive the response. It is held in memory, so a Hermes restart
+ends it. Hermes keys terminal environments by session, so never reuse a
+session ID across Brands or members.
+
+#### Supervised workers
+
+Set `HERMES_RUN_WORKER=1` to run the authenticated run protocol on loopback.
+The process accepts only bound runs and their supporting controls. Its caller
+owns scheduling, prompt preparation and restart. It cannot replace another
+running process with `--replace`.
+
+With multiplexing enabled, request `GET /p/<name>/v1/capabilities` with the
+worker key. Require `features.run_profile.apiVersion` 2 and verify the
+profile’s `name`, `storeReady` and `scopedIdle`
+before using a named profile. An unavailable or mismatched session store
+returns 503. Check the same profile when probing for idle work. A profile
+probe counts its own unfinished runs and background deliveries. Work without
+a known owner can block every profile. The unprefixed probe includes the
+entire worker and undelivered results in other profiles.
+
+Version 2 resolves background results in the profile that dispatched them.
+The process keeps the ledger location private and restores it from the
+source database on startup. A result stays pending until the receiver
+accepts it and the worker records a receipt. A crash between those steps
+can repeat a request after its five-minute delivery claim expires. The
+receiver must deduplicate by the original Turn and delegation ID. A child
+that loses its process before saving a result reports an unknown outcome.
+
 ### GET /v1/runs/\{run_id\}
 
 Poll the current run state. This is useful for dashboards that need status without holding an SSE connection open, or for UIs that reconnect after navigation.

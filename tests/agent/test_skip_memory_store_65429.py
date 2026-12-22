@@ -24,7 +24,7 @@ class _FakeOpenAI:
         pass
 
 
-def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True):
+def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True, skip_context_files=True):
     monkeypatch.setattr("run_agent.get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr("run_agent.check_toolset_requirements", lambda: {})
     monkeypatch.setattr("run_agent.OpenAI", _FakeOpenAI)
@@ -35,10 +35,64 @@ def _make_agent(monkeypatch, enabled_toolsets=None, skip_memory=True):
         api_mode="chat_completions",
         max_iterations=1,
         quiet_mode=True,
-        skip_context_files=True,
+        skip_context_files=skip_context_files,
         skip_memory=skip_memory,
         enabled_toolsets=enabled_toolsets,
     )
+
+
+@pytest.mark.parametrize("skip_memory", [True, False])
+def test_external_context_cannot_open_an_explicit_profile_store(monkeypatch, tmp_path, skip_memory):
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    with bind_run(PrivateRun("local", owns_targeting=True)):
+        agent = _make_agent(monkeypatch, ["memory"], skip_memory, skip_context_files=False)
+    assert agent._memory_store is None
+    assert agent._memory_manager is None
+    assert not agent._memory_enabled
+    assert not agent._user_profile_enabled
+    assert agent.skip_context_files is True
+    assert agent._run_bound is True
+
+    with bind_run(PrivateRun("legacy")):
+        unbound = _make_agent(monkeypatch, ["memory"], skip_memory, skip_context_files=False)
+    assert unbound._memory_store is not None
+    assert not unbound.skip_context_files
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_workspace_hints_follow_the_agent_even_after_its_binding_exits(monkeypatch, tmp_path, bound):
+    from tools.delegate_tool import _resolve_workspace_hint
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    project = tmp_path / "work"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    (nested / "AGENTS.md").write_text("Local workspace instructions")
+    monkeypatch.setenv("TERMINAL_CWD", str(project))
+    with bind_run(PrivateRun("work", owns_targeting=bound)):
+        agent = _make_agent(monkeypatch, skip_context_files=False)
+    assert _resolve_workspace_hint(agent) == (None if bound else str(project))
+    tracker = agent._subdirectory_hints
+    hints = tracker and tracker.check_tool_call("read_file", {"path": "nested/document.txt"})
+    if bound:
+        assert hints is None
+    else:
+        assert "Local workspace instructions" in hints
+
+
+def test_a_bound_agent_does_not_inspect_the_local_working_directory(monkeypatch, tmp_path):
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hm"))
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    visited = []
+    monkeypatch.setattr("agent.agent_init.SubdirectoryHintTracker", lambda **kw: visited.append(kw))
+    with bind_run(PrivateRun("work", owns_targeting=True)):
+        _make_agent(monkeypatch)
+    assert not visited
 
 
 def test_skip_memory_with_memory_toolset_creates_store(monkeypatch, tmp_path):

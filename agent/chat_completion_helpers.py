@@ -36,7 +36,7 @@ from agent.turn_context import substitute_api_content
 from agent.gemini_native_adapter import is_native_gemini_base_url
 from agent.model_metadata import is_local_endpoint, is_openrouter_preset_model
 from agent.message_content import flatten_message_text
-from agent.repetition_guard import is_line_cycle, is_repetition_dominated
+from agent.repetition_guard import RunawayStreamWatch, is_line_cycle, is_repetition_dominated
 from agent.message_sanitization import (
     _repair_tool_call_arguments,
     _sanitize_surrogates,
@@ -3155,6 +3155,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         role = "assistant"
         reasoning_parts: list = []
         usage_obj = None
+        content_watch, reasoning_watch = RunawayStreamWatch(), RunawayStreamWatch()
+        runaway = None
         for chunk in stream:
             # Stop the moment a newer attempt has claimed the delta sink
             # (#65991): this attempt has been superseded, so it must neither
@@ -3220,6 +3222,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             # Accumulate reasoning content
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             if reasoning_text:
+                if reasoning_watch.feed(reasoning_text):
+                    runaway = "reasoning"
+                    break
                 _diag["reasoning_chars"] = int(_diag.get("reasoning_chars", 0)) + len(reasoning_text)
                 reasoning_parts.append(reasoning_text)
                 _fire_first_delta()
@@ -3227,6 +3232,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
             # Accumulate text content — fire callback only when no tool calls
             if delta and delta.content:
+                if content_watch.feed(delta.content):
+                    runaway = "content"
+                    break
                 content_parts.append(delta.content)
                 if not tool_calls_acc:
                     _fire_first_delta()
@@ -3362,6 +3370,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             raise _httpx.RemoteProtocolError(
                 f"stream attempt {stream_attempt_id} was superseded"
             )
+
+        if runaway:
+            # MoA registers the stream itself for the worker's final cleanup.
+            if agent.provider != "moa":
+                _close_request_stream_handle(stream, "runaway_repetition")
+            _abandon_attempt_rich_tool_calls()
+            logger.warning("Stopped runaway repetition in streamed %s (model=%s)", runaway, model_name)
+            response = _build_partial_stream_stub(role, None, None, model_name, usage_obj)
+            response._runaway_repetition = True
+            return response
 
         # Build mock response matching non-streaming shape
         full_content = "".join(content_parts) or None

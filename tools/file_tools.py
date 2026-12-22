@@ -2226,23 +2226,35 @@ SEARCH_FILES_HOOK_ENV = "OMNIO_FILE_SEARCH_HOOK"
 _SEARCH_FILES_TIMEOUT_SECONDS = 3.0
 
 
-def _durable_hook_headers() -> dict[str, str]:
+def _durable_hook_headers(hook_url: str) -> dict[str, str]:
     """Headers for the Omnio durable-file hooks.
 
     The calling session lets the proxy resolve a conversation home path such as
     ``~/report.csv`` to that conversation; the hooks keep Brand-wide lookups
-    when no session is bound.
+    when no session is bound. A run binding adds its reference, and raises
+    ``ValueError`` for a non-loopback hook.
     """
     from gateway.session_context import current_session_id
+    from tools.private_run import target_headers
 
     headers = {
         "Content-Type": "application/json",
         "X-Omnio-Service-Token": os.environ.get("OMNIO_INTERNAL_TOKEN", ""),
+        **target_headers(hook_url, {}),
     }
     session_id = current_session_id()
     if session_id is not None:
         headers["X-Hermes-Session-Id"] = session_id
     return headers
+
+
+def _durable_hook_brand() -> dict[str, str]:
+    """The startup Brand for a hook body; a run binding is resolved by reference."""
+    from tools.private_run import bound_targeting
+
+    if bound_targeting():
+        return {}
+    return {"brand": (os.environ.get("OMNIO_TOOLBOX_BRAND") or "").strip()}
 
 
 def _durable_store_matches(pattern: str, limit: int) -> list:
@@ -2256,17 +2268,18 @@ def _durable_store_matches(pattern: str, limit: int) -> list:
     import urllib.error
     import urllib.request
 
+    try:
+        headers = _durable_hook_headers(hook_url)
+    except ValueError:
+        logger.warning("durable store search skipped: hook cannot receive this run's binding")
+        return []
     payload = json.dumps(
-        {
-            "pattern": pattern,
-            "brand": (os.environ.get("OMNIO_TOOLBOX_BRAND") or "").strip(),
-            "limit": limit,
-        }
+        {"pattern": pattern, **_durable_hook_brand(), "limit": limit}
     ).encode("utf-8")
     request = urllib.request.Request(
         hook_url,
         data=payload,
-        headers=_durable_hook_headers(),
+        headers=headers,
         method="POST",
     )
     try:
@@ -2364,17 +2377,18 @@ def _handle_fetch_file(args, **kw):
     if not hook_url:
         return tool_error("fetch_file is unavailable: durable-file storage is not configured.")
 
-    payload_dict = {
-        "path": path,
-        "brand": (os.environ.get("OMNIO_TOOLBOX_BRAND") or "").strip(),
-    }
+    try:
+        headers = _durable_hook_headers(hook_url)
+    except ValueError:
+        return tool_error("fetch_file is unavailable: durable-file storage is not reachable for this run.")
+    payload_dict = {"path": path, **_durable_hook_brand()}
     if version is not None:
         payload_dict["version"] = version
     payload = json.dumps(payload_dict).encode("utf-8")
     request = urllib.request.Request(
         hook_url,
         data=payload,
-        headers=_durable_hook_headers(),
+        headers=headers,
         method="POST",
     )
     try:

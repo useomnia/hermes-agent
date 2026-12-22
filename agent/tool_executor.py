@@ -60,6 +60,18 @@ from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context
 logger = logging.getLogger(__name__)
 
 
+def _with_subdirectory_hints(tracker, name, args, result):
+    if tracker is None:
+        return result
+    hints = tracker.check_tool_call(name, args)
+    if not hints:
+        return result
+    if _is_multimodal_tool_result(result):
+        _append_subdir_hint_to_multimodal(result, hints)
+        return result
+    return result + hints
+
+
 def _ensure_file_checkpoint(
     agent,
     function_name: str,
@@ -1047,14 +1059,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             config=_tool_budget,
         ) if not _is_multimodal_tool_result(function_result) else function_result
 
-        subdir_hints = agent._subdirectory_hints.check_tool_call(name, args)
-        if subdir_hints:
-            if _is_multimodal_tool_result(function_result):
-                # Append the hint to the text summary part so the model
-                # still sees it; don't touch the image blocks.
-                _append_subdir_hint_to_multimodal(function_result, subdir_hints)
-            else:
-                function_result += subdir_hints
+        function_result = _with_subdirectory_hints(
+            agent._subdirectory_hints, name, args, function_result
+        )
 
         # Unwrap _multimodal dicts to an OpenAI-style content list so any
         # vision-capable provider receives [{type:text},{type:image_url}]
@@ -1767,13 +1774,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             config=_tool_budget,
         ) if not _is_multimodal_tool_result(function_result) else function_result
 
-        # Discover subdirectory context files from tool arguments
-        subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
-        if subdir_hints:
-            if _is_multimodal_tool_result(function_result):
-                _append_subdir_hint_to_multimodal(function_result, subdir_hints)
-            else:
-                function_result += subdir_hints
+        function_result = _with_subdirectory_hints(
+            agent._subdirectory_hints, function_name, function_args, function_result
+        )
 
         # Unwrap _multimodal dicts to an OpenAI-style content list
         # (see parallel path for rationale). String results pass through.

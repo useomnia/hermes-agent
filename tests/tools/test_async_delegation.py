@@ -802,6 +802,7 @@ def test_recover_marks_abandoned_running_record_unknown(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     record = {
         "delegation_id": "deleg_abandoned",
+        "origin_turn_id": "owner-turn",
         "session_key": "owner",
         "origin_ui_session_id": "",
         "parent_session_id": None,
@@ -820,7 +821,9 @@ def test_recover_marks_abandoned_running_record_unknown(tmp_path, monkeypatch):
     assert durable["delivery_state"] == "pending"
     restored = queue.Queue()
     assert ad.restore_undelivered_completions(restored) == 1
-    assert restored.get_nowait()["status"] == "unknown"
+    event = restored.get_nowait()
+    assert event["status"] == "unknown"
+    assert event["origin_turn_id"] == "owner-turn"
 
 
 def test_origin_session_id_survives_persistence_round_trip(tmp_path, monkeypatch):
@@ -2033,3 +2036,29 @@ def test_private_worker_keeps_original_run_after_parent_returns():
     assert event["summary"] == "done"
     assert calls == [{"X-Hermes-Run-Reference": "private-alpha"}]
     assert "private-alpha" not in repr((handle, event))
+
+
+def test_background_child_keeps_its_binding_and_no_startup_brand_after_parent_returns(monkeypatch):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.toolbox_identity import toolbox_identity_headers
+
+    monkeypatch.setenv("OMNIO_TOOLBOX_BRAND", "startup-brand")
+    release = threading.Event()
+    calls = []
+
+    def runner():
+        assert release.wait(timeout=5)
+        calls.append(toolbox_identity_headers("http://127.0.0.1:99/toolbox"))
+        return {"status": "completed", "summary": "done"}
+
+    with bind_run(PrivateRun("bound-alpha", owns_targeting=True)):
+        handle = ad.dispatch_async_delegation(
+            goal="review", context="", toolsets=["web"], role="leaf", model="test-model",
+            session_key="session", runner=runner, max_async_children=3,
+        )
+    with bind_run(PrivateRun("bound-bravo", owns_targeting=True)):
+        release.set()
+        event = _drain_one()
+    assert event["summary"] == "done"
+    assert calls == [{"X-Hermes-Run-Reference": "bound-alpha"}]
+    assert "bound-alpha" not in repr((handle, event))

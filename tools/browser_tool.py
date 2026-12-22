@@ -634,15 +634,17 @@ def _toolbox_browser_binding(
     bearer = os.environ.get("OMNIO_TOOLBOX_BEARER", "").strip()
     if not base_url or not bearer:
         return None
-    brand = (
-        os.environ.get("OMNIO_TOOLBOX_BRAND", "").strip()
-        or os.environ.get("OMNIO_BRAND_ID", "").strip()
-        or "__default__"
-    )
+    from tools.toolbox_identity import toolbox_identity_headers
+
+    try:
+        identity = toolbox_identity_headers(base_url)
+    except ValueError:
+        logger.warning("Paired Toolbox endpoint cannot receive this run's binding")
+        return None
     headers = {
         "Authorization": f"Bearer {bearer}",
         "Content-Type": "application/json",
-        "X-Omnio-Brand": brand,
+        **identity,
     }
     session_id = _browser_session_id(task_id)
     if session_id:
