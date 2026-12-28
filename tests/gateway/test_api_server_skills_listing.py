@@ -2,7 +2,7 @@
 
 The listing is not just a passthrough of the skills hub's metadata: every entry
 carries a ``command`` slug (validated against the live command registry) and the
-response ends with the synthetic ``/learn`` built-in. Omnia's "/" palette drops
+response normally ends with the synthetic ``/learn`` built-in. Omnia's "/" palette drops
 any skill whose ``command`` is null, so losing that field renders the palette
 EMPTY rather than degraded — which is exactly what the 0.19 upstream sync (#42)
 did by rewriting this handler without the derive-and-validate block. These tests
@@ -137,6 +137,14 @@ async def test_listing_surfaces_the_learn_builtin_command(adapter, monkeypatch):
     # category "command" is what buckets it into the palette's "Actions" section.
     assert learn["category"] == "command"
     assert learn["description"]
+
+
+@pytest.mark.asyncio
+async def test_read_only_catalog_preserves_skills_without_offering_learn(adapter, monkeypatch):
+    monkeypatch.setenv("OMNIO_SKILL_AUTHORING_DISABLED", "1")
+    _stub_skills(monkeypatch, [{"name": "Report"}], ["report"])
+
+    assert await _get_skills(adapter) == [{"name": "Report", "command": "report"}]
 
 
 @pytest.mark.asyncio

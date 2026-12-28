@@ -47,6 +47,7 @@ from utils import atomic_replace, is_truthy_value
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
+    skill_authoring_enabled,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT,
@@ -707,8 +708,12 @@ def skill_management_target(name: str) -> Dict[str, Any]:
     return {"success": True, "name": catalog.load_name(skill_md) or name,
             "path": (directory or skill_md).relative_to(owner_root).as_posix(),
             "skill_dir": str(directory) if directory else None,
-            "skill_md_path": str(skill_md), "editable": bool(owned),
+            "skill_md_path": str(skill_md), "editable": bool(owned) and skill_authoring_enabled(),
             "provenance": "custom" if owned else "external" if not local else "packaged" if provenance else "unknown"}
+
+
+def _authoring_disabled_error() -> Dict[str, Any]:
+    return {"success": False, "code": "write_blocked", "error": "Skill authoring is disabled."}
 
 
 def skill_copy_preflight() -> Optional[Dict[str, Any]]:
@@ -717,6 +722,8 @@ def skill_copy_preflight() -> Optional[Dict[str, Any]]:
     Adapters may call this before collecting a remote package. The public copy
     helper always repeats it, so direct callers cannot bypass the write gate.
     """
+    if not skill_authoring_enabled():
+        return _authoring_disabled_error()
     try:
         from tools.skill_provenance import is_background_review
         from tools import write_approval
@@ -1567,6 +1574,9 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    if not skill_authoring_enabled():
+        return json.dumps(_authoring_disabled_error())
+
     preflight = _background_review_preflight(action, name)
     if preflight is not None:
         return json.dumps(preflight, ensure_ascii=False)
@@ -1798,6 +1808,7 @@ registry.register(
     name="skill_manage",
     toolset="skills",
     schema=SKILL_MANAGE_SCHEMA,
+    check_fn=skill_authoring_enabled,
     handler=lambda args, **kw: skill_manage(
         action=args.get("action", ""),
         name=args.get("name", ""),

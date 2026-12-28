@@ -168,6 +168,8 @@ hermes config get skills.config --json
 
 ## Creating Your Own Skill
 
+In managed API server deployments, setting `OMNIO_SKILL_AUTHORING_DISABLED=1` before startup removes the built-in `/learn` action and disables native skill management, including package copies and pending write approvals. Reading installed skills remains available. Operators must separately control which skills are installed and who can write to the filesystem.
+
 Skills are just markdown files with YAML frontmatter. Creating one takes under five minutes.
 
 ### 1. Create the Directory

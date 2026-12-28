@@ -106,6 +106,41 @@ def test_categorized_skill_management_edits_host_file(catalog):
     assert 'Run the helper.' in (directory / 'SKILL.md').read_text()
 
 
+def test_read_only_catalog_exposes_only_read_tools(catalog, monkeypatch):
+    from tools.registry import invalidate_check_fn_cache, registry
+
+    tools = {"skill_view", "skills_list", "skill_manage"}
+    monkeypatch.setenv("OMNIO_SKILL_AUTHORING_DISABLED", "1")
+    invalidate_check_fn_cache()
+    try:
+        definitions = registry.get_definitions(tools)
+        assert {item["function"]["name"] for item in definitions} == tools - {"skill_manage"}
+    finally:
+        invalidate_check_fn_cache()
+
+
+@pytest.mark.parametrize("operation", ["dispatch", "approval", "copy"])
+def test_read_only_catalog_blocks_native_writes(catalog, monkeypatch, operation):
+    from tools.registry import registry
+
+    directory = write_skill(catalog, "helper")
+    document = directory / "SKILL.md"
+    original = document.read_bytes()
+    monkeypatch.setenv("OMNIO_SKILL_AUTHORING_DISABLED", "true")
+    request = {"action": "delete", "name": "helper"}
+    if operation == "dispatch":
+        result = json.loads(registry.dispatch("skill_manage", request))
+    elif operation == "approval":
+        result = json.loads(skill_manager_tool.apply_skill_pending(request))
+    else:
+        result = skill_manager_tool.copy_skill_package("helper", target_name="another")
+
+    assert result["success"] is False
+    assert result["code"] == "write_blocked"
+    assert document.read_bytes() == original
+    assert not (catalog / "another").exists()
+
+
 def test_directory_request_lists_available_support_files(catalog):
     directory = write_skill(catalog, 'helper')
     (directory / 'references').mkdir()

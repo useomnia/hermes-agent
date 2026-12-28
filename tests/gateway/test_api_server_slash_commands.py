@@ -223,6 +223,13 @@ class TestBundlePrecedence:
 
 
 class TestLearnCommand:
+    @pytest.mark.parametrize("message", ["/learn", "/learn a new procedure"])
+    def test_disabled_learn_skips_authoring_prompt(self, message, monkeypatch):
+        monkeypatch.setenv("OMNIO_SKILL_AUTHORING_DISABLED", "1")
+        with patch("agent.learn_prompt.build_learn_prompt") as build:
+            assert _adapter()._maybe_expand_slash_command(message, SESSION_ID) is None
+        build.assert_not_called()
+
     def test_learn_with_instruction_is_rewritten_to_the_learn_prompt(self):
         with patch("agent.learn_prompt.build_learn_prompt", return_value="LEARN PROMPT") as build:
             out = _adapter()._maybe_expand_slash_command("/learn from this repo dir", SESSION_ID)

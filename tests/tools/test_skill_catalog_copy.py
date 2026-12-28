@@ -47,6 +47,18 @@ def offered():
     return json.loads(skills_tool.skills_list())["skills"]
 
 
+def test_read_only_profile_reports_existing_custom_skills_as_noneditable(catalog, monkeypatch):
+    package(catalog, "helper")
+    assert manager.skill_management_target("helper")["editable"]
+    monkeypatch.setenv("OMNIO_SKILL_AUTHORING_DISABLED", "1")
+
+    target = manager.skill_management_target("helper")
+
+    assert target["success"]
+    assert target["provenance"] == "custom"
+    assert not target["editable"]
+
+
 def test_all_offers_load_exact_entries_and_writes_share_identity(catalog):
     one = package(catalog, "ops/first", body="FIRST")
     two = package(catalog, "custom/second", body="SECOND")

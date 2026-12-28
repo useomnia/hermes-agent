@@ -368,6 +368,13 @@ def _load_raw_config() -> Dict[str, Any]:
     return parsed
 
 
+def skill_authoring_enabled() -> bool:
+    """Whether this process offers skill authoring and accepts skill writes."""
+    from utils import env_var_enabled
+
+    return not env_var_enabled("OMNIO_SKILL_AUTHORING_DISABLED")
+
+
 def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     """Read disabled skill names from config.yaml.
 
