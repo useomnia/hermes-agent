@@ -695,6 +695,9 @@ def _is_mcp_toolset_name(name: str) -> bool:
         return False
     if str(name).startswith("mcp-"):
         return True
+    from tools.private_run import current_run
+    if (run := current_run()) and any(run.catalog.allowed([name], None)):
+        return True
     try:
         from tools.registry import registry
 
@@ -2040,6 +2043,22 @@ def _run_single_child(
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, "tool_progress_callback", None)
 
+    def _complete(entry, **progress):
+        # A terminal event or progress tick can retire the detached worker's
+        # last grant. Publish its transcript before either observer sees it.
+        if child_progress_cb:
+            try:
+                if getattr(child_progress_cb, "_finalize_before_completion", False) is True:
+                    progress["_terminal_entry"] = entry
+                child_progress_cb("subagent.complete", **progress)
+            except Exception:
+                logger.debug("Progress callback completion failed", exc_info=True)
+        try:
+            child._subagent_terminal_status = entry["status"]
+        except Exception:
+            pass
+        return entry
+
     # Restore parent tool names using the value saved before child construction
     # mutated the global. This is the correct parent toolset, not the child's.
     import model_tools
@@ -2335,22 +2354,6 @@ def _run_single_child(
                         diagnostic_path,
                     )
 
-            if child_progress_cb:
-                try:
-                    child_progress_cb(
-                        "subagent.complete",
-                        preview=(
-                            f"Timed out after {duration}s"
-                            if is_timeout
-                            else str(_timeout_exc)
-                        ),
-                        status="timeout" if is_timeout else "error",
-                        duration_seconds=duration,
-                        summary="",
-                    )
-                except Exception:
-                    pass
-
             if is_timeout:
                 if child_api_calls == 0:
                     _err = (
@@ -2373,12 +2376,7 @@ def _run_single_child(
             else:
                 _err = str(_timeout_exc)
 
-            try:
-                child._subagent_terminal_status = "timeout" if is_timeout else "error"
-                _flush_terminal_progress()
-            except Exception:
-                pass
-            return {
+            entry = {
                 "task_index": task_index,
                 "status": "timeout" if is_timeout else "error",
                 "summary": None,
@@ -2397,6 +2395,10 @@ def _run_single_child(
                 "diagnostic_path": diagnostic_path,
                 "subagent_id": _subagent_id,
             }
+            return _complete(
+                entry, preview=f"Timed out after {duration}s" if is_timeout else str(_timeout_exc),
+                status=entry["status"], duration_seconds=duration, summary="",
+            )
         finally:
             # Shut down executor without waiting — if the child thread
             # is stuck on blocking I/O, wait=True would hang forever.
@@ -2438,16 +2440,6 @@ def _run_single_child(
             status = "completed"
         else:
             status = "failed"
-
-        # Stamp the outcome for the batch progress sampler: `_subagent_finished`
-        # alone can't distinguish an interrupted child from a completed one, so
-        # progress ticks would report a cancelled child as "completed" until
-        # the batch-level wake corrects it.
-        try:
-            child._subagent_terminal_status = status
-            _flush_terminal_progress()
-        except Exception:
-            pass
 
         # Build tool trace from conversation messages (already in memory).
         # Uses tool_call_id to correctly pair parallel tool calls with results.
@@ -2637,34 +2629,12 @@ def _run_single_child(
             except (TypeError, ValueError):
                 pass
 
-        if child_progress_cb:
-            try:
-                child_progress_cb("subagent.complete", **complete_kwargs)
-            except Exception as e:
-                logger.debug("Progress callback completion failed: %s", e)
-
-        return entry
+        return _complete(entry, **complete_kwargs)
 
     except Exception as exc:
         duration = round(time.monotonic() - child_start, 2)
         logging.exception(f"[subagent-{task_index}] failed")
-        try:
-            child._subagent_terminal_status = "error"
-            _flush_terminal_progress()
-        except Exception:
-            pass
-        if child_progress_cb:
-            try:
-                child_progress_cb(
-                    "subagent.complete",
-                    preview=str(exc),
-                    status="failed",
-                    duration_seconds=duration,
-                    summary=str(exc),
-                )
-            except Exception as e:
-                logger.debug("Progress callback failure relay failed: %s", e)
-        return {
+        entry = {
             "task_index": task_index,
             "status": "error",
             "summary": None,
@@ -2674,6 +2644,9 @@ def _run_single_child(
             "_child_role": getattr(child, "_delegate_role", None),
             "subagent_id": _subagent_id,
         }
+        return _complete(
+            entry, preview=str(exc), status="failed", duration_seconds=duration, summary=str(exc),
+        )
 
     finally:
         # Stop the heartbeat thread so it doesn't keep touching parent activity
@@ -2692,6 +2665,7 @@ def _run_single_child(
         # fires once, for the batch as a whole.
         try:
             child._subagent_finished = True
+            _flush_terminal_progress()
         except Exception:
             pass
 
@@ -3270,10 +3244,8 @@ def delegate_task(
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
-        # Close out the live transcripts: terminal marker per task + manifest
-        # status update. The files are retained (retention pruning happens on
-        # future dispatches) — they double as the full-fidelity operational
-        # record alongside the summary spill files.
+        # A child that never reached its completion callback still needs a
+        # terminal marker. Attach the paths and update the batch manifest.
         for entry in results:
             _idx = entry.get("task_index", -1)
             _w = (
@@ -3282,10 +3254,11 @@ def delegate_task(
                 else None
             )
             if _w is not None:
-                try:
-                    _w.finalize(entry)
-                except Exception:
-                    logger.debug("Live transcript finalize failed", exc_info=True)
+                if not _w.finalized:
+                    try:
+                        _w.finalize(entry)
+                    except Exception:
+                        logger.debug("Live transcript finalize failed", exc_info=True)
                 if _idx < len(live_paths):
                     entry["live_transcript"] = live_paths[_idx]
         update_manifest_statuses(live_deleg_id, results)
@@ -3502,14 +3475,15 @@ def delegate_task(
                 try:
                     _summary = _c.get_activity_summary()
                     _tool = _summary.get("current_tool")
-                    _terminal_status = getattr(_c, "_subagent_terminal_status", None)
+                    _finished = getattr(_c, "_subagent_finished", False) is True
+                    _terminal_status = getattr(_c, "_subagent_terminal_status", None) if _finished else None
                     parts.append(
                         (
                             _summary.get("api_call_count", 0),
                             _tool,
                             _summary.get("last_activity_ts"),
                             getattr(_c, "_subagent_id", None),
-                            getattr(_c, "_subagent_finished", False) is True,
+                            _finished,
                             _terminal_status if isinstance(_terminal_status, str) else None,
                         )
                     )

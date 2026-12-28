@@ -118,9 +118,13 @@ class LiveTranscriptWriter:
 
     def __init__(self, delegation_id: str, task_index: int, goal: str,
                  context: Optional[str] = None, root: Optional[Path] = None):
+        from gateway.session_context import current_session_id
+
+        self._publication_session = current_session_id()
         self.delegation_id = delegation_id
         self.task_index = task_index
         self._ok = True
+        self.finalized = False
         self._lock = threading.Lock()
         self._stream_buf: List[str] = []
         self._stream_len = 0
@@ -266,6 +270,9 @@ class LiveTranscriptWriter:
         Adds exit-reason detail the subagent.complete event doesn't carry
         (budget exhaustion via exit_reason=max_iterations, errors, etc.).
         """
+        if self.finalized:
+            return
+        self.finalized = True
         parts = [f"end status={entry.get('status', '?')}"]
         exit_reason = entry.get("exit_reason")
         if exit_reason:
@@ -275,6 +282,17 @@ class LiveTranscriptWriter:
         if entry.get("error"):
             parts.append(f"error: {_one_line(entry['error'], _RESULT_MAX)}")
         self.marker(" ".join(parts))
+        # A worker may outlive its terminal environment. Publish this path
+        # under the original binding even when the new environment is empty.
+        from tools.credential_files import publish_cache_path, sprites_profile_cache_sync_disabled
+
+        if self._ok and self.path is not None and sprites_profile_cache_sync_disabled():
+            from gateway.session_context import bound_session_id
+
+            # Batch workers have their own sessions. The transcript belongs
+            # to the same parent session that received its initial path.
+            with bound_session_id(self._publication_session):
+                publish_cache_path(str(self.path))
 
 
 def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):
@@ -285,12 +303,18 @@ def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):
     (its own exceptions are handled by callers exactly as before).
     Preserves the ``_flush`` attribute contract used by _run_single_child.
     """
+    from tools.credential_files import sprites_profile_cache_sync_disabled
 
-    def _cb(event_type, tool_name=None, preview=None, args=None, **kwargs):
+    def _cb(event_type, tool_name=None, preview=None, args=None, *, _terminal_entry=None, **kwargs):
         try:
             writer.observe(event_type, tool_name, preview, args, **kwargs)
         except Exception as exc:  # noqa: BLE001 — must never hit the agent loop
             logger.debug("Live transcript observe failed: %s", exc)
+        if _terminal_entry is not None:
+            try:
+                writer.finalize(_terminal_entry)
+            except Exception:
+                logger.debug("Live transcript finalize failed", exc_info=True)
         if inner_cb is not None:
             inner_cb(event_type, tool_name, preview, args, **kwargs)
 
@@ -304,6 +328,7 @@ def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):
             inner_flush()
 
     _cb._flush = _flush
+    _cb._finalize_before_completion = sprites_profile_cache_sync_disabled()
     return _cb
 
 

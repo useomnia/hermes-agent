@@ -156,3 +156,15 @@ def test_exec_should_name_the_calling_session(toolbox_requests):
 
     exec_headers = [headers for headers in toolbox_requests if "x-request-id" in headers]
     assert exec_headers[0]["x-hermes-session-id"] == SESSION
+
+
+def test_private_toolbox_headers_include_both_current_run_and_session(toolbox_requests):
+    from tools.private_run import PrivateRun, bind_run
+
+    env = _environment()
+    env.toolbox_url = "http://127.0.0.1:8000/internal/toolbox"
+    with bind_run(PrivateRun("opaque")):
+        _in_session(SESSION, lambda: env._request_json("/exec", {"command": "ls"}))
+    assert toolbox_requests[0]["x-hermes-session-id"] == SESSION
+    assert toolbox_requests[0]["x-hermes-run-reference"] == "opaque"
+    assert "X-Hermes-Run-Reference" not in env._identity_headers()

@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from tools.environments.base import BaseEnvironment, _ThreadedProcessHandle
 from tools.environments.file_sync import (
@@ -279,16 +280,20 @@ class SpritesEnvironment(BaseEnvironment):
             delete_fn=self._sprites_delete,
             bulk_upload_fn=self._sprites_bulk_upload,
         )
-        # The harness cache set (web pages, screenshots, worker artifacts,
-        # stdout recovery, ...) is projected under SPRITES_CACHE_ROOT so the
-        # paths `to_agent_visible_cache_path` publishes are readable on the
-        # Toolbox. Synced before every command and before reads under it.
+        from tools.credential_files import sprites_profile_cache_sync_disabled
+
+        # A profile with multiple members cannot share either a file list or
+        # the ledger of what reached one member's Toolbox. A delegated worker
+        # retains its run, and its ledger disappears when that run is released.
         self._cache_sync_lock = threading.Lock()
-        self._cache_sync_manager = FileSyncManager(
-            get_files_fn=iter_sprites_cache_files,
-            upload_fn=self._upload_cache_file,
-            delete_fn=self._delete_cache_files,
-        )
+        if sprites_profile_cache_sync_disabled():
+            self._run_cache_managers = WeakKeyDictionary()
+        else:
+            self._cache_sync_manager = FileSyncManager(
+                get_files_fn=iter_sprites_cache_files,
+                upload_fn=self._upload_cache_file,
+                delete_fn=self._delete_cache_files,
+            )
         self._sync_manager.sync(force=True)
         self.init_session()
 
@@ -305,6 +310,9 @@ class SpritesEnvironment(BaseEnvironment):
         }
         from gateway.session_context import current_session_id
 
+        from tools.private_run import run_headers
+
+        headers.update(run_headers(self.toolbox_url))
         session_id = current_session_id()
         if session_id is not None:
             headers["X-Hermes-Session-Id"] = session_id
@@ -685,15 +693,46 @@ class SpritesEnvironment(BaseEnvironment):
             if result.get("error"):
                 raise SpritesToolboxError("Artifact removal failed")
 
-    def sync_cache_files(self, *, raise_on_error: bool = True) -> None:
+    def _run_cache_manager(self, published_path: str | None) -> FileSyncManager | None:
+        from tools.private_run import current_run
+
+        run = current_run()
+        if run is None:
+            return None
+        state = self._run_cache_managers.get(run)
+        if state is None:
+            if published_path is None:
+                return None
+            files: set[Path] = set()
+            manager = FileSyncManager(
+                get_files_fn=lambda: iter_sprites_cache_files(files),
+                upload_fn=self._upload_cache_file,
+                delete_fn=self._delete_cache_files,
+            )
+            self._run_cache_managers[run] = files, manager
+        else:
+            files, manager = state
+        if published_path is not None:
+            files.add(Path(published_path))
+        return manager
+
+    def sync_cache_files(
+        self, *, raise_on_error: bool = True, published_path: str | None = None,
+    ) -> None:
         """Push new or changed harness cache files to the Toolbox now.
 
         Forced (not rate-limited): callers invoke it right before a read under
         :data:`SPRITES_CACHE_ROOT`, where a stale copy would be a wrong answer.
         """
-        manager = getattr(self, "_cache_sync_manager", None)
-        if manager is not None:
-            with self._cache_sync_lock:
+        if not hasattr(self, "_cache_sync_lock"):
+            return
+        with self._cache_sync_lock:
+            manager = (
+                self._run_cache_manager(published_path)
+                if hasattr(self, "_run_cache_managers")
+                else self._cache_sync_manager
+            )
+            if manager is not None:
                 manager.sync(force=True, raise_on_error=raise_on_error)
 
     def sync_skill_files(self) -> None:

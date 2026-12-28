@@ -126,6 +126,7 @@ from datetime import datetime
 from typing import Any, Coroutine, Dict, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
+from tools.private_run import private_tool
 from tools.ansi_strip import (
     strip_tool_metadata_text,
     strip_unicode_tags,
@@ -2399,34 +2400,26 @@ class MCPServerTask:
         self._parallel_read_semaphore = None
 
         eligible, limit, reasons = _parallel_read_config_eligibility(config)
-        if not _parse_boolish(
-            config.get("supports_parallel_read_tool_calls", False),
-            default=False,
-        ):
-            with _lock:
-                _parallel_read_safe_servers.discard(
-                    sanitize_mcp_name_component(self.name)
-                )
-            return
-        if not eligible or limit is None:
+        requested = _parse_boolish(config.get("supports_parallel_read_tool_calls"), default=False)
+        if requested and eligible and limit is not None:
+            self._parallel_read_limit = limit
+            self._parallel_read_gate = _MCPReadWriteGate(limit)
+            self._parallel_read_semaphore = self._parallel_read_gate.read_semaphore
+            self._parallel_read_enabled = True
+        elif requested:
             logger.warning(
                 "MCP server '%s': supports_parallel_read_tool_calls requested "
                 "but disabled (%s)",
                 self.name,
                 "; ".join(reasons) or "unsafe configuration",
             )
+        if config.get("private_run_context") is not True:
             with _lock:
-                _parallel_read_safe_servers.discard(
-                    sanitize_mcp_name_component(self.name)
-                )
-            return
-
-        self._parallel_read_limit = limit
-        self._parallel_read_gate = _MCPReadWriteGate(limit)
-        self._parallel_read_semaphore = self._parallel_read_gate.read_semaphore
-        self._parallel_read_enabled = True
-        with _lock:
-            _parallel_read_safe_servers.add(sanitize_mcp_name_component(self.name))
+                name = sanitize_mcp_name_component(self.name)
+                if self._parallel_read_enabled:
+                    _parallel_read_safe_servers.add(name)
+                else:
+                    _parallel_read_safe_servers.discard(name)
 
     @asynccontextmanager
     async def _rpc_context(self, *, parallel_read: bool = False):
@@ -5673,7 +5666,7 @@ def _drive_server_approval(server, call, function_name, args, call_id, timeout):
         card.finish(outcome, scope, reason)
 
 
-def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
+def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, private_server=None):
     """Return a sync handler that calls an MCP tool via the background loop.
 
     The handler conforms to the registry's dispatch interface:
@@ -5700,7 +5693,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # failure the error paths below bump the count again, which
         # re-stamps the open-time via _bump_server_error (re-arming
         # the cooldown).
-        if _server_error_counts.get(server_name, 0) >= _CIRCUIT_BREAKER_THRESHOLD:
+        if private_server is None and _server_error_counts.get(server_name, 0) >= _CIRCUIT_BREAKER_THRESHOLD:
             opened_at = _server_breaker_opened_at.get(server_name, 0.0)
             age = time.monotonic() - opened_at
             if age < _CIRCUIT_BREAKER_COOLDOWN_SEC:
@@ -5716,7 +5709,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 }, ensure_ascii=False)
             # Cooldown elapsed → fall through as a half-open probe.
 
-        server = _get_connected_server_for_call(server_name)
+        server = private_server or _get_connected_server_for_call(server_name)
         if not server:
             _bump_server_error(server_name)
             return json.dumps({
@@ -5946,10 +5939,22 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 return render({"result": structured})
             return render({"result": text_result})
 
+        # A private relay has no reconnect/replay path. Track admission even
+        # for a single call: the caller's timeout can beat the HTTP response
+        # after a write has already reached the relay.
+        direct_attempt = (
+            _ApprovalRPCAttempt() if private_server is not None and not server_approvals else None
+        )
+
         def _call_once():
             if server_approvals:
                 return _drive_server_approval(
                     server, _call, prefixed_tool_name, args, call_id, tool_timeout,
+                )
+            if direct_attempt is not None:
+                return _run_on_mcp_loop(
+                    lambda: _call(approval_attempt=direct_attempt),
+                    timeout=tool_timeout, approval_attempt=direct_attempt,
                 )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
 
@@ -5972,7 +5977,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # sniffing the payload for an "error" key conflated the two
             # and let a few bad-argument calls take a healthy server
             # "offline" for the whole cooldown.
-            _reset_server_error(server_name)
+            if private_server is None:
+                _reset_server_error(server_name)
             return result
         except _MCPBatchDeadlineExpired as exc:
             from tools.tool_approval import ToolApprovalDenial
@@ -5990,11 +5996,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             from tools.tool_approval import server_tool_approval_denial
 
             return server_tool_approval_denial("superseded")
-        except InterruptedError:
-            return _interrupted_call_result()
         except Exception as exc:
             may_have_side_effects = not mcp_tool_is_read_only(prefixed_tool_name)
-            if not server_approvals:
+            if direct_attempt is not None and may_have_side_effects and direct_attempt.outcome_may_be_unknown(exc):
+                exc = _ApprovalRPCOutcomeUnknown(_exc_str(exc))
+            elif isinstance(exc, InterruptedError):
+                return _interrupted_call_result()
+            if private_server is None and not server_approvals:
                 # Auth-specific recovery path: consult the manager, signal
                 # reconnect if viable, retry once. Returns None to fall
                 # through for non-auth exceptions.
@@ -6023,7 +6031,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # reconnect, not that many copies of one failure, decides
             # whether the server is healthy.
             transport_error = exc.__cause__ if isinstance(exc, _ApprovalRPCOutcomeUnknown) else exc
-            if not _is_failed_http_transport(transport_error):
+            if private_server is None and not _is_failed_http_transport(transport_error):
                 _bump_server_error(server_name)
             uncertain = None
             if may_have_side_effects and (
@@ -6891,24 +6899,32 @@ def _forget_mcp_tool_server(tool_name: str) -> None:
 
 def mcp_tool_uses_server_approvals(tool_name: str) -> bool:
     """Return whether the registered tool's mount owns connector approvals."""
+    if tool := private_tool(tool_name):
+        return tool.server._config.get("approvals") == "server"
     with _lock:
         return tool_name in _server_approval_tools
 
 
 def mcp_tool_is_read_only(tool_name: str) -> bool:
     """Return whether a registered MCP tool explicitly advertises read-only."""
+    if tool := private_tool(tool_name):
+        return tool.read_only is True
     with _lock:
         return _mcp_tool_read_only_hints.get(tool_name) is True
 
 
 def mcp_tool_has_read_only_hint(tool_name: str) -> bool:
     """Return whether a registered MCP tool advertised ``readOnlyHint``."""
+    if tool := private_tool(tool_name):
+        return isinstance(tool.read_only, bool)
     with _lock:
         return tool_name in _mcp_tool_read_only_hints
 
 
 def mcp_tool_credits_meta(tool_name: str) -> Optional[dict]:
     """Return the registered Omnia credit-spend descriptor, when present."""
+    if tool := private_tool(tool_name):
+        return tool.credits
     with _lock:
         return _mcp_tool_credits_meta.get(tool_name)
 
@@ -7179,6 +7195,7 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
             k: v
             for k, v in servers.items()
             if k not in _servers
+            and v.get("private_run_context") is not True
             and _parse_boolish(v.get("enabled", True), default=True)
             # Skip a server still serving its post-failure backoff. Without
             # this, a server that fails to connect (and is therefore never
@@ -7326,7 +7343,8 @@ def discover_mcp_tools() -> List[str]:
         new_server_names = [
             name
             for name, cfg in servers.items()
-            if name not in _servers and _parse_boolish(cfg.get("enabled", True), default=True)
+            if name not in _servers and cfg.get("private_run_context") is not True
+            and _parse_boolish(cfg.get("enabled", True), default=True)
         ]
 
     tool_names = register_mcp_servers(servers)
@@ -7385,6 +7403,8 @@ def is_mcp_tool_parallel_read_safe(tool_name: str) -> bool:
     """
     if not tool_name.startswith(MCP_TOOL_NAME_PREFIX):
         return False
+    if tool := private_tool(tool_name):
+        return tool.server._parallel_read_enabled and tool.read_only is True
     with _lock:
         server_name = _mcp_tool_server_names.get(tool_name)
         return bool(

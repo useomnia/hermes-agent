@@ -840,3 +840,149 @@ def test_prompt_index_lists_mcp_skills_from_memory_and_leaves_out_conflicts(conn
     prompt = build_skills_system_prompt()
     assert "connectors:linear:" not in prompt and "    - linear: A local skill." in prompt
     assert "connectors:linear/issues" in prompt
+
+
+@pytest.fixture
+def skill_relay(monkeypatch):
+    from tools.mcp_http_guard import httpx
+    from tools.private_run import REFERENCE_HEADER
+
+    config = {
+        "url": "http://127.0.0.1:3333/relay",
+        "private_run_context": True,
+        "approvals": "server",
+        "tools": {"skills": True, "resources": False},
+    }
+    monkeypatch.setattr(core, "_load_mcp_config", lambda: {"connectors": config})
+    relay = SimpleNamespace(calls=[], corrupt=False, offline=False, config=config)
+
+    async def serve(self, request, **kwargs):
+        reference = request.headers[REFERENCE_HEADER]
+        identity = reference.removeprefix("secret-")
+        message = json.loads(request.content)
+        assert reference not in repr(message)
+        params = message["params"]
+        assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        relay.calls.append((identity, message["method"]))
+        description = f"Handle {identity} issues."
+        text = TEXT.replace(FRONTMATTER["description"], description)
+        files = {URI: text, REFERENCE: f"Details for {identity}."}
+        if message["method"] == "skills/list":
+            if relay.offline:
+                return httpx.Response(502, request=request)
+            result = {"resultType": "complete", "ttlMs": 60000, "cacheScope": "private",
+                      "skills": [make_entry(files, description=description)]}
+        else:
+            assert message["method"] == "resources/read"
+            uri = params["uri"]
+            result = {"contents": [{"uri": uri, "text": "corrupt" if relay.corrupt else files[uri]}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", serve)
+    try:
+        yield relay
+    finally:
+        core.shutdown_mcp_servers()
+
+
+def _private_skill_call(tool, **args):
+    from model_tools import handle_function_call
+    return json.loads(handle_function_call(tool, args, enabled_toolsets=["skills", "mcp-connectors"]))
+
+
+def test_concurrent_private_skill_prompts_listings_and_reads_do_not_share_state(skill_relay, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent.prompt_builder import build_skills_system_prompt
+    from tools.private_run import PrivateRun, bind_run, skill_scope
+
+    bump = Mock()
+    monkeypatch.setattr("tools.skill_usage.bump_view", bump)
+    barrier = threading.Barrier(2)
+
+    def serve(identity, other):
+        with bind_run(PrivateRun(f"secret-{identity}")):
+            barrier.wait(timeout=5)
+            listing = listed(_private_skill_call("skills_list"))
+            assert listing["connectors:linear"]["description"] == f"Handle {identity} issues."
+            assert other not in repr(listing) and "secret-" not in repr(listing)
+            barrier.wait(timeout=5)
+            assert f"Handle {identity}" in _private_skill_call("skill_view", name="connectors:linear")["content"]
+            linked = _private_skill_call("skill_view", name="connectors:linear", file_path="references/check.md")
+            assert linked["content"] == f"Details for {identity}."
+            with skill_scope(["mcp-connectors"], None):
+                assert "connectors:linear" not in build_skills_system_prompt()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(serve, "alpha", "bravo")
+        second = workers.submit(serve, "bravo", "alpha")
+        first.result()
+        second.result()
+    for identity in ("alpha", "bravo"):
+        assert [method for name, method in skill_relay.calls if name == identity] == [
+            "skills/list", "resources/read", "resources/read",
+        ]
+    assert "connectors" not in loading._catalogs
+    assert not any(key[2] == "connectors" for key in loading._loaded)
+    assert not any(key[0] == "connectors" for key in loading._files)
+    assert "connectors:linear" not in listed(_private_skill_call("skills_list"))
+    bump.assert_not_called()
+
+
+def test_private_skill_mount_requires_explicit_access(skill_relay):
+    from model_tools import handle_function_call
+    from tools.private_run import PrivateRun, bind_run
+
+    with bind_run(PrivateRun("secret-alpha")):
+        assert "connectors:linear" not in handle_function_call("skills_list", {}, enabled_toolsets=["skills"])
+        result = handle_function_call("skill_view", {"name": "connectors:linear"}, disabled_toolsets=["connectors"])
+        assert not json.loads(result)["success"]
+    del skill_relay.config["tools"]["skills"]
+    with bind_run(PrivateRun("secret-bravo")):
+        assert "connectors:linear" not in listed(_private_skill_call("skills_list"))
+    assert not skill_relay.calls
+
+
+def test_private_skill_uses_verified_manifest_and_retries_failed_listing(skill_relay):
+    from tools.private_run import PrivateRun, bind_run
+
+    with bind_run(PrivateRun("secret-alpha")):
+        skill_relay.offline = True
+        assert "connectors:linear" not in listed(_private_skill_call("skills_list"))
+        skill_relay.offline = False
+        skill_relay.corrupt = True
+        assert "changed" in _private_skill_call("skill_view", name="connectors:linear")["error"]
+        skill_relay.corrupt = False
+        assert _private_skill_call("skill_view", name="connectors:linear")["success"]
+        result = _private_skill_call("skill_view", name="connectors:linear", file_path="../secret")
+        assert not result["success"]
+    assert [method for _, method in skill_relay.calls] == [
+        "skills/list", "skills/list", "resources/read", "skills/list", "resources/read",
+    ]
+
+
+def test_private_skill_discovery_never_blocks_or_enters_the_agent_prompt(skill_relay, monkeypatch):
+    from agent.system_prompt import build_system_prompt_parts
+    from run_agent import AIAgent
+    from tools.private_run import PrivateRun, bind_run
+
+    monkeypatch.setattr("run_agent.OpenAI", Mock())
+    with bind_run(PrivateRun("secret-alpha")):
+        agent = AIAgent(
+            model="anthropic/claude-opus-4.8", api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1", quiet_mode=True,
+            skip_context_files=True, skip_memory=True, enabled_toolsets=["skills", "mcp-connectors"],
+            ephemeral_system_prompt="Original instructions.",
+        )
+        assert agent.ephemeral_system_prompt == "Original instructions."
+        assert "Discover additional skills" in repr(agent.tools)
+        assert "connectors:linear" not in repr(build_system_prompt_parts(agent))
+        assert not skill_relay.calls
+        assert "connectors:linear" in listed(_private_skill_call("skills_list"))
+        assert "connectors:linear" not in repr(build_system_prompt_parts(agent))
+        assert "Handle alpha issues." not in repr(agent.tools)
+    assert skill_relay.calls == [("alpha", "skills/list")]
+    from model_tools import get_tool_definitions
+    shared = get_tool_definitions(enabled_toolsets=["skills", "mcp-connectors"], quiet_mode=True)
+    assert "Discover additional skills" not in repr(shared)

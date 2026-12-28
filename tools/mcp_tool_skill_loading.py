@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 from tools.mcp_tool_skills import (SkillEntry, SkillVerificationError, _verify_frontmatter, parse_entry, read_verified,
                                    send, supports_skills)
+from tools.private_run import current_run, private_skill_servers, skill_scope
 from tools.registry import tool_error
 
 logger = logging.getLogger("tools.mcp_tool")
@@ -182,15 +183,26 @@ def _build_catalog(server, started: float, listing: dict) -> _Catalog:
     return _Catalog(_identity(server), started, expires, skills)
 
 
+def _skill_state(server):
+    """Private mounts keep listings and grants on the run, never in shared caches."""
+    if server._config.get("private_run_context") is True:
+        run = current_run()
+        if run is None or private_skill_servers().get(server.name) is not server:
+            raise RuntimeError("Mismatched MCP skill run")
+        return run.catalog.skill_catalogs, run.catalog.loaded_skills
+    return _catalogs, _loaded
+
+
 def _store(server, catalog: _Catalog) -> _Catalog:
     """Adopt a listing unless a newer one already landed; a changed or dropped skill loses its loads."""
+    catalogs, loaded = _skill_state(server)
     with _lock:
-        current = _catalogs.get(server.name)
+        current = catalogs.get(server.name)
         if current is not None and current.identity == catalog.identity and current.started > catalog.started:
             return current
-        _catalogs[server.name] = catalog
+        catalogs[server.name] = catalog
         revisions = {skill.entry.uri: skill.entry.revision for skill in catalog.skills.values()}
-        _loaded.difference_update({k for k in _loaded if k[2] == server.name
+        loaded.difference_update({k for k in loaded if k[2] == server.name
                                    and (k[3] != catalog.identity or revisions.get(k[4]) != k[5])})
     return catalog
 
@@ -242,6 +254,10 @@ def _run(server, op: str, rpc, timeout: float | None = None) -> dict:
     """
     from tools import mcp_tool as core
 
+    if server._config.get("private_run_context") is True:
+        core._ensure_mcp_loop()
+        timeout = server.tool_timeout if timeout is None else min(timeout, server.tool_timeout)
+
     async def call():
         core._mark_server_call_started(server)
         async with server._rpc_context():
@@ -273,12 +289,16 @@ def _catalog(server_name: str, deadline: float | None = None) -> _Catalog | None
     the current connection; past the deadline an expired listing is not refreshed.
     """
     from tools import mcp_tool as core
-    with core._lock:
-        server = core._servers.get(server_name)
-    if server is None or not _enabled(server):
-        return None
+    private_server = private_skill_servers().get(server_name)
+    server = private_server
+    if server is None:
+        with core._lock:
+            server = core._servers.get(server_name)
+        if server is None or not _enabled(server):
+            return None
+    catalogs, _ = _skill_state(server)
     with _lock:
-        catalog = _catalogs.get(server_name)
+        catalog = catalogs.get(server_name)
     if catalog is not None and catalog.identity == _identity(server) and catalog.is_current():
         return catalog
     timeout = None if deadline is None else deadline - time.monotonic()
@@ -286,7 +306,7 @@ def _catalog(server_name: str, deadline: float | None = None) -> _Catalog | None
         logger.warning("MCP server '%s': skills/list skipped: no time left to re-read its listing", server_name)
         return None
     try:
-        if deadline is None:
+        if deadline is None and private_server is None:
             server = core._get_connected_server_for_call(server_name)
         if server is None or server.session is None:
             logger.warning("MCP server '%s': skills/list failed: server is not connected", server_name)
@@ -309,7 +329,7 @@ def _catalog(server_name: str, deadline: float | None = None) -> _Catalog | None
 def _server_names() -> list[str]:
     from tools import mcp_tool as core
     with core._lock:
-        return list(core._servers)
+        return list(dict.fromkeys([*core._servers, *private_skill_servers()]))
 
 
 def list_skills(deadline: float | None = None) -> list[McpSkill]:
@@ -333,7 +353,10 @@ INDEX_LISTING_BUDGET_S = 2.0
 
 def index_skills() -> list[McpSkill]:
     """MCP skills for a session's skills index, re-reading expired listings within a short budget."""
-    return list_skills(deadline=time.monotonic() + INDEX_LISTING_BUDGET_S)
+    # This index may be persisted or memoized across runs, even if a hook
+    # requests a rebuild while handling a private skill.
+    with skill_scope([], None):
+        return list_skills(deadline=time.monotonic() + INDEX_LISTING_BUDGET_S)
 
 
 def find(name: str) -> McpSkill | None:
@@ -366,8 +389,10 @@ def name_conflicts(names, roots) -> set[str]:
 
 def _origins() -> set[str]:
     owner = _owner()
+    run = current_run()
     with _lock:
-        return {key[2] for key in _loaded if key[:2] == owner}
+        grants = _loaded if run is None else _loaded | run.catalog.loaded_skills
+        return {key[2] for key in grants if key[:2] == owner}
 
 
 def resource_read_gate(server_name: str, uri: str) -> str | None:
@@ -421,13 +446,15 @@ def _read_file(server, skill: McpSkill, uri: str) -> dict | None:
     resource = entry.resource(uri)  # no I/O for unlisted files
     identity = _identity(server)
     key = (server.name, identity, uri, resource["digest"])
+    catalogs, _ = _skill_state(server)
+    private = catalogs is not _catalogs
     with _lock:
         # The current listing must still contain the approved manifest after consent.
-        catalog = _catalogs.get(server.name)
+        catalog = catalogs.get(server.name)
         if (catalog is None or catalog.identity != identity or catalog.skills.get(skill.name) != skill
                 or (catalog.expires is not None and not catalog.is_current())):
             return None
-        cached = _files.get(key)
+        cached = None if private else _files.get(key)
         if cached is not None:
             _files.move_to_end(key)
     if cached is not None:
@@ -442,7 +469,7 @@ def _read_file(server, skill: McpSkill, uri: str) -> dict | None:
             return {"verification_error": str(exc)}
 
     payload = _run(server, "resources/read", read)
-    if "error" in payload or "verification_error" in payload:
+    if private or "error" in payload or "verification_error" in payload:
         return payload
     with _lock:
         if key not in _files:
@@ -453,12 +480,13 @@ def _read_file(server, skill: McpSkill, uri: str) -> dict | None:
     return payload
 
 
-def _expire(server_name: str) -> None:
+def _expire(server) -> None:
     """Make the next skills_list or skill_view re-read this server's listing."""
+    catalogs, _ = _skill_state(server)
     with _lock:
-        catalog = _catalogs.get(server_name)
+        catalog = catalogs.get(server.name)
         if catalog is not None:
-            _catalogs[server_name] = _Catalog(catalog.identity, catalog.started, 0.0, catalog.skills)
+            catalogs[server.name] = _Catalog(catalog.identity, catalog.started, 0.0, catalog.skills)
 
 
 def _failure(error: str) -> dict:
@@ -468,7 +496,7 @@ def _failure(error: str) -> dict:
 def view(skill: McpSkill, file_path: str | None = None) -> dict:
     """Load a skill's SKILL.md, or one file of its manifest, through its server."""
     from tools.mcp_tool import _get_connected_server_for_call
-    server = _get_connected_server_for_call(skill.server)
+    server = private_skill_servers().get(skill.server) or _get_connected_server_for_call(skill.server)
     if server is None or server.session is None:
         return _failure(f"MCP server '{skill.server}' is not connected, so skill '{skill.name}' cannot be loaded now.")
     entry = skill.entry
@@ -482,8 +510,9 @@ def view(skill: McpSkill, file_path: str | None = None) -> dict:
                 "hint": "Use an exact file_path from available_files."}
 
     key = (*_owner(), server.name, _identity(server), entry.uri, entry.revision)
+    _, grants = _skill_state(server)
     with _lock:
-        loaded = key in _loaded
+        loaded = key in grants
     # Acting on another server's skills asks again, even for an approved skill or a server-approved mount.
     if (not loaded or _origins() - {server.name}) and not _approve(server, entry):
         return _failure("The user did not approve this MCP skill. Do not retry without user direction.")
@@ -496,12 +525,12 @@ def view(skill: McpSkill, file_path: str | None = None) -> dict:
         return _failure(f"Skill '{skill.name}' is unavailable from MCP server '{server.name}'. Try again later.")
     if "verification_error" in payload:
         logger.warning("MCP skill %s: %s failed verification: %s", skill.name, uri, payload["verification_error"])
-        _expire(server.name)
+        _expire(server)
         return _failure(f"Skill '{skill.name}' changed on its server while loading. Load it again.")
     if "error" in payload:
         return _failure(f"Could not load skill '{skill.name}' from MCP server '{server.name}'. Try again later.")
     with _lock:
-        _loaded.add(key)
+        grants.add(key)
 
     content = payload.get("content")
     if content is None:

@@ -29,6 +29,10 @@ class MCPTransportFailedError(RuntimeError):
     """The session's transport ended before the call completed; it was not replayed."""
 
 
+class MCPIncompleteReplyError(RuntimeError):
+    """HTTP completed without a matching RPC reply. Reconnecting cannot recover it."""
+
+
 def describe_transport_failure(failure: Optional[BaseException]) -> str:
     """Name the HTTP status or transport error that ended a session."""
     if failure is None:
@@ -104,7 +108,7 @@ _MAYBE_LANDED_STATUSES = frozenset({502, 504})
 
 def outcome_may_be_unknown(error: BaseException) -> bool:
     """Return True if the call failed after its request may have reached the server."""
-    if isinstance(error, MCPTransportFailedError):
+    if isinstance(error, (MCPTransportFailedError, MCPIncompleteReplyError)):
         return True
     data = _isolated_failure_data(error) or {}
     if data.get("httpStatus") in _MAYBE_LANDED_STATUSES:

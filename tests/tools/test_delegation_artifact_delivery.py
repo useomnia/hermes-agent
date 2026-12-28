@@ -89,7 +89,11 @@ def pair(tmp_path, monkeypatch):
             path = stored_path(query["path"][0])
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-            requests.append({"operation": "raw-write", "path": query["path"][0]})
+            requests.append({
+                "operation": "raw-write", "path": query["path"][0],
+                "reference": self.headers.get("X-Hermes-Run-Reference"),
+                "session": self.headers.get("X-Hermes-Session-Id"),
+            })
             self.reply({"bytesWritten": len(data)})
 
         def reply(self, result):
@@ -120,6 +124,244 @@ def pair(tmp_path, monkeypatch):
     server.shutdown()
     server.server_close()
     thread.join(timeout=5)
+
+
+@pytest.fixture
+def shared_pair(pair, monkeypatch):
+    home, toolbox, env, requests = pair
+    monkeypatch.setenv("SPRITES_DISABLE_PROFILE_CACHE_SYNC", "1")
+    monkeypatch.setattr(SpritesEnvironment, "init_session", lambda self: None)
+    return home, toolbox, _replace_environment(env, monkeypatch), requests
+
+
+def _replace_environment(env, monkeypatch):
+    from tools import file_tools, terminal_tool
+
+    shared = SpritesEnvironment(env.toolbox_url, env.bearer_token, env.brand)
+    monkeypatch.setattr(terminal_tool, "_active_environments", {"default": shared})
+    monkeypatch.setattr(file_tools, "_file_ops_cache", {"default": SpritesFileOperations(shared)})
+    return shared
+
+
+def test_shared_sprites_sync_only_the_current_runs_published_files(shared_pair, monkeypatch):
+    from tools.credential_files import publish_cache_path
+    from tools.private_run import PrivateRun, bind_run
+
+    home, toolbox, env, requests = shared_pair
+    ana, jorge = PrivateRun("ana"), PrivateRun("jorge")
+    cache = home / "cache/delegation"
+    cache.mkdir(parents=True)
+    log = cache / "task.log"
+    log.write_text("first")
+    (cache / "other.log").write_text("another member")
+    skills = []
+    monkeypatch.setattr(env._sync_manager, "sync", lambda **kw: skills.append(kw))
+    with bind_run(ana):
+        path = publish_cache_path(str(log))
+    assert path == f"{SPRITES_DELEGATION_ROOT}/task.log"
+    assert from_agent_visible_cache_path(path) == path
+    assert (toolbox / path.lstrip("/")).read_text() == "first"
+    log.write_text("second observation")
+    with bind_run(jorge):
+        env._before_execute()
+        env.sync_projected_path(path)
+        env.sync_cache_files()
+    env._before_execute()
+    assert len(skills) == 2
+    assert [r["reference"] for r in requests] == ["ana"]
+    with bind_run(ana):
+        env.sync_projected_path(path)
+        env._before_execute()
+    assert (toolbox / path.lstrip("/")).read_text() == "second observation"
+    # Even identical files need a separate first transfer to another member.
+    with bind_run(jorge):
+        assert publish_cache_path(str(log)) == path
+    assert [(r["reference"], r["path"]) for r in requests] == [
+        ("ana", path), ("ana", path), ("jorge", path),
+    ]
+    log.unlink()
+    with bind_run(PrivateRun("next")):
+        env.sync_cache_files()
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize(("outcome", "upload_failed", "expired"), [
+    ("completed", False, False),
+    ("error", False, False),
+    ("timeout", False, False),
+    ("completed", True, False),
+    ("completed", False, True),
+])
+def test_detached_worker_publishes_final_log_before_any_terminal_signal(
+    shared_pair, monkeypatch, outcome, upload_failed, expired,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tools import async_delegation, delegate_tool
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_context_to_thread
+
+    _, toolbox, env, requests = shared_pair
+    parent = MagicMock(_delegate_depth=0, session_id="parent", _interrupt_requested=False,
+                       _active_children=[], _active_children_lock=None)
+    dispatch, observations = {}, []
+
+    def capture(**record):
+        dispatch.update(record, runner=propagate_context_to_thread(record["runner"]))
+        return {"status": "dispatched", "delegation_id": record["delegation_id"]}
+
+    def run_conversation(*, stream_callback, **kwargs):
+        stream_callback("text-only reply")
+        if outcome == "timeout":
+            raise TimeoutError("deadline")
+        if outcome == "error":
+            raise RuntimeError("worker failed")
+        return {"completed": True, "final_response": "done", "api_calls": 1}
+
+    def observe(label):
+        payloads, _ = async_delegation._progress_report_payload(dispatch, 0)
+        observations.append((label, payloads[0]["status"], len(requests)))
+
+    def callback(event, *args, **kwargs):
+        if event == "subagent.complete":
+            observe("event" if "_terminal_entry" not in kwargs else "leaked internal entry")
+
+    child = SimpleNamespace(
+        _subagent_id="worker", _delegate_role="leaf", session_id="child",
+        run_conversation=run_conversation, tool_progress_callback=callback,
+        get_activity_summary=lambda: {"api_call_count": 1}, close=lambda: observe("closed"),
+    )
+    creds = dict(model="m", provider=None, base_url=None, api_key=None, api_mode=None)
+    monkeypatch.setattr(delegate_tool, "_build_child_agent", lambda **kw: child)
+    monkeypatch.setattr(delegate_tool, "_resolve_delegation_credentials", lambda *args: creds)
+    monkeypatch.setattr(async_delegation, "_current_origin_turn_id", lambda: "parent-turn")
+    monkeypatch.setattr(async_delegation, "dispatch_async_delegation_batch", capture)
+    monkeypatch.setattr(async_delegation, "request_progress_flush", lambda: observe("sweep"))
+
+    with bind_run(PrivateRun("ana")):
+        result = json.loads(delegate_tool.delegate_task(goal="report", background=True, parent_agent=parent))
+    assert result["status"] == "dispatched"
+    path = result["live_transcripts"][0]
+    log = toolbox / path.lstrip("/")
+    assert "goal: report" in log.read_text()
+
+    if expired:
+        # A text-only worker can outlive its idle terminal environment.
+        env = _replace_environment(env, monkeypatch)
+    upload = env._write_raw_artifact
+
+    def final_upload(path, data):
+        observe("upload")
+        if upload_failed:
+            raise SpritesToolboxError("offline")
+        upload(path, data)
+
+    monkeypatch.setattr(env, "_write_raw_artifact", final_upload)
+    with bind_run(PrivateRun("jorge")), ThreadPoolExecutor(max_workers=1) as pool:
+        combined = pool.submit(dispatch["runner"]).result(timeout=5)
+        env.sync_projected_path(path)
+
+    assert combined["results"][0]["status"] == outcome
+    count = 1 if upload_failed else 2
+    assert observations == [
+        ("upload", "running", 1), ("event", "running", count),
+        ("sweep", outcome, count), ("closed", outcome, count),
+    ]
+    assert [r["reference"] for r in requests] == ["ana"] * count
+    content = Path(child._live_transcript_path).read_text()
+    assert "text-only reply" in content and content.count(f"end status={outcome}") == 1
+    if not upload_failed:
+        assert log.read_text() == content
+
+
+def test_parallel_workers_publish_transcripts_with_dispatch_session_and_run(shared_pair, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from gateway.session_context import bound_session_id, current_session_id
+    from tools import delegate_tool
+    from tools.private_run import PrivateRun, bind_run
+
+    _, toolbox, _, requests = shared_pair
+    parent = MagicMock(_delegate_depth=0, session_id="parent", _interrupt_requested=False,
+                       _active_children=[], _active_children_lock=None)
+
+    def build(task_index, **kwargs):
+        def run_conversation(*, stream_callback, **kwargs):
+            assert current_session_id() == f"child-{task_index}"
+            stream_callback(f"finished {task_index}")
+            return {"completed": True, "final_response": "done", "api_calls": 1}
+
+        return SimpleNamespace(
+            _subagent_id=f"worker-{task_index}", _delegate_role="leaf",
+            session_id=f"child-{task_index}", run_conversation=run_conversation,
+            tool_progress_callback=None, close=lambda: None,
+        )
+
+    creds = dict(model="m", provider=None, base_url=None, api_key=None, api_mode=None)
+    monkeypatch.setattr(delegate_tool, "_build_child_agent", build)
+    monkeypatch.setattr(delegate_tool, "_resolve_delegation_credentials", lambda *args: creds)
+    tasks = [{"goal": "first"}, {"goal": "second"}]
+    with bound_session_id("parent"), bind_run(PrivateRun("ana")):
+        result = json.loads(delegate_tool.delegate_task(tasks=tasks, parent_agent=parent))
+        assert current_session_id() == "parent"
+
+    assert [entry["status"] for entry in result["results"]] == ["completed", "completed"]
+    for entry in result["results"]:
+        path = entry["live_transcript"]
+        content = (toolbox / path.lstrip("/")).read_text()
+        assert f"finished {entry['task_index']}" in content and "end status=completed" in content
+        writes = [r for r in requests if r["path"] == path]
+        assert len(writes) >= 2
+        assert {(r["session"], r["reference"]) for r in writes} == {("parent", "ana")}
+
+
+def test_shared_sprites_do_not_publish_unbound_or_unsafe_files(shared_pair, monkeypatch):
+    from tools.credential_files import publish_cache_path
+    from tools.private_run import PrivateRun, bind_run
+
+    home, _, env, requests = shared_pair
+    directory = home / "cache/web"
+    directory.mkdir(parents=True)
+    source = directory / "secret.md"
+    source.write_text("other run")
+    publish_cache_path(str(source))
+    alias = directory / "alias.md"
+    alias.symlink_to(source)
+    nested = directory / "nested"
+    nested.symlink_to(directory, target_is_directory=True)
+    with bind_run(PrivateRun("ana")):
+        publish_cache_path(str(alias))
+        publish_cache_path(str(nested / source.name))
+        monkeypatch.setattr(file_sync, "SPRITES_CACHE_FILE_MAX_BYTES", 4)
+        publish_cache_path(str(source))
+        env.sync_cache_files()
+    assert requests == []
+
+
+def test_shared_sprites_retry_publication_only_for_the_original_run(shared_pair, monkeypatch):
+    from tools.private_run import PrivateRun, bind_run
+    from tools.thread_context import propagate_origin_context_to_thread
+
+    _, toolbox, env, requests = shared_pair
+    ana = PrivateRun("ana")
+
+    def offline(*args):
+        raise SpritesToolboxError("offline")
+
+    with bind_run(ana):
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(env, "_write_raw_artifact", offline)
+            path = _spill_summary_to_file(0, "private summary")
+        resume = propagate_origin_context_to_thread(env.sync_cache_files)
+    with bind_run(PrivateRun("jorge")):
+        env.sync_projected_path(path)
+        assert requests == []
+        resume()
+    assert [r["reference"] for r in requests] == ["ana"]
+    assert (toolbox / path.lstrip("/")).read_text() == "private summary"
 
 
 def test_summary_path_can_be_read_completely_from_toolbox(pair):
@@ -333,6 +575,7 @@ def test_symlinked_profile_home_still_maps(tmp_path, monkeypatch):
     page.write_text("stored")
     assert to_agent_visible_cache_path(str(page)) == f"{SPRITES_CACHE_ROOT}/web/page.md"
     assert to_agent_visible_cache_path(str(page.resolve())) == f"{SPRITES_CACHE_ROOT}/web/page.md"
+    assert iter_sprites_cache_files({page.resolve()}) == [(str(page), f"{SPRITES_CACHE_ROOT}/web/page.md")]
 
 
 def test_paths_are_not_translated_on_other_backends(tmp_path, monkeypatch):

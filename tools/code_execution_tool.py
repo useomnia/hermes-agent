@@ -569,7 +569,7 @@ def _mcp_stub_source(tool_name: str) -> Optional[str]:
 
     return (
         f"def {tool_name}(**kwargs):\n"
-        f'    """{doc}"""\n'
+        f"    {doc!r}\n"
         f"    return _call({tool_name!r}, kwargs)\n"
     )
 

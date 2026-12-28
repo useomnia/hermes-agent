@@ -428,9 +428,17 @@ _CACHE_DIRS: list[tuple[str, str]] = [
 # directory: files under it are deliverables the reply may hand over as
 # ``sandbox:`` links, and the Omnio proxy refuses hidden path segments. Every
 # cache producer that hands the model a path goes through
-# :func:`publish_cache_path`; the Sprites environment syncs the same set before
-# commands and reads.
+# :func:`publish_cache_path` so a shared profile can project only files
+# published by the current run.
 OMNIO_TOOLBOX_CACHE_BASE = "/tmp/omnio-session"
+
+
+def sprites_profile_cache_sync_disabled() -> bool:
+    """Keep the harness profile's cache private on multi-user Sprites."""
+    from utils import env_var_enabled
+
+    return env_var_enabled("SPRITES_DISABLE_PROFILE_CACHE_SYNC")
+
 
 def publish_cache_path(host_path: str) -> str:
     """Return the path the AGENT should be given for a host cache file, with
@@ -448,7 +456,7 @@ def publish_cache_path(host_path: str) -> str:
         try:
             from tools.file_tools import _get_file_ops
 
-            _get_file_ops().env.sync_cache_files()
+            _get_file_ops().env.sync_cache_files(published_path=host_path)
         except Exception:
             logger.warning("Cache publication failed; read-time sync will retry", exc_info=True)
     return agent_path
@@ -529,6 +537,8 @@ def from_agent_visible_cache_path(
     """
     backend = _terminal_backend()
     if backend == "sprites":
+        if sprites_profile_cache_sync_disabled():
+            return container_path
         container_base = OMNIO_TOOLBOX_CACHE_BASE
     elif backend != "docker":
         return container_path

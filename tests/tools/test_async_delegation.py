@@ -2009,3 +2009,27 @@ def test_terminal_tick_hook_failure_is_swallowed(monkeypatch):
     assert evt is not None
     assert evt["status"] == "completed"
     assert calls and calls[0]["status"] == "completed"
+
+
+def test_private_worker_keeps_original_run_after_parent_returns():
+    from tools.private_run import PrivateRun, bind_run, run_headers
+
+    release = threading.Event()
+    calls = []
+
+    def runner():
+        assert release.wait(timeout=5)
+        calls.append(run_headers("http://127.0.0.1:99/relay"))
+        return {"status": "completed", "summary": "done"}
+
+    with bind_run(PrivateRun("private-alpha")):
+        handle = ad.dispatch_async_delegation(
+            goal="review", context="", toolsets=["web"], role="leaf", model="test-model",
+            session_key="session", runner=runner, max_async_children=3,
+        )
+    with bind_run(PrivateRun("private-bravo")):
+        release.set()
+        event = _drain_one()
+    assert event["summary"] == "done"
+    assert calls == [{"X-Hermes-Run-Reference": "private-alpha"}]
+    assert "private-alpha" not in repr((handle, event))

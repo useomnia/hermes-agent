@@ -252,7 +252,12 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
         except Exception:  # noqa: BLE001 — unresolved path: let is_file() fail downstream
             return p
 
-    from tools.credential_files import from_agent_visible_cache_path
+    from tools.credential_files import from_agent_visible_cache_path, sprites_profile_cache_sync_disabled
+
+    # Neither a Toolbox alias nor an absolute host path proves which member
+    # owns an image in a shared profile. Let the authenticated sandbox read it.
+    if _is_sprites_terminal_backend() and sprites_profile_cache_sync_disabled():
+        return None
 
     host_candidate = Path(from_agent_visible_cache_path(str(p)))
     try:
