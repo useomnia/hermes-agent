@@ -214,13 +214,7 @@ metadata:
 
 2. **发现：** `hermes config migrate` 扫描所有已启用的 skill，找出未配置的项并提示用户。配置项也会在 `hermes config show` 的"Skill Settings"部分显示。
 
-3. **运行时注入：** Skill 加载时，其 config 值会被解析并追加到 skill 消息中：
-   ```
-   [Skill config (from ~/.hermes/config.yaml):
-     myplugin.path = /home/user/my-data
-   ]
-   ```
-   Agent 无需自行读取 `config.yaml` 即可看到已配置的值。
+3. **隐私保护。** Hermes 不会把本地配置值添加到 skill 消息中。CLI 将配置项及其默认值中的环境变量引用视为普通文本。要指定相对于工具主目录的路径，请使用 `~/`。
 
 4. **手动配置：** 用户也可直接设置值：
    ```bash
