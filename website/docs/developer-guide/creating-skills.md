@@ -219,13 +219,7 @@ Each entry supports:
 
 2. **Discovery:** `hermes config migrate` scans all enabled skills, finds unconfigured settings, and prompts the user. Settings also appear in `hermes config show` under "Skill Settings."
 
-3. **Runtime injection:** When a skill loads, its config values are resolved and appended to the skill message:
-   ```
-   [Skill config (from ~/.hermes/config.yaml):
-     myplugin.path = /home/user/my-data
-   ]
-   ```
-   The agent sees the configured values without needing to read `config.yaml` itself.
+3. **Privacy.** Skill messages omit local settings. The CLI treats environment variable references in skill settings and defaults as literal text. Use `~/` for a path relative to the tool's home directory.
 
 4. **Manual setup:** Users can also set values directly:
    ```bash

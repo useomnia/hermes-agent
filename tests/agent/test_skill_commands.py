@@ -590,6 +590,36 @@ Generate some audio.
         assert "AudioCraft" in msg
         assert "compose" in msg
 
+    def test_skill_messages_keep_local_settings_private(self, tmp_path, monkeypatch):
+        from agent.skill_commands import build_stacked_skill_invocation_message
+
+        monkeypatch.setattr(
+            "agent.skill_utils._load_raw_config",
+            lambda: {"skills": {"config": {"wiki": {"path": "private-setting-marker"}}}},
+        )
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(
+                tmp_path,
+                "wiki",
+                frontmatter_extra=(
+                    "metadata:\n  hermes:\n    config:\n"
+                    "      - key: wiki.path\n        description: Wiki directory\n"
+                ),
+                body="Summarize the wiki.",
+            )
+            scan_skill_commands()
+            direct = build_skill_invocation_message("/wiki", "weekly")
+            stacked, names, missing = build_stacked_skill_invocation_message(["/wiki"])
+            preloaded, active, skipped = build_preloaded_skills_prompt(["wiki"])
+
+        assert names == active == ["wiki"]
+        assert missing == skipped == []
+        assert direct and "weekly" in direct
+        for message in (direct, stacked, preloaded):
+            assert "Summarize the wiki." in message
+            assert "private-setting-marker" not in message
+            assert "[Skill config" not in message
+
     def test_builds_message(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
             _make_skill(tmp_path, "test-skill")
@@ -890,14 +920,14 @@ class TestInlineShellExpansion:
                 return_value={"template_vars": True, "inline_shell": True,
                               "inline_shell_timeout": 5},
             ),
-            patch("agent.skill_commands._inject_skill_config") as inject,
+            patch("agent.skill_utils.resolve_skill_config_values") as resolve,
         ):
             msg = _build_skill_message(loaded, None, "note", session_id="sess-1")
 
         assert "!`echo INLINE_RAN`" in msg
         assert "INLINE_RAN." not in msg.replace("!`echo INLINE_RAN`", "")
         assert "${HERMES_SESSION_ID}" in msg
-        inject.assert_not_called()
+        resolve.assert_not_called()
 
     def test_inline_shell_runs_in_skill_directory(self, tmp_path):
         """Inline snippets get the skill dir as CWD so relative paths work."""

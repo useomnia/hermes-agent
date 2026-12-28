@@ -368,6 +368,13 @@ def _load_raw_config() -> Dict[str, Any]:
     return parsed
 
 
+def skill_authoring_enabled() -> bool:
+    """Whether this process offers skill authoring and accepts skill writes."""
+    from utils import env_var_enabled
+
+    return not env_var_enabled("OMNIO_SKILL_AUTHORING_DISABLED")
+
+
 def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     """Read disabled skill names from config.yaml.
 
@@ -746,19 +753,17 @@ def _resolve_dotpath(config: Dict[str, Any], dotted_key: str):
     return current
 
 
-_HOME_VAR_RE = re.compile(r"\$(?:\{HOME\}|HOME)(?=$|[/\\])")
+def _expand_skill_home(value: str) -> str:
+    """Resolve only a leading home shorthand against the tool home."""
+    if value != "~" and not value.startswith(("~/", "~\\")):
+        return value
 
-
-def _expand_skill_config_path(value: str) -> str:
-    """Expand skill defaults against tool HOME, not the gateway account."""
     from hermes_constants import get_subprocess_home
 
-    tool_home = "/home" if os.getenv("TERMINAL_ENV", "").strip().lower() == "sprites" else get_subprocess_home()
-    if tool_home:
-        if value == "~" or value.startswith(("~/", "~\\")):
-            value = tool_home + value[1:]
-        value = _HOME_VAR_RE.sub(lambda _match: tool_home, value)
-    return os.path.expanduser(os.path.expandvars(value))
+    if os.getenv("TERMINAL_ENV", "").strip().lower() == "sprites":
+        return "/home" + value[1:]
+    home = get_subprocess_home() or os.path.expanduser("~")
+    return home + value[1:]
 
 
 def resolve_skill_config_values(
@@ -769,7 +774,7 @@ def resolve_skill_config_values(
     Skill config is stored under ``skills.config.<key>`` in config.yaml.
     Returns a dict mapping **logical** keys (as declared by skills) to their
     current values (or the declared default if the key isn't set).
-    Path values are expanded via ``os.path.expanduser``.
+    Environment references are literal text, including in defaults.
     """
     config = _load_raw_config()
 
@@ -782,11 +787,7 @@ def resolve_skill_config_values(
         if value is None or (isinstance(value, str) and not value.strip()):
             value = var.get("default", "")
 
-        # Expand ~ in path-like values
-        if isinstance(value, str) and ("~" in value or "$" in value):
-            value = _expand_skill_config_path(value)
-
-        resolved[logical_key] = value
+        resolved[logical_key] = _expand_skill_home(value) if isinstance(value, str) else value
 
     return resolved
 

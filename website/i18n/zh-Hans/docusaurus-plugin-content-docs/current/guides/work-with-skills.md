@@ -147,19 +147,18 @@ skill_view("writing-plans")
 metadata:
   hermes:
     config:
-      - key: tenor.api_key
-        description: "Tenor API key for GIF search"
-        prompt: "Enter your Tenor API key"
-        url: "https://developers.google.com/tenor/guides/quickstart"
+      - key: wiki.path
+        description: "本地知识库目录"
+        default: "~/wiki"
 ```
 
-当带有配置的 skill 首次加载时，Hermes 会提示你输入相应值，并将其存储在 `config.yaml` 的 `skills.config.*` 下。
+运行 `hermes config migrate` 即可设置这些选项。Hermes 将设置保存在 `config.yaml` 的 `skills.config.*` 下，不会把设置值添加到 skill 消息中。请勿在这里保存密钥。
 
 通过 CLI 管理 skill 配置：
 
 ```bash
-# 对特定 skill 进行交互式配置
-hermes skills config gif-search
+# 配置知识库目录
+hermes config set skills.config.wiki.path ~/wiki
 
 # 查看所有 skill 配置
 hermes config get skills.config

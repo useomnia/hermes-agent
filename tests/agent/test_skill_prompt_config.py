@@ -94,6 +94,21 @@ class TestSkillLearningGuidance:
         assert SKILL_CAPTURE not in prompt
         assert "skill_manage(action='patch')" not in prompt
 
+    def test_installed_skill_preserves_reader_safety_without_authoring(self, make_agent):
+        _write_config()
+        _write_skill("reporting", "weekly-report", "Summarize weekly results")
+        agent = make_agent()
+        assert "skill_manage(action='patch')" in _stable_prompt(agent)
+        agent.valid_tool_names = {"skill_view", "skills_list", "memory"}
+
+        prompt = _stable_prompt(agent)
+
+        assert "weekly-report" in prompt
+        assert SKILLS_SAFETY_GUIDANCE in prompt
+        assert SKILL_CAPTURE not in prompt
+        assert "skill_manage" not in prompt
+        assert "offer to save as a skill" not in prompt
+
     def test_true_matches_the_default(self, make_agent):
         _write_config()
         default = _stable_prompt(make_agent())

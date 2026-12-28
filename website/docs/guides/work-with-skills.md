@@ -147,19 +147,18 @@ Some skills declare configuration they need in their frontmatter:
 metadata:
   hermes:
     config:
-      - key: tenor.api_key
-        description: "Tenor API key for GIF search"
-        prompt: "Enter your Tenor API key"
-        url: "https://developers.google.com/tenor/guides/quickstart"
+      - key: wiki.path
+        description: "Local wiki directory"
+        default: "~/wiki"
 ```
 
-When a skill with config is first loaded, Hermes prompts you for the values. They're stored in `config.yaml` under `skills.config.*`.
+Use `hermes config migrate` to configure these settings. They stay in `config.yaml` under `skills.config.*`. Hermes omits them from skill messages. Keep secrets out of skill settings.
 
 Manage skill config from the CLI:
 
 ```bash
-# Interactive config for a specific skill
-hermes skills config gif-search
+# Configure the wiki directory
+hermes config set skills.config.wiki.path ~/wiki
 
 # View all skill config
 hermes config get skills.config --json
@@ -168,6 +167,8 @@ hermes config get skills.config --json
 ---
 
 ## Creating Your Own Skill
+
+In managed API server deployments, setting `OMNIO_SKILL_AUTHORING_DISABLED=1` before startup removes the built-in `/learn` action and disables native skill management, including package copies and pending write approvals. Reading installed skills remains available. Operators must separately control which skills are installed and who can write to the filesystem.
 
 Skills are just markdown files with YAML frontmatter. Creating one takes under five minutes.
 

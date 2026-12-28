@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import closing
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,10 +15,16 @@ from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.run_idempotency import RunIdempotencyStore
 from hermes_constants import get_config_path
+from hermes_state import SessionDB
 
 
 @pytest.fixture
-def runtime(tmp_path, monkeypatch):
+def adapter():
+    return APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch, adapter):
     skills_dir = tmp_path / "skills"
     for name, content in [
         ("review-report", "REPORT PROCEDURE"),
@@ -35,7 +42,6 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(skill_commands, "_skill_commands", {})
     monkeypatch.setattr(skill_commands, "_skill_commands_platform", None)
 
-    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "test-key"}))
     adapter._run_idempotency = RunIdempotencyStore(tmp_path / "state.db")
     agent = MagicMock()
     agent.session_prompt_tokens = 0
@@ -47,6 +53,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "_create_agent", lambda **kwargs: agent)
 
     app = web.Application()
+    app.router.add_get("/api/sessions/{session_id}/messages", adapter._handle_session_messages)
     app.router.add_get("/v1/capabilities", adapter._handle_capabilities)
     app.router.add_post("/v1/runs", adapter._handle_runs)
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
@@ -87,6 +94,40 @@ async def test_run_loads_exact_registered_skill_before_agent(runtime, message):
     assert "Report ID: report-123" in received["user_message"]
     assert "Session: skill-session" in received["user_message"]
     assert received["task_id"] == "skill-session"
+
+
+@pytest.mark.asyncio
+async def test_local_settings_stay_out_of_run_input_and_session_history(runtime, tmp_path, adapter):
+    app, skills_dir = runtime
+    get_config_path().write_text(
+        json.dumps({"skills": {"config": {"report": {"path": "local-report-marker"}}}}),
+        encoding="utf-8",
+    )
+    skill = skills_dir / "reporting" / "review-report" / "SKILL.md"
+    skill.write_text(
+        "---\nname: review-report\ndescription: Review a report.\n"
+        "metadata:\n  hermes:\n    config:\n"
+        "      - key: report.path\n        description: Reports directory\n"
+        "---\nREPORT PROCEDURE\n",
+        encoding="utf-8",
+    )
+    session = "report-session"
+    with closing(SessionDB(db_path=tmp_path / "history.db")) as db:
+        adapter._session_db = db
+        db.create_session(session, source="api_server")
+        async with TestClient(
+            TestServer(app), headers={"Authorization": "Bearer test-key"}
+        ) as client:
+            _, received = await _submit(client, "/review-report", session_id=session)
+            assert "REPORT PROCEDURE" in received["user_message"]
+            assert "local-report-marker" not in json.dumps(received)
+            # The test agent echoes its input. Persist that exact message for a history round trip.
+            db.append_message(session, "user", received["user_message"])
+            response = await client.get(f"/api/sessions/{session}/messages")
+            assert response.status == 200
+            saved = await response.json()
+            assert saved["data"][0]["content"] == received["user_message"]
+            assert "local-report-marker" not in json.dumps(saved)
 
 
 @pytest.mark.asyncio

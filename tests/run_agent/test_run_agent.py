@@ -1469,17 +1469,26 @@ class TestBuildSystemPrompt:
         prompt = agent._build_system_prompt(system_message="Custom instruction")
         assert "Custom instruction" in prompt
 
-    def test_memory_guidance_when_memory_tool_loaded(self, agent_with_memory_tool):
+    def test_memory_guidance_without_skill_authoring(self, agent_with_memory_tool):
+        from agent.prompt_builder import MEMORY_GUIDANCE, MEMORY_GUIDANCE_WITHOUT_SKILL_CAPTURE
+
+        prompt = agent_with_memory_tool._build_system_prompt()
+        assert MEMORY_GUIDANCE_WITHOUT_SKILL_CAPTURE in prompt
+        assert MEMORY_GUIDANCE not in prompt
+
+    def test_memory_guidance_with_skill_authoring(self, agent_with_memory_tool):
         from agent.prompt_builder import MEMORY_GUIDANCE
 
+        agent_with_memory_tool.valid_tool_names = {"memory", "skill_manage"}
         prompt = agent_with_memory_tool._build_system_prompt()
         assert MEMORY_GUIDANCE in prompt
 
     def test_no_memory_guidance_without_tool(self, agent):
-        from agent.prompt_builder import MEMORY_GUIDANCE
+        from agent.prompt_builder import MEMORY_GUIDANCE, MEMORY_GUIDANCE_WITHOUT_SKILL_CAPTURE
 
         prompt = agent._build_system_prompt()
         assert MEMORY_GUIDANCE not in prompt
+        assert MEMORY_GUIDANCE_WITHOUT_SKILL_CAPTURE not in prompt
 
     def test_includes_datetime(self, agent):
         prompt = agent._build_system_prompt()

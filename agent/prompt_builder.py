@@ -1912,6 +1912,14 @@ def build_skills_system_prompt(
             if agent_help_guidance
             else ""
         )
+        authoring_guidance = (
+            "If a skill has issues, fix it with skill_manage(action='patch').\n"
+            "After difficult/iterative tasks, offer to save as a skill. "
+            "If a skill you loaded was missing steps, had wrong commands, or needed "
+            "pitfalls you discovered, update it before finishing.\n"
+            if available_tools and "skill_manage" in available_tools
+            else ""
+        )
         result = (
             "## Skills (mandatory)\n"
             "Category labels are not callable. Pass an exact listed skill name to skill_view(name); "
@@ -1927,11 +1935,8 @@ def build_skills_system_prompt(
             "for tasks like code review, planning, and testing — load them even for tasks you "
             "already know how to do, because the skill defines how it should be done here.\n"
             + harness_help_guidance
-            + "If a skill has issues, fix it with skill_manage(action='patch').\n"
-            "After difficult/iterative tasks, offer to save as a skill. "
-            "If a skill you loaded was missing steps, had wrong commands, or needed "
-            "pitfalls you discovered, update it before finishing.\n"
-            "\n"
+            + authoring_guidance
+            + "\n"
             "<available_skills>\n"
             + "\n".join(index_lines) + "\n"
             "</available_skills>\n"
