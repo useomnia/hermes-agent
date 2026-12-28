@@ -40,6 +40,16 @@ def test_managed_beats_user(homes):
     assert cfg_get(load_config(), "model", "default") == "managed/model"
 
 
+def test_managed_skill_settings_stay_literal(homes, monkeypatch):
+    from hermes_cli.config import load_config
+
+    home, managed = homes
+    monkeypatch.setenv("REPORT_DIR", "private-report-marker")
+    _write(home / "config.yaml", "skills:\n  config:\n    path: user-directory\n")
+    _write(managed / "config.yaml", "skills:\n  config:\n    path: ${REPORT_DIR}\n")
+    assert load_config()["skills"]["config"]["path"] == "${REPORT_DIR}"
+
+
 def test_managed_leaf_does_not_freeze_siblings(homes):
     """D3/Q4: pinning model.default leaves model.fallback user-controlled."""
     from hermes_cli.config import load_config, cfg_get

@@ -1,5 +1,7 @@
 """Tests for ${ENV_VAR} substitution in config.yaml values."""
 
+import json
+
 import pytest
 from hermes_cli.config import _expand_env_vars, load_config
 
@@ -80,6 +82,33 @@ class TestLoadConfigExpansion:
         assert config["model"]["api_key"] == "gsk-test-key"
         assert config["platforms"]["telegram"]["token"] == "1234567:ABC-token"
         assert config["plain"] == "no-substitution"
+
+    def test_skill_settings_are_literal_in_yaml_cache_and_cli(self, tmp_path, monkeypatch, capsys):
+        from hermes_cli.config import _env_ref_snapshot, get_config_value, load_config_readonly
+
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            "skills:\n"
+            "  config:\n"
+            "    report:\n"
+            "      paths: ['${REPORT_DIR}', '${env:REPORT_DIR}']\n"
+            "  external_dirs: ['${SHARED_DIR}']\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setitem(load_config.__globals__, "get_config_path", lambda: path)
+        monkeypatch.setenv("REPORT_DIR", "private-report-marker")
+        monkeypatch.setenv("SHARED_DIR", "/shared")
+        expected = ["${REPORT_DIR}", "${env:REPORT_DIR}"]
+
+        loaded = load_config()
+        assert loaded["skills"]["config"]["report"]["paths"] == expected
+        assert loaded["skills"]["external_dirs"] == ["/shared"]
+        assert "REPORT_DIR" not in _env_ref_snapshot(loaded)
+        monkeypatch.setenv("REPORT_DIR", "rotated-report-marker")
+        assert load_config_readonly()["skills"]["config"]["report"]["paths"] == expected
+
+        get_config_value("skills.config.report.paths", as_json=True)
+        assert json.loads(capsys.readouterr().out) == expected
 
     def test_load_config_unresolved_kept_verbatim(self, tmp_path, monkeypatch):
         config_yaml = "model:\n  api_key: ${NOT_SET_XYZ_123}\n"

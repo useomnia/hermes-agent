@@ -7040,7 +7040,11 @@ def _env_ref_var_name(ref: str) -> Optional[str]:
     return ref
 
 
-def _expand_env_vars(obj):
+# Skill settings are literal data for local tools, including nested defaults.
+_SKILL_SETTINGS_PATH = ("skills", "config")
+
+
+def _expand_env_vars(obj, *, _path=()):
     """Recursively expand ``${VAR}`` / ``${env:VAR}`` references in config
     values.
 
@@ -7048,16 +7052,18 @@ def _expand_env_vars(obj):
     None are left untouched.  Unresolved references (variable not in
     ``os.environ``) are kept verbatim so callers can detect them.
     """
+    if _path == _SKILL_SETTINGS_PATH:
+        return copy.deepcopy(obj)
     if isinstance(obj, str):
         return re.sub(r"\${([^}]+)}", _env_expand_match, obj)
     if isinstance(obj, dict):
-        return {k: _expand_env_vars(v) for k, v in obj.items()}
+        return {k: _expand_env_vars(v, _path=(*_path, k)) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_expand_env_vars(item) for item in obj]
+        return [_expand_env_vars(item, _path=(*_path, i)) for i, item in enumerate(obj)]
     return obj
 
 
-def _env_ref_snapshot(obj, snapshot=None):
+def _env_ref_snapshot(obj, snapshot=None, *, _path=()):
     """Map every ``${VAR}`` / ``${env:VAR}`` name referenced in config values
     to its current ``os.environ`` value (``None`` when unset).
 
@@ -7074,17 +7080,19 @@ def _env_ref_snapshot(obj, snapshot=None):
     """
     if snapshot is None:
         snapshot = {}
+    if _path == _SKILL_SETTINGS_PATH:
+        return snapshot
     if isinstance(obj, str):
         for raw in re.findall(r"\${([^}]+)}", obj):
             name = _env_ref_var_name(raw)
             if name is not None:
                 snapshot[name] = os.environ.get(name)
     elif isinstance(obj, dict):
-        for value in obj.values():
-            _env_ref_snapshot(value, snapshot)
+        for key, value in obj.items():
+            _env_ref_snapshot(value, snapshot, _path=(*_path, key))
     elif isinstance(obj, list):
-        for item in obj:
-            _env_ref_snapshot(item, snapshot)
+        for i, item in enumerate(obj):
+            _env_ref_snapshot(item, snapshot, _path=(*_path, i))
     return snapshot
 
 
@@ -7103,7 +7111,7 @@ def _items_by_unique_name(items):
     return indexed
 
 
-def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
+def _preserve_env_ref_templates(current, raw, loaded_expanded=None, *, _path=()):
     """Restore raw ``${VAR}`` templates when a value is otherwise unchanged.
 
     ``load_config()`` expands env refs for runtime use. When a caller later
@@ -7117,6 +7125,8 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
     rotation between load and save while still treating mixed literal/template
     string edits as caller-owned once their rendered value diverges.
     """
+    if _path == _SKILL_SETTINGS_PATH:
+        return current
     if isinstance(current, str) and isinstance(raw, str) and re.search(r"\${[^}]+}", raw):
         if current == raw:
             return raw
@@ -7132,6 +7142,7 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
                 value,
                 raw.get(key),
                 loaded_expanded.get(key) if isinstance(loaded_expanded, dict) else None,
+                _path=(*_path, key),
             )
             for key, value in current.items()
         }
@@ -7150,8 +7161,9 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
                     item,
                     raw_by_name.get(item.get("name")),
                     loaded_by_name.get(item.get("name")) if loaded_by_name is not None else None,
+                    _path=(*_path, index),
                 )
-                for item in current
+                for index, item in enumerate(current)
             ]
         return [
             _preserve_env_ref_templates(
@@ -7160,6 +7172,7 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
                 loaded_expanded[index]
                 if isinstance(loaded_expanded, list) and index < len(loaded_expanded)
                 else None,
+                _path=(*_path, index),
             )
             for index, item in enumerate(current)
         ]

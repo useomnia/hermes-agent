@@ -874,7 +874,7 @@ Standard fields: `name`, `description`, `version`, `author`, `license`,
 `metadata.hermes.tags`, `metadata.hermes.category`,
 `metadata.hermes.related_skills`, `metadata.hermes.config` (config.yaml
 settings the skill needs — stored under `skills.config.<key>`, prompted
-during setup, injected at load time).
+during setup, and kept out of skill messages).
 
 Top-level `tags:` and `category:` are also accepted and mirrored from
 `metadata.hermes.*` by the loader.

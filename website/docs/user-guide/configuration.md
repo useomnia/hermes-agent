@@ -577,7 +577,7 @@ skills:
 
 - `hermes config migrate` scans all enabled skills, finds unconfigured settings, and offers to prompt you
 - `hermes config show` displays all skill settings under "Skill Settings" with the skill they belong to
-- When a skill loads, its resolved config values are injected into the skill context automatically
+- Skill settings stay local. Skill messages omit their values, and environment variable references in these settings remain literal.
 
 **Setting values manually:**
 

@@ -228,14 +228,15 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     tool_guidance = []
     # Embedders that create skills only on explicit request turn off the
     # instructions to capture and patch skills unprompted; the safety rules stay.
-    _skill_learning = getattr(agent, "_skill_learning_guidance", True)
+    _can_manage_skills = "skill_manage" in agent.valid_tool_names
+    _skill_learning = _can_manage_skills and getattr(agent, "_skill_learning_guidance", True)
     if "memory" in agent.valid_tool_names:
         tool_guidance.append(
             MEMORY_GUIDANCE if _skill_learning else MEMORY_GUIDANCE_WITHOUT_SKILL_CAPTURE
         )
     if "session_search" in agent.valid_tool_names:
         tool_guidance.append(SESSION_SEARCH_GUIDANCE)
-    if "skill_manage" in agent.valid_tool_names:
+    if _can_manage_skills or "skill_view" in agent.valid_tool_names:
         tool_guidance.append(SKILLS_GUIDANCE if _skill_learning else SKILLS_SAFETY_GUIDANCE)
     # Kanban worker/orchestrator lifecycle — only present when the
     # dispatcher spawned this process (kanban_show check_fn gates on

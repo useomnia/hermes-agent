@@ -167,3 +167,16 @@ def test_save_config_falls_back_to_positional_matching_for_duplicate_names(monke
     assert "api_key: ${SECOND_SECRET}" in saved
     assert "first-secret" not in saved
     assert "second-secret" not in saved
+
+
+def test_save_skill_setting_keeps_explicit_edit_matching_a_local_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("REPORT_DIR", "reports")
+    _write_config(tmp_path, "skills:\n  config:\n    path: ${REPORT_DIR}\n")
+
+    config = load_config()
+    config["skills"]["config"]["path"] = "reports"
+    save_config(config)
+
+    assert "path: reports" in _read_config(tmp_path)
+    assert "${REPORT_DIR}" not in _read_config(tmp_path)
