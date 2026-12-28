@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,6 +19,73 @@ def _agent():
     agent.session_completion_tokens = 0
     agent.session_total_tokens = 0
     return agent
+
+
+@pytest.mark.asyncio
+async def test_new_run_reports_monotonic_admission_stages(monkeypatch):
+    adapter = _make_adapter(api_key="local-key")
+    clock = MagicMock(wraps=time)
+    clock.monotonic.return_value = 10.0
+    monkeypatch.setattr("gateway.platforms.api_server.time", clock)
+    monkeypatch.setattr("gateway.run_idempotency.time", clock)
+    lock = adapter._run_admission_lock
+    acquire_lock = lock.acquire
+    history = adapter._conversation_history_for_session
+    # Advance only the first transaction. Background status writes can also
+    # run before the HTTP response is sent.
+    first_commit = True
+
+    async def acquire():
+        clock.monotonic.return_value += 1
+        return await acquire_lock()
+
+    async def read_history(session_id):
+        clock.monotonic.return_value += 2
+        return await history(session_id)
+
+    def advance_database_clock(statement):
+        nonlocal first_commit
+        if first_commit and statement == "BEGIN IMMEDIATE":
+            clock.monotonic.return_value += 1
+        if first_commit and statement == "COMMIT":
+            clock.monotonic.return_value += 3
+            first_commit = False
+
+    monkeypatch.setattr(lock, "acquire", acquire)
+    monkeypatch.setattr(adapter, "_conversation_history_for_session", read_history)
+    adapter._run_idempotency._conn.set_trace_callback(advance_database_clock)
+    monkeypatch.setattr(adapter, "_create_agent", MagicMock(return_value=_agent()))
+    try:
+        async with TestClient(TestServer(_create_runs_app(adapter))) as client:
+            response = await client.post(
+                "/v1/runs",
+                headers={"Authorization": "Bearer local-key"},
+                json={"input": "hello", "turn_id": "timed", "session_id": "private"},
+            )
+            assert response.status == 202
+            assert response.headers["Server-Timing"] == (
+                "hermes-total;dur=7000.00, hermes-lock;dur=1000.00, "
+                "hermes-history;dur=2000.00, hermes-reserve;dur=4000.00, "
+                "hermes-commit;dur=3000.00"
+            )
+            await asyncio.gather(*adapter._active_run_tasks.values())
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_no_session_or_turn_omits_unused_timings():
+    adapter = _make_adapter()
+    try:
+        with patch.object(adapter, "_create_agent", return_value=_agent()):
+            async with TestClient(TestServer(_create_runs_app(adapter))) as client:
+                response = await client.post("/v1/runs", json={"input": "hello"})
+                assert response.status == 202
+                metrics = response.headers["Server-Timing"].split(", ")
+                assert {m.split(";")[0] for m in metrics} == {"hermes-total", "hermes-lock"}
+                await asyncio.gather(*adapter._active_run_tasks.values())
+    finally:
+        await adapter.disconnect()
 
 
 @pytest.mark.asyncio
@@ -70,12 +138,16 @@ async def test_reservation_lock_refuses_without_starting_then_replays_once():
                     "code"
                 ] == "run_reservation_busy"
                 assert response.headers["Retry-After"] == "1"
+                assert "Server-Timing" not in response.headers
                 assert adapter._run_idempotency.get("pressure") is None
                 create.assert_not_called()
                 blocker.rollback()
                 accepted = await client.post("/v1/runs", json=body)
                 replay = await client.post("/v1/runs", json=body)
                 assert accepted.status == replay.status == 202
+                assert "hermes-reserve;dur=" in accepted.headers["Server-Timing"]
+                assert "hermes-history" not in accepted.headers["Server-Timing"]
+                assert "Server-Timing" not in replay.headers
                 assert (await accepted.json())["run_id"] == (await replay.json())[
                     "run_id"
                 ]

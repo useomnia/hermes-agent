@@ -1387,6 +1387,7 @@ class TestCapabilitiesEndpoint:
             assert data["features"]["run_status"] is True
             assert data["features"]["run_events_sse"] is True
             assert data["features"]["run_structured_output"] is True
+            assert data["features"]["run_admission_timing"] is True
             assert data["features"]["run_turn_idempotency"] == {
                 "apiVersion": 2,
                 "storage": "dedicated_sqlite",

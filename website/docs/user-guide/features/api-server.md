@@ -305,6 +305,7 @@ Returns a machine-readable description of the API server's stable surface for ex
     "chat_completions": true,
     "responses_api": true,
     "run_submission": true,
+    "run_admission_timing": true,
     "run_slash_commands": true,
     "run_structured_output": true,
     "structured_output": true,
@@ -410,6 +411,18 @@ Create a new agent run. Returns a `run_id` that can be used to subscribe to prog
   "status": "started"
 }
 ```
+
+If `features.run_admission_timing` is true, the `202` response for a new run
+includes a `Server-Timing` header. Replays and refusals omit it. Durations use
+a monotonic clock and are in milliseconds. Each stage is part of the total.
+
+| Metric | Interval |
+| --- | --- |
+| `hermes-total` | Run handler entry through receipt of the admission task result, including scheduling |
+| `hermes-lock` | Time waiting for the admission lock |
+| `hermes-history` | Loading session history, when requested from the session database |
+| `hermes-reserve` | Waiting for the durable Turn reservation, including executor queueing and commit, when a `turn_id` is present |
+| `hermes-commit` | Time inside SQLite's commit call for that reservation. This is included in `hermes-reserve`. |
 
 Runs accept a simple `input` string and optional `session_id`, `instructions`,
 `conversation_history`, `previous_response_id`, or `interaction_policy`. When
