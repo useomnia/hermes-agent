@@ -147,19 +147,18 @@ Some skills declare configuration they need in their frontmatter:
 metadata:
   hermes:
     config:
-      - key: tenor.api_key
-        description: "Tenor API key for GIF search"
-        prompt: "Enter your Tenor API key"
-        url: "https://developers.google.com/tenor/guides/quickstart"
+      - key: wiki.path
+        description: "Local wiki directory"
+        default: "~/wiki"
 ```
 
-When a skill with config is first loaded, Hermes prompts you for the values. They're stored in `config.yaml` under `skills.config.*`.
+Use `hermes config migrate` to configure these settings. They stay in `config.yaml` under `skills.config.*`. Hermes omits them from skill messages. Keep secrets out of skill settings.
 
 Manage skill config from the CLI:
 
 ```bash
-# Interactive config for a specific skill
-hermes skills config gif-search
+# Configure the wiki directory
+hermes config set skills.config.wiki.path ~/wiki
 
 # View all skill config
 hermes config get skills.config --json

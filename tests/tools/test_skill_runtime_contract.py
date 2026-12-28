@@ -131,12 +131,12 @@ def test_distinct_same_root_skills_still_refuse_collision(catalog):
     assert 'Ambiguous' in result['error']
 
 
-@pytest.mark.parametrize('value', ['~/brand/config', '$HOME/brand/config', '${HOME}/brand/config'])
+@pytest.mark.parametrize("value", ["~", "~/brand/config", "~/brand/$ASSET_ROOT"])
 def test_skill_config_uses_toolbox_home(catalog, monkeypatch, value):
     monkeypatch.setenv('TERMINAL_ENV', 'sprites')
     monkeypatch.setattr(skill_utils, '_load_raw_config', lambda: {})
     result = skill_utils.resolve_skill_config_values([{'key': 'path', 'default': value}])
-    assert result['path'] == '/home/brand/config'
+    assert result['path'] == '/home' + value[1:]
 
 
 def test_local_skill_directory_is_unchanged(catalog):
@@ -208,13 +208,31 @@ def test_docker_skill_path_uses_the_existing_mount(catalog, monkeypatch):
     assert map_skill_dir_for_backend(directory) == '/root/.hermes/skills/ops/helper'
 
 
-def test_skill_config_preserves_non_home_environment_variables(catalog, monkeypatch):
-    monkeypatch.setenv('TERMINAL_ENV', 'sprites')
-    monkeypatch.setenv('ASSET_ROOT', '/assets')
-    monkeypatch.setattr(skill_utils, '_load_raw_config', lambda: {})
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("backend", ["local", "sprites"])
+@pytest.mark.parametrize("value", ["$ASSET_ROOT/config", "${ASSET_ROOT}/config", "assets/$ASSET_ROOT", "$HOME", "${HOME}/brand"])
+def test_skill_config_treats_environment_references_as_text(catalog, monkeypatch, configured, backend, value):
+    monkeypatch.setenv("TERMINAL_ENV", backend)
+    monkeypatch.setenv("ASSET_ROOT", "private-asset-marker")
+    settings = {"path": value} if configured else {}
+    monkeypatch.setattr(skill_utils, "_load_raw_config", lambda: {"skills": {"config": settings}})
+    default = "unused" if configured else value
     assert skill_utils.resolve_skill_config_values([
-        {'key': 'path', 'default': '${ASSET_ROOT}/config'},
-    ]) == {'path': '/assets/config'}
+        {"key": "path", "default": default},
+    ]) == {"path": value}
+
+
+@pytest.mark.parametrize("override", [None, "/tools"])
+def test_skill_home_uses_only_the_leading_tilde(catalog, monkeypatch, override):
+    monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda: override)
+    monkeypatch.setenv("HOME", str(catalog.parent))
+    monkeypatch.setenv("ASSET_ROOT", "private-asset-marker")
+    home = override or str(catalog.parent)
+    assert skill_utils.resolve_skill_config_values([
+        {"key": "path", "default": "~/wiki/$ASSET_ROOT"},
+        {"key": "title", "default": "~other"},
+        {"key": "count", "default": 2},
+    ]) == {"path": home + "/wiki/$ASSET_ROOT", "title": "~other", "count": 2}
 
 
 def test_categorized_external_skill_can_be_managed(catalog, tmp_path, monkeypatch):
